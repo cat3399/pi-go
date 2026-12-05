@@ -3,6 +3,7 @@ package acp
 import (
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,7 @@ func agyFixture(id string) (user, tool, req1, req2 agyProto) {
 	text := p.s(1, `The search for "Go" returned the following summary: [source](https://go.dev/)`).s(6, "other data")
 	tool = p.n(1, 132).n(4, 3).b(5, md.b(4, call)).b(140, p.b(2, text))
 	request := func(idx string, count, ns uint64) agyProto {
-		chat := p.b(4, p.n(3, count)).b(11, p.n(1, 1)).b(12, p.n(2, ns)).s(19, "team/a").
+		chat := p.b(4, p.n(2, 100+count).n(3, count).n(5, 200)).b(11, p.n(1, 1)).b(12, p.n(2, ns)).s(19, "team/a").
 			b(20, p.s(1, "last_step_index").s(2, idx)).b(20, p.s(1, "cascade_id").s(2, id))
 		return p.b(1, chat)
 	}
@@ -46,6 +47,10 @@ func TestAntigravityTimedSteps(t *testing.T) {
 	m := db.measureRows(rows, testTurn(), 40)
 	if m.Generation != time.Second/2 || len(m.Requests) != 2 || m.Requests[0].Output != 16 || m.Requests[0].Generation != 95340125 {
 		t.Fatal(m)
+	}
+	last := m.Requests[1].Usage
+	if last == nil || last.Input() != 124 || last.CacheRead() != 200 || last.Output() != 24 || last.TotalTokens() != 348 {
+		t.Fatalf("lost per-request usage or request order: %+v", m.Requests)
 	}
 	for _, bad := range []string{
 		rows[:len(rows)-6],
@@ -69,6 +74,29 @@ func TestAntigravityTimedSteps(t *testing.T) {
 	for _, bad := range []SearchRef{{CallID: "call-wrong", Query: "Go"}, {CallID: "call-xyz", Query: "Other"}} {
 		if db.searchStep(step, bad) != "" {
 			t.Fatal("mismatched call")
+		}
+	}
+}
+
+func TestAntigravityRequestUsage(t *testing.T) {
+	var p agyProto
+	// Regression: the last request consumed 40,089 input tokens, not the
+	// entire user turn's 221,841. Output raises context occupancy to 42,236.
+	u := agyRequestUsage(parseAGY(p.n(2, 2988).n(3, 2147).n(5, 37101)))
+	if u == nil || u.Input()+u.CacheRead() != 40089 || u.Output() != 2147 || u.TotalTokens() != 42236 {
+		t.Fatal(u)
+	}
+	// Zero-valued protobuf scalars are omitted, not unknown.
+	u = agyRequestUsage(parseAGY(p.n(3, 24)))
+	if u == nil || u.Input() != 0 || u.CacheRead() != 0 || u.Output() != 24 {
+		t.Fatal(u)
+	}
+	for _, bad := range []agyProto{
+		nil, p.n(2, 100), p.n(3, 24).s(2, "100"), p.n(3, 24).s(5, "200"),
+		p.n(3, 24).n(2, 100).n(2, 100), p.n(3, 24).n(5, math.MaxUint64),
+	} {
+		if agyRequestUsage(parseAGY(bad)) != nil {
+			t.Fatalf("accepted malformed usage %x", bad)
 		}
 	}
 }

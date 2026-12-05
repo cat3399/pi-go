@@ -1,14 +1,18 @@
 import type { SessionStatsInfo, TokenUsageInfo } from "../contracts";
 
-// The accounting snapshot owns both the token count and speed of its turn.
-// An unreported turn must not inherit an earlier message's measurements.
+// Native message usage is per request; external ACP receipts are per user turn.
+// Only a measured request may populate the latest-request display for external
+// sessions. Missing data must not fall back to the turn aggregate or a replayed
+// assistant message carrying that aggregate.
 export function reportedUsage(stats: SessionStatsInfo | null, usage: TokenUsageInfo | null, tps: number | null) {
   const turn = stats?.latestTurn;
   const coverage = stats?.usageCoverage;
+  const external = !!turn || !!coverage;
+  const request = turn?.requests?.at(-1);
   const complete = !coverage || (coverage.reported > 0 && coverage.reported === coverage.turns);
   return {
-    latestUsage: turn ? turn.usage : usage,
-    latestTokensPerSecond: turn ? turn.tokensPerSecond : tps,
+    latestUsage: external ? request?.usage ?? null : usage,
+    latestTokensPerSecond: external ? request?.tokensPerSecond ?? null : tps,
     total: complete ? stats?.tokens : null,
   };
 }

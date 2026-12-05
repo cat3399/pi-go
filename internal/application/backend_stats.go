@@ -64,6 +64,27 @@ func account(receipts []backendReceipt, stats *agent.SessionStats) (*SessionAcco
 	return a, nil
 }
 
+// Supplementary per-request usage is usable only when it agrees with the
+// authoritative ACP receipt for the entire turn. This also detects changes in
+// version-dependent local storage without affecting timing or total accounting.
+func requestUsageMatches(requests []acp.RequestTiming, total agent.SessionTokenTotals) bool {
+	if len(requests) == 0 {
+		return false
+	}
+	for _, req := range requests {
+		u := req.Usage
+		if u == nil || u.Output() != req.Output || u.Input() > total.Input || u.Output() > total.Output ||
+			u.CacheRead() > total.CacheRead || u.CacheWrite() > total.CacheWrite {
+			return false
+		}
+		total.Input -= u.Input()
+		total.Output -= u.Output()
+		total.CacheRead -= u.CacheRead()
+		total.CacheWrite -= u.CacheWrite()
+	}
+	return total.Input == 0 && total.Output == 0 && total.CacheRead == 0 && total.CacheWrite == 0
+}
+
 // Share one local measurement per settled turn. Optional export work must
 // never hold the session lock or block streaming, admission or cancellation.
 type turnMeasurement struct {
@@ -108,8 +129,13 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 		if m != nil {
 			if a.Latest != nil {
 				a.GenerationTPS = rate(a.Latest.Output, m.Generation)
+				usageMatches := requestUsageMatches(m.Requests, *a.Latest)
 				for _, req := range m.Requests {
-					a.Requests = append(a.Requests, RequestTiming{Output: req.Output, Generation: req.Generation, TokensPerSecond: rate(req.Output, req.Generation)})
+					r := RequestTiming{Output: req.Output, Generation: req.Generation, TokensPerSecond: rate(req.Output, req.Generation)}
+					if usageMatches {
+						r.Usage = req.Usage
+					}
+					a.Requests = append(a.Requests, r)
 				}
 			}
 			if a.Cost == nil && m.SessionUSD != nil {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/llm"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -166,7 +167,7 @@ func (db agyDB) measureRows(rows string, t TurnRef, output uint64) Measurement {
 			if _, exists := requests[prev+1]; exists || d <= 0 || d > t.Ended.Sub(t.Started)-total {
 				return Measurement{}
 			}
-			requests[prev+1] = RequestTiming{Output: count, Generation: d}
+			requests[prev+1] = RequestTiming{Output: count, Generation: d, Usage: agyRequestUsage(chat.msg(4))}
 			remaining -= count
 			total += d
 		default:
@@ -186,6 +187,28 @@ func (db agyDB) measureRows(rows string, t TurnRef, output uint64) Measurement {
 		result.Requests = append(result.Requests, r)
 	}
 	return result
+}
+
+// Generation metadata stores non-cached input (2), output including thinking
+// (3), and cache reads (5). These are the same per-request counts exported in
+// transcript_full.jsonl. Protobuf omits zero scalars. Unknown or malformed
+// breakdowns must not become a fabricated usage value; the application also
+// reconciles all requests against the ACP turn receipt before exposing them.
+func agyRequestUsage(m agyMessage) *llm.Usage {
+	if len(m[3]) != 1 {
+		return nil
+	}
+	for _, n := range []protowire.Number{2, 3, 5} {
+		fields := m[n]
+		if len(fields) > 1 || len(fields) == 1 && fields[0].kind != protowire.VarintType {
+			return nil
+		}
+	}
+	u, err := llm.NewUsage(llm.UsageSpec{Input: m.number(2), Output: m.number(3), CacheRead: m.number(5)})
+	if err != nil {
+		return nil
+	}
+	return &u
 }
 
 // Unknown protobuf fields are skipped. Preserve repeated KV entries, but

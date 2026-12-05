@@ -244,6 +244,7 @@ type RequestTiming struct {
 	Output          uint64
 	Generation      time.Duration
 	TokensPerSecond *float64
+	Usage           *llm.Usage
 }
 type SessionAccounting struct {
 	Requests               []RequestTiming
