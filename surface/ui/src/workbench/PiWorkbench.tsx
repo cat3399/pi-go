@@ -16,6 +16,7 @@ import { FilePreviewPanel } from "./FilePreviewPanel";
 import { MessageList } from "./MessageList";
 import { SessionPointPicker } from "./SessionPointPicker";
 import { SessionStatsPanel } from "./SessionStatsPanel";
+import { externalCommand } from "./backend-models";
 import { SettingsDrawer } from "./SettingsDrawer";
 import type { HostUpdater } from "../host-update";
 import { Sidebar } from "./Sidebar";
@@ -292,7 +293,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     const command = match?.[1]?.toLocaleLowerCase();
     const argument = (match?.[2] ?? "").trim();
 
-    switch (command) {
+    const localCommand = controller.backend && command && !externalCommand(command) ? undefined : command;
+    switch (localCommand) {
       case "help":
       case "hotkeys":
         composerRef.current?.setDraft("/");
@@ -311,7 +313,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         return;
       case "tree":
       case "fork":
-        if (controller.activeSessionId) setPointPicker(command);
+        if (controller.activeSessionId) setPointPicker(localCommand);
         return;
       case "clone":
         if (controller.activeSessionId) await controller.clone();
@@ -553,7 +555,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             <div className="pi-topbar-title" title={title}>{title}</div>
             {controller.sessionRefreshing && <LoaderCircle className="pi-loading-spinner" size={15} aria-label="正在刷新会话" />}
           </div>
-          {controller.activeSessionId && !readOnly && (
+          {controller.activeSessionId && !readOnly && !controller.backend && (
             <div className="pi-topbar-actions">
               <button className="pi-icon-button" type="button" aria-label="打开终端" title="终端" aria-pressed={sidePanel?.kind === "terminal"} onClick={() => openTerminal(null)}><SquareTerminal size={17} /></button>
             </div>
@@ -568,6 +570,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             </div>
           ) : !empty && controller.activeSessionId ? (
             <MessageList
+              cwd={controller.workingDirectory}
+              onPreviewFile={openFile}
               imageCache={controller.imageCache}
               data={controller.data}
               historyWindow={controller.historyWindow}
@@ -582,9 +586,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               compacting={Boolean(controller.runtimeState?.isCompacting)}
               mobile={mobile}
               anchorsEnabled={!mobile || anchorGesturesEnabled}
-              onFork={readOnly ? undefined : controller.fork}
-              onEdit={readOnly ? undefined : controller.editAndResend}
-              onOpenTerminal={readOnly ? undefined : openTerminal}
+              onFork={readOnly || controller.backend ? undefined : controller.fork}
+              onEdit={readOnly || controller.backend ? undefined : controller.editAndResend}
+              onOpenTerminal={readOnly || controller.backend ? undefined : openTerminal}
             />
           ) : null}
           {!controller.sessionLoading && (readOnly ? (
@@ -600,6 +604,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               centered={empty}
               active={controller.activeSessionId !== null}
               mobile={mobile}
+              agents={{ backend: controller.backend, backends: controller.backends, loading: controller.backendLoading,
+                onSelect: controller.activeSessionId ? undefined : controller.chooseBackend }}
               models={controller.models}
               model={controller.selectedModel}
               thinkingLevel={controller.thinkingLevel}
@@ -625,6 +631,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               onFilesUploaded={() => setFileRefreshKey((value) => value + 1)}
             />
           ))}
+          {!controller.error && !controller.busy && controller.runtimeState?.stopReason === "cancelled" && (
+            <div className="pi-turn-status" role="status">已停止当前任务</div>
+          )}
           {controller.error && <div className="pi-inline-error" role="alert">{controller.error}</div>}
         </section>
       </main>

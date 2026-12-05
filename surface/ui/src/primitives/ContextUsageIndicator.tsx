@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import type { ContextUsage, SessionStatsInfo, TokenUsageInfo } from "../contracts";
+import { formatCost, reportedUsage } from "./session-usage";
 import { AnchoredPopover } from "./AnchoredPopover";
 
 interface ContextUsageIndicatorProps {
@@ -35,11 +36,6 @@ function cacheRate(usage: TokenUsageInfo): string {
   return input > 0 ? `${((usage.cacheRead / input) * 100).toFixed(1)}%` : "—";
 }
 
-function formatCost(value: number): string {
-  if (!Number.isFinite(value) || value < 0) return "—";
-  return `$${value.toFixed(4)}`;
-}
-
 function formatTokensPerSecond(value: number | null): string {
   if (value === null || !Number.isFinite(value) || value <= 0) return "—";
   return `${value.toFixed(1)} token/s`;
@@ -60,8 +56,8 @@ function DetailRows(props: { rows: Array<[string, string]> }) {
 
 export function ContextUsageIndicator({
   usage,
-  latestUsage,
-  latestTokensPerSecond,
+  latestUsage: messageUsage,
+  latestTokensPerSecond: messageSpeed,
   sessionStats,
 }: ContextUsageIndicatorProps) {
   const rawPercent = usage?.percent;
@@ -104,20 +100,18 @@ export function ContextUsageIndicator({
   const contextDetail = usage?.contextWindow
     ? `${usage.tokens === null ? "—" : formatTokens(usage.tokens)} / ${formatTokens(usage.contextWindow)} · ${typeof rawPercent === "number" ? `${rawPercent.toFixed(1)}%` : "未知"}`
     : "尚无数据";
+  const { latestUsage, latestTokensPerSecond, total } = reportedUsage(sessionStats, messageUsage, messageSpeed);
   const latestRows: Array<[string, string]> = latestUsage ? [
     ["输入", formatTokens(promptTokens(latestUsage))],
     ["缓存", cacheRate(latestUsage)],
     ["输出", formatTokens(latestUsage.output)],
     ["TPS", formatTokensPerSecond(latestTokensPerSecond)],
   ] : [["输入", "—"], ["缓存", "—"], ["输出", "—"], ["TPS", "—"]];
-  const cumulativeInput = sessionStats
-    ? sessionStats.tokens.input + sessionStats.tokens.cacheRead + sessionStats.tokens.cacheWrite
-    : null;
-  const cumulativeRows: Array<[string, string]> = sessionStats ? [
-    ["输入", formatTokens(cumulativeInput ?? 0)],
-    ["输出", formatTokens(sessionStats.tokens.output)],
-    ["费用", formatCost(sessionStats.cost)],
-  ] : [["输入", "—"], ["输出", "—"], ["费用", "—"]];
+  const cumulativeRows: Array<[string, string]> = [
+    ["输入", total ? formatTokens(promptTokens(total)) : "—"],
+    ["输出", total ? formatTokens(total.output) : "—"],
+    ["费用", formatCost(sessionStats?.cost ?? null, sessionStats?.costCurrency)],
+  ];
 
   return (
     <>

@@ -504,6 +504,9 @@ func (s *Service) refreshModelConfiguration(ctx context.Context) error {
 	ctx = context.WithoutCancel(normalizeContext(ctx))
 	var err error
 	for _, managed := range s.activeSessions() {
+		if managed.external != nil {
+			continue
+		}
 		if services := managed.session.Runtime().Services(); services != nil && services.ModelRuntime != nil {
 			err = errors.Join(err, services.ModelRuntime.Reload(ctx))
 		}

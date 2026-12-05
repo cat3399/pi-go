@@ -20,6 +20,7 @@ type SelectedModel struct {
 }
 
 type SessionInfo struct {
+	Backend                string `json:"backend,omitempty"`
 	Path                   string `json:"path"`
 	ID                     string `json:"id"`
 	CWD                    string `json:"cwd"`
@@ -73,7 +74,7 @@ func ListSessions(api application.API) ([]SessionInfo, error) {
 
 func SessionInfoFromApplication(info application.SessionInfo) SessionInfo {
 	return SessionInfo{
-		Path: info.Path, ID: info.ID, CWD: info.CWD, Name: info.Name,
+		Backend: info.Backend, Path: info.Path, ID: info.ID, CWD: info.CWD, Name: info.Name,
 		Created: formatWebTime(info.Created), Modified: formatWebTime(info.Modified),
 		MessageCount: info.MessageCount, FirstMessage: info.FirstMessage,
 		ParentSessionID: info.ParentSessionID, ProjectRoot: info.CWD,
@@ -131,8 +132,8 @@ func BuildSessionContext(snapshot application.SessionSnapshot, deferThinking, de
 	}
 	if snapshot.LiveState != nil {
 		result.ThinkingLevel = string(snapshot.LiveState.ThinkingLevel)
-		if snapshot.LiveState.HasModel {
-			result.Model = &SelectedModel{Provider: snapshot.LiveState.Model.Provider(), ModelID: snapshot.LiveState.Model.ID()}
+		if m := StateModel(*snapshot.LiveState); m != nil {
+			result.Model = m
 		}
 	}
 	for _, entry := range snapshot.Entries {
@@ -479,6 +480,9 @@ func flattenKeptDescendants(root *session.TreeNode, deferMedia bool) ([]*TreeNod
 }
 
 func StateModel(state application.State) *SelectedModel {
+	if b := state.Backend; b != nil && b.Model != "" {
+		return &SelectedModel{Provider: b.ID, ModelID: b.Model}
+	}
 	if !state.HasModel {
 		return nil
 	}

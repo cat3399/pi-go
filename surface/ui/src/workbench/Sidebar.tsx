@@ -219,7 +219,7 @@ function SessionRow({
       <ContextMenu name={sessionTitle(session)} menu={menu} items={[
         { id: "rename", label: "重命名", icon: <Pencil size={15} />, disabled: readOnly },
         { id: "copy-id", label: "复制对话 ID", icon: <Copy size={15} /> },
-        { id: "delete", label: "删除", icon: <Trash2 size={15} />, disabled: readOnly, danger: true },
+        { id: "delete", label: "删除", icon: <Trash2 size={15} />, disabled: readOnly || Boolean(session.backend), danger: true },
       ]} />
     </div>
     {error && <div className="pi-sidebar-row-error" role="alert">{error}</div>}

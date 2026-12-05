@@ -28,6 +28,7 @@ const defaultSessionIdleTimeout = 10 * time.Minute
 type RuntimeOpener func(context.Context, app.ProductionConfig, app.ProductionRuntimeOptions) (*agentruntime.Runtime, error)
 
 type ServiceOptions struct {
+	NativeOnly    bool
 	Context       context.Context
 	Production    app.ProductionConfig
 	IdleTimeout   time.Duration
@@ -48,6 +49,7 @@ type HTTPDoer interface {
 }
 
 type NewSessionOptions struct {
+	Backend       string
 	CWD           string
 	Provider      string
 	ModelID       string
@@ -57,6 +59,7 @@ type NewSessionOptions struct {
 }
 
 type managedSession struct {
+	external         *externalSession
 	session          *ApplicationSession
 	eventUnsubscribe func()
 
@@ -102,18 +105,18 @@ func (s *managedSession) manager() *session.SessionManager {
 }
 
 func (s *managedSession) busy() bool {
-	if s == nil || s.session == nil {
+	if s == nil || (s.session == nil && s.external == nil) {
 		return false
 	}
-	busy, err := s.session.busy()
+	busy, err := s.runner().busy()
 	return err == nil && busy
 }
 
 func (s *managedSession) dispose(ctx context.Context) error {
-	if s == nil || s.session == nil {
+	if s == nil || (s.session == nil && s.external == nil) {
 		return nil
 	}
-	err := s.session.Dispose(ctx)
+	err := s.runner().Dispose(ctx)
 	if s.eventUnsubscribe != nil {
 		s.eventUnsubscribe()
 		s.eventUnsubscribe = nil
@@ -131,6 +134,8 @@ type openCall struct {
 // It coordinates lifecycle only: every conversation remains authoritative in
 // Runtime -> AgentSession -> Agent and its SessionManager.
 type Service struct {
+	backendStatus       sync.Map // backend ID -> last observed login state, process-local
+	nativeOnly          bool
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	production          app.ProductionConfig
@@ -216,7 +221,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		readBudget = defaultReadIndexBytes
 	}
 	s := &Service{
-		ctx: serviceCtx, cancel: cancel, production: cloneProductionConfig(options.Production),
+		nativeOnly: options.NativeOnly, ctx: serviceCtx, cancel: cancel, production: cloneProductionConfig(options.Production),
 		paths: paths, idle: idle, openRuntime: opener,
 		modelHTTP: modelHTTP, modelCatalogURL: modelCatalogURL,
 		skillHTTP: skillHTTP, skillsAPI: skillsAPI, githubAPI: githubAPI,
@@ -295,6 +300,9 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	cwd, err := ValidateCWD(options.CWD)
 	if err != nil {
 		return State{}, err
+	}
+	if options.Backend != "" {
+		return s.newExternalSession(ctx, options, cwd)
 	}
 	if (options.Provider == "") != (options.ModelID == "") {
 		return State{}, errors.New("provider and modelId must be provided together")
@@ -430,6 +438,11 @@ func (s *Service) open(ctx context.Context, id string) (*managedSession, error) 
 		return nil, errors.New("session id is required")
 	}
 	if managed, ok := s.active(id); ok {
+		if managed.external != nil {
+			if err := managed.external.syncRead(ctx); err != nil {
+				return nil, err
+			}
+		}
 		return managed, nil
 	}
 
@@ -475,6 +488,13 @@ func (s *Service) open(ctx context.Context, id string) (*managedSession, error) 
 }
 
 func (s *Service) openExisting(ctx context.Context, id string) (*managedSession, error) {
+	if !s.nativeOnly && backendID(id) {
+		b, err := s.binding(id)
+		if err != nil {
+			return nil, err
+		}
+		return s.openExternal(ctx, b)
+	}
 	info, found, err := s.findSession(id)
 	if err != nil {
 		return nil, err
@@ -518,6 +538,9 @@ func (s *Service) Dispatch(ctx context.Context, id string, command Command) (Com
 		return nil, err
 	}
 	managed.touch()
+	if managed.external != nil {
+		return managed.runner().Dispatch(ctx, command)
+	}
 	if fork, ok := command.(ForkCommand); ok {
 		return s.forkSession(ctx, managed, fork)
 	}
@@ -606,7 +629,7 @@ func (s *Service) LiveState(id string) (State, bool, error) {
 	if !ok {
 		return State{}, false, nil
 	}
-	state, err := managed.session.State()
+	state, err := managed.runner().State()
 	return state, true, err
 }
 
@@ -717,8 +740,13 @@ func (s *Service) reapOnce(now time.Time) {
 
 	var expired []*managedSession
 	for _, candidate := range candidates {
-		current := candidate.managed.session.Runtime().Session()
-		if candidate.managed.busy() || current != nil && current.HasLiveTerminals() {
+		hasTerminals := false
+		if runtime := candidate.managed.session.Runtime(); runtime != nil {
+			if current := runtime.Session(); current != nil {
+				hasTerminals = current.HasLiveTerminals()
+			}
+		}
+		if candidate.managed.busy() || hasTerminals {
 			candidate.managed.touch()
 			continue
 		}

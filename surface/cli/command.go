@@ -38,7 +38,7 @@ func (c CommandLine) Run(args []string, stdin io.Reader, stdout, stderr io.Write
 	case "update":
 		return RunUpdateForBuild(ctx, args[1:], stdout, stderr, c.Build)
 	case "run":
-		return app.RunProduction(ctx, c.productionConfig(), args[1:], stdout, stderr)
+		return c.runTask(ctx, args[1:], stdout, stderr)
 	case "models":
 		return c.runModels(ctx, args[1:], stdout, stderr)
 	case "session":

@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Box, Clock3, CornerDownRight, Info, MessageSquareText, Pencil, Radio, Settings, Trash2 } from "lucide-react";
+import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, MessageSquareText, Pencil, Radio, Settings, Trash2 } from "lucide-react";
 import type { ApplicationClient, ClientKind } from "../contracts";
 import { useDialogFocus } from "../primitives/useDialogFocus";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
@@ -8,6 +8,7 @@ import type { RemoteConnection } from "../remote-connections";
 import type { HostUpdater } from "../host-update";
 import { HostUpdatePanel } from "./HostUpdatePanel";
 import { useBackNavigation } from "../primitives/useBackNavigation";
+import { ExternalAgents } from "./ExternalAgents";
 import { ModelManagement } from "./ModelManagement";
 
 interface SettingsDrawerProps {
@@ -37,7 +38,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [editingEndpoint, setEditingEndpoint] = useState<string | undefined>();
   const [removingEndpoint, setRemovingEndpoint] = useState("");
   const [error, setError] = useState("");
-  const [page, setPage] = useState<"connection" | "models" | "input" | "about">("connection");
+  const [page, setPage] = useState<"connection" | "agents" | "models" | "input" | "about">("connection");
   const dialogRef = useRef<HTMLElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const removeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -102,6 +103,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <Box size={17} />
             <span>模型</span>
           </button>
+          {props.client.backends && <button
+            type="button"
+            className={page === "agents" ? "is-active" : ""}
+            aria-label="外部 Agent"
+            onClick={() => setPage("agents")}
+          >
+            <Bot size={17} />
+            <span>外部 Agent</span>
+          </button>}
           <button
             type="button"
             className={page === "connection" ? "is-active" : ""}
@@ -260,7 +270,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               </div>
             </section>
           </>
-        ) : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "input" ? (
+        ) : page === "agents" ? <ExternalAgents key={props.client.endpoint} client={props.client} /> : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "input" ? (
           <>
             <h1>输入</h1>
             <section className="pi-settings-content-section">

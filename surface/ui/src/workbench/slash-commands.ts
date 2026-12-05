@@ -1,3 +1,4 @@
+import { externalCommand } from "./backend-models";
 import type { SlashCommandInfo, SlashCommandSource } from "../contracts";
 
 export type SlashCommandPaletteItem = SlashCommandInfo | {
@@ -92,9 +93,11 @@ export function matchSlashCommands(
   dynamic: Array<SlashCommandInfo | SlashCommandArgumentItem>,
   query: string,
   includeBuiltins: boolean,
+  external = false,
 ): Array<SlashCommandPaletteItem | SlashCommandArgumentItem> {
   const seen = new Set<string>();
-  return [...(includeBuiltins ? BUILTIN_SLASH_COMMANDS : []), ...dynamic]
+  const builtins = external ? BUILTIN_SLASH_COMMANDS.filter((c) => externalCommand(c.name)) : BUILTIN_SLASH_COMMANDS;
+  return [...(includeBuiltins ? builtins : []), ...dynamic]
     .filter((command) => {
       const key = command.name.toLocaleLowerCase();
       if (!key || seen.has(key)) return false;

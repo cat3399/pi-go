@@ -79,6 +79,9 @@ func encodeResult(result application.CommandResult) (any, error) {
 	case application.ReloadResult:
 		return map[string]any{"success": true}, nil
 	case application.SetModelResult:
+		if value.Backend != nil {
+			return map[string]any{"provider": value.Backend.Provider, "id": value.Backend.ModelID}, nil
+		}
 		return modelWire(value.Model), nil
 	case application.CycleModelResult:
 		if value.Result == nil {
@@ -158,6 +161,14 @@ func encodeResult(result application.CommandResult) (any, error) {
 	}
 }
 
+func BackendModels(values []application.BackendModel) []map[string]any {
+	models := make([]map[string]any, 0, len(values))
+	for _, v := range values {
+		models = append(models, map[string]any{"id": v.ID, "name": v.Name, "levels": v.Levels})
+	}
+	return models
+}
+
 func stateWire(value application.State) map[string]any {
 	state := map[string]any{
 		"sessionId": value.SessionID, "cwd": value.CWD,
@@ -175,6 +186,16 @@ func stateWire(value application.State) map[string]any {
 	}
 	if value.SessionName != nil {
 		state["sessionName"] = *value.SessionName
+	}
+	if b := value.Backend; b != nil {
+		state["backend"] = b.ID
+		state["statsRevision"] = b.StatsRevision
+		state["stopReason"] = b.StopReason
+		state["imageInput"] = b.Image
+		if b.Model != "" {
+			state["model"] = map[string]string{"provider": b.ID, "id": b.Model}
+		}
+		state["backendModels"] = BackendModels(b.Models)
 	}
 	if value.HasModel {
 		state["model"] = modelWire(value.Model)
@@ -288,6 +309,25 @@ func statsWire(value application.GetSessionStatsResult) map[string]any {
 		},
 		"cost": stats.Cost,
 	}
+	if a := value.Accounting; a != nil {
+		result["usageCoverage"] = map[string]any{"reported": a.Reported, "turns": a.Turns}
+		result["cost"] = nil
+		if a.Cost != nil {
+			result["cost"], result["costCurrency"] = a.Cost.Amount, a.Cost.Currency
+		}
+		turn := map[string]any{"usage": nil, "tokensPerSecond": a.GenerationTPS, "averageTokensPerSecond": a.TurnTPS}
+		if u := a.Latest; u != nil {
+			turn["usage"] = map[string]uint64{"input": u.Input, "output": u.Output, "cacheRead": u.CacheRead, "cacheWrite": u.CacheWrite, "totalTokens": u.Total}
+		}
+		if len(a.Requests) > 0 {
+			reqs := make([]map[string]any, 0, len(a.Requests))
+			for _, req := range a.Requests {
+				reqs = append(reqs, map[string]any{"output": req.Output, "generationSeconds": req.Generation.Seconds(), "tokensPerSecond": req.TokensPerSecond})
+			}
+			turn["requests"] = reqs
+		}
+		result["latestTurn"] = turn
+	}
 	if stats.SessionFile != nil {
 		result["sessionFile"] = *stats.SessionFile
 	}
@@ -395,6 +435,9 @@ func encodeApplicationEvent(value application.Event) (any, error) {
 		return record, nil
 	case application.LiveResourceEvent:
 		result := map[string]any{"type": "live_resource"}
+		if event.SnapshotChanged {
+			result["snapshotChanged"] = true
+		}
 		if event.Activity != nil {
 			result["activityVersion"], result["activity"] = resourceRevision(event.Activity.Version), activityWire(event.Activity.State)
 		}
@@ -422,6 +465,9 @@ func encodeApplicationEvent(value application.Event) (any, error) {
 		result := map[string]any{
 			"type": "operation", "operationId": event.OperationID,
 			"command": event.Command, "status": event.Status,
+		}
+		if event.StopReason != "" {
+			result["stopReason"] = event.StopReason
 		}
 		if event.Error != "" {
 			result["errorMessage"] = event.Error

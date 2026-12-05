@@ -24,6 +24,9 @@ func EncodeLiveSnapshot(value application.LiveSnapshot, active bool) (map[string
 		AutoCompactionEnabled: value.State.Controls.AutoCompactionEnabled, AutoRetryEnabled: value.State.Controls.AutoRetryEnabled,
 		MessageCount: read.MessageCount, PendingMessageCount: len(read.Steering) + len(read.FollowUp), QueuedMessages: read.Queue,
 	}
+	if value.Backend != nil {
+		state = *value.Backend
+	}
 	result["state"], result["version"] = stateWire(state), AgentReadVersion(read.Version)
 	result["activityVersion"], result["bashVersion"] = resourceRevision(value.State.ActivityVersion), resourceRevision(value.State.BashVersion)
 	result["history"] = map[string]any{"generation": history.Version.Generation, "log": history.Version.Log, "view": history.Version.View, "leafId": history.LeafID}

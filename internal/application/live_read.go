@@ -3,6 +3,7 @@ package application
 import "github.com/cat3399/pi-go/internal/agent"
 
 type LiveSnapshot struct {
+	Backend       *State
 	Revision      uint64
 	SessionID     string
 	PromptRunning bool
@@ -12,6 +13,13 @@ type LiveSnapshot struct {
 // ReadLiveSession does not open an inactive Runtime or copy historical
 // messages. Its owners supply current draft identities and resource versions.
 func (s *Service) ReadLiveSession(id string) (LiveSnapshot, bool, error) {
+	if !s.nativeOnly && backendID(id) {
+		m, err := s.open(s.ctx, id)
+		if err != nil {
+			return LiveSnapshot{}, false, err
+		}
+		return m.external.live()
+	}
 	revision := s.CurrentRevision()
 	managed, active := s.active(id)
 	if !active {

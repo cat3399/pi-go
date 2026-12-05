@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentMessage,
   ApplicationClient,
+  BackendInfo, BackendModel,
   ApplicationEventEnvelope,
   ApplicationSnapshot,
   DirectoryView,
@@ -23,6 +24,7 @@ import {
   getToolNamesForPreset,
   type ToolPreset,
 } from "../tool-presets";
+import { backendModels, externalCommand } from "./backend-models";
 import { assistantResponseKey, assistantUsage, type LatestAssistantUsageInfo } from "./message";
 import { isThinkingLevel, modelThinkingChoices, sessionDraftThinking } from "./model-thinking";
 import { SessionImageCache } from "./session-images";
@@ -58,6 +60,10 @@ export interface ApplicationController {
   error: string;
   snapshot: ApplicationSnapshot | null;
   models: ModelsView | null;
+  backend: string;
+  backends: BackendInfo[];
+  chooseBackend(id: string): void;
+  backendLoading: boolean;
   sessionView: WorkbenchSession | null;
   sessionLoading: boolean;
   sessionRefreshing: boolean;
@@ -159,7 +165,7 @@ export function useApplicationController(client: ApplicationClient): Application
   const [status, setStatus] = useState<ControllerStatus>("connecting");
   const [error, setError] = useState("");
   const [snapshot, setSnapshot] = useState<ApplicationSnapshot | null>(null);
-  const [models, setModels] = useState<ModelsView | null>(null);
+  const [nativeModels, setModels] = useState<ModelsView | null>(null);
   const [sessionView, setSessionView] = useState<WorkbenchSession | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionRefreshing, setSessionRefreshing] = useState(false);
@@ -167,10 +173,25 @@ export function useApplicationController(client: ApplicationClient): Application
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [newSessionCwd, setNewSessionCwd] = useState("");
   const [modelOverride, setModelOverride] = useState<SelectedModel | null>(null);
-  const newSessionModel = useMemo(() => modelOverride && models?.modelList.some((m) => m.provider === modelOverride.provider && m.id === modelOverride.modelId)
-    ? modelOverride : defaultModel(models), [models, modelOverride]);
+  const [backends, setBackends] = useState<BackendInfo[]>([]);
+  const [draftBackend, setDraftBackend] = useState("");
+  const [suggestions, setSuggestions] = useState<BackendModel[]>([]);
+  const [backendLoading, setBackendLoading] = useState(false);
+  const backend = activeSessionId ? runtimeState?.backend ?? sessionView?.info.backend ?? "" : draftBackend;
+  const selectedBackend = backends.find((item) => item.id === backend);
+  const backendOptions = activeSessionId ? runtimeState?.backendModels : suggestions;
+  const models = useMemo(() => backend
+    ? backendModels(backend, selectedBackend?.name ?? backend, backendOptions ?? [], selectedBackend?.settings.defaultModel)
+    : nativeModels, [backend, selectedBackend, backendOptions, nativeModels]);
+  const newSessionModel = useMemo(() => {
+    if (backend) return modelOverride?.provider === backend ? modelOverride : models?.defaultModel ?? null;
+    return modelOverride && models?.modelList.some((m) => m.provider === modelOverride.provider && m.id === modelOverride.modelId)
+      ? modelOverride : defaultModel(models);
+  }, [models, modelOverride, backend]);
   const [thinkingOverride, setThinkingOverride] = useState("");
-  const draftThinking = sessionDraftThinking(models, newSessionModel, thinkingOverride);
+  const draftThinking = backend
+    ? { level: thinkingOverride, requested: thinkingOverride || undefined }
+    : sessionDraftThinking(models, newSessionModel, thinkingOverride);
   const [toolPreset, setToolPresetState] = useState<ToolPreset>("default");
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
@@ -191,6 +212,37 @@ export function useApplicationController(client: ApplicationClient): Application
   const modelsCwdRef = useRef("");
   const configurationRevisionRef = useRef(data.configurationVersion);
   const storeErrorRef = useRef("");
+
+  const chooseBackend = useCallback((id: string) => {
+    if (activeSessionRef.current) return;
+    setDraftBackend(id);
+    setModelOverride(null);
+    setThinkingOverride("");
+    if (id !== draftBackend) setSuggestions([]);
+    setError("");
+  }, [draftBackend]);
+
+  const configRevision = data.configurationVersion;
+  useEffect(() => {
+    if (status !== "ready" || !client.backends) return;
+    let current = true;
+    void client.backends().then((items) => { if (current) setBackends(items); })
+      .catch(() => { if (current) setBackends([]); }); // Older remote services have no backend API.
+    return () => { current = false; };
+  }, [client, status, configRevision]);
+  useEffect(() => {
+    if (!draftBackend || activeSessionId || !client.probeBackend) {
+      setBackendLoading(false);
+      return;
+    }
+    let current = true;
+    setBackendLoading(true);
+    void client.probeBackend(draftBackend).then((result) => {
+      if (current) setSuggestions(result.models);
+    }).catch((err) => { if (current) setError(errorMessage(err)); })
+      .finally(() => { if (current) setBackendLoading(false); });
+    return () => { current = false; };
+  }, [client, draftBackend, activeSessionId, configRevision]);
 
   const loadModels = useCallback(async (cwd: string, generation = generationRef.current) => {
     const request = ++modelsRequestRef.current;
@@ -221,14 +273,28 @@ export function useApplicationController(client: ApplicationClient): Application
     sessionId: string,
     generation = generationRef.current,
   ) => {
-    const value = await data.cached("stats", sessionId, () => client.dispatch<SessionStatsInfo>(sessionId, { type: "get_session_stats" }));
-    if (generation !== generationRef.current || activeSessionRef.current !== sessionId) return null;
+    const cached = data.session(sessionId);
+    const revision = cached?.live.state?.statsRevision;
+    if (cached?.metadata.info.backend && revision === undefined) return null;
+    const scope = revision === undefined ? "stats" : `stats:${cached?.window.version.generation}:${revision}`;
+    const value = await data.cached(scope, sessionId, () => client.dispatch<SessionStatsInfo>(sessionId, { type: "get_session_stats" }));
+    if (generation !== generationRef.current || activeSessionRef.current !== sessionId ||
+        revision !== data.session(sessionId)?.live.state?.statsRevision) return null;
     setSessionStats(value);
     return value;
   }, [client, data]);
 
+  // A versioned read projection can settle without a native turn_end event.
+  useEffect(() => {
+    if (!activeSessionId || runtimeState?.statsRevision === undefined || busy) return;
+    void loadSessionStats(activeSessionId).catch((error) => {
+      if (activeSessionRef.current === activeSessionId) setError(errorMessage(error));
+    });
+  }, [activeSessionId, runtimeState?.statsRevision, historyWindow?.version.generation, busy, loadSessionStats]);
+
   const loadSessionCapabilities = useCallback(async (id: string, retryReadOnly = false) => {
     const generation = generationRef.current;
+    if (data.session(id)?.metadata.info.backend) return loadSlashCommands(id, generation);
     const tools = await data.sessionTools(id, retryReadOnly);
     if (generation !== generationRef.current || activeSessionRef.current !== id || tools === null) return;
     setToolPresetState(getPresetFromTools(tools));
@@ -317,7 +383,7 @@ export function useApplicationController(client: ApplicationClient): Application
       const id = activeSessionRef.current;
       const cwd = id ? data.session(id)?.metadata.info.cwd : modelsCwdRef.current;
       const work: Promise<unknown>[] = [];
-      if (cwd) work.push(loadModels(cwd));
+      if (cwd && (!id || !data.session(id)?.metadata.info.backend)) work.push(loadModels(cwd));
       if (id) work.push(loadSessionCapabilities(id));
       void Promise.allSettled(work).then((results) => {
         const failure = results.find((result) => result.status === "rejected");
@@ -395,6 +461,9 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionLoading(false);
     setRuntimeState(null);
     setActiveSessionId(null);
+    setDraftBackend("");
+    setBackends([]);
+    setSuggestions([]);
     setNewSessionCwd("");
     setModelOverride(null);
     setThinkingOverride("");
@@ -488,7 +557,7 @@ export function useApplicationController(client: ApplicationClient): Application
       if (view) {
         setSessionLoading(false);
         const capabilities = await Promise.allSettled([
-          loadModels(view.info.cwd),
+          view.info.backend ? undefined : loadModels(view.info.cwd),
           loadSessionCapabilities(sessionId, true),
         ]);
         if (activeSessionRef.current === sessionId) {
@@ -524,6 +593,8 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionStats(null);
     sessionStatsOpenRef.current = false;
     setSessionStatsOpen(false);
+    setDraftBackend("");
+    setSuggestions([]);
     setNewSessionCwd(nextCwd);
     setModelOverride(null);
     setThinkingOverride("");
@@ -681,7 +752,7 @@ export function useApplicationController(client: ApplicationClient): Application
             modelId: newSessionModel.modelId,
           } : {}),
           thinkingLevel: draftThinking.requested,
-          toolNames: getToolNamesForPreset(toolPreset),
+          ...(backend ? { backend } : { toolNames: getToolNamesForPreset(toolPreset) }),
         });
         sessionID = created.sessionId;
         onSessionCreated?.(sessionID);
@@ -692,6 +763,7 @@ export function useApplicationController(client: ApplicationClient): Application
           setActiveSessionId(sessionID);
           setRuntimeState({
             sessionId: sessionID,
+            backend: backend || undefined,
             thinkingLevel: created.thinkingLevel,
             model: created.model ? {
               id: created.model.modelId,
@@ -730,6 +802,7 @@ export function useApplicationController(client: ApplicationClient): Application
         !busy
         && behavior === "prompt"
         && images.length === 0
+        && (!backend || externalCommand(text.trim().slice(1).split(/\s/)[0] ?? ""))
         && await handleBuiltinSlashCommand(sessionID, text)
       ) {
         return;
@@ -739,7 +812,7 @@ export function useApplicationController(client: ApplicationClient): Application
       const bashCommand = images.length === 0 && text.startsWith("!")
         ? text.slice(bashExcluded ? 2 : 1).trim()
         : "";
-      if (!busy && bashCommand) {
+      if (!backend && !busy && bashCommand) {
         if (selected()) {
           setBusy(true);
           setRuntimeState((current) => ({ ...current, isBashRunning: true }));
@@ -803,6 +876,7 @@ export function useApplicationController(client: ApplicationClient): Application
     selection,
     client,
     newSessionModel,
+    backend,
     newSessionCwd,
     draftThinking.requested,
     handleBuiltinSlashCommand,
@@ -877,6 +951,16 @@ export function useApplicationController(client: ApplicationClient): Application
   const changeThinkingLevel = useCallback(async (level: string) => {
     setError("");
     const sessionID = activeSessionRef.current;
+    if (backend && sessionID) {
+      try {
+        await client.dispatch(sessionID, { type: "set_backend_effort", level });
+        await data.loadSession(sessionID, true);
+      } catch (err) {
+        setError(errorMessage(err));
+        throw err;
+      }
+      return;
+    }
     if (!isThinkingLevel(level) || (!sessionID && !modelThinkingChoices(models, newSessionModel).includes(level))) {
       setError("请选择模型支持的思考强度");
       return;
@@ -892,7 +976,7 @@ export function useApplicationController(client: ApplicationClient): Application
       setError(errorMessage(thinkingError));
       throw thinkingError;
     }
-  }, [client, models, newSessionModel]);
+  }, [backend, client, data, models, newSessionModel]);
 
   const changeToolPreset = useCallback(async (preset: ToolPreset) => {
     setError("");
@@ -1170,9 +1254,9 @@ export function useApplicationController(client: ApplicationClient): Application
     watchDirectory,
     imageCache,
     status,
-    error,
+    error: error || (backend && activeSessionId ? data.session(activeSessionId)?.live.errorMessage || "" : ""),
     snapshot,
-    models,
+    models, backend, backends, chooseBackend, backendLoading,
     sessionView,
     sessionLoading,
     sessionRefreshing,

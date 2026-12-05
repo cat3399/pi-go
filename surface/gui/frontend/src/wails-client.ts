@@ -6,6 +6,7 @@ import type {
   ApplicationEventEnvelope,
   ApplicationSnapshot,
   AuthState,
+  BackendInfo, BackendSettings, BackendProbe,
   CreateSessionRequest,
   CreateSessionResult,
   DirectoryView,
@@ -132,6 +133,18 @@ export class WailsApplicationClient implements ApplicationClient {
 
   createSession(input: CreateSessionRequest): Promise<CreateSessionResult> {
     return call("CreateSession", input);
+  }
+
+  backends(): Promise<BackendInfo[]> {
+    return call("Backends");
+  }
+
+  saveBackend(id: string, settings: BackendSettings): Promise<void> {
+    return call("SaveBackend", id, settings);
+  }
+
+  probeBackend(id: string, login?: string): Promise<BackendProbe> {
+    return call("ProbeBackend", id, login || "");
   }
 
   models(cwd: string): Promise<ModelsView> {

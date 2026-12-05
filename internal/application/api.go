@@ -27,6 +27,9 @@ type API interface {
 	ReadDraftText(context.Context, string) (DraftText, error)
 	WriteDraftText(context.Context, string, DraftTextUpdate) (DraftTextWriteResult, error)
 
+	ListBackends() ([]BackendInfo, error)
+	SaveBackend(string, BackendSettings) error
+	ProbeBackend(context.Context, string, string) (BackendProbe, error)
 	NewSession(context.Context, NewSessionOptions) (State, error)
 	Dispatch(context.Context, string, Command) (CommandResult, error)
 	LiveState(string) (State, bool, error)
@@ -37,6 +40,7 @@ type API interface {
 	ReadNodes(string, session.NodeQuery) (NodesSnapshot, error)
 	ReadSessionMetadata(string) (SessionSnapshot, error)
 	ReadEntry(string, string, string) (session.EntrySnapshot, error)
+	ReadToolOutput(context.Context, string, string, string) (string, error)
 
 	ListSessions() ([]SessionInfo, error)
 	ReadSessionDirectory(SessionDirectoryQuery) (SessionDirectoryPage, error)

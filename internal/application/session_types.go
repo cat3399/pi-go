@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/llm"
@@ -206,7 +207,10 @@ type ClearQueueResult struct{ Queue agent.QueueState }
 type ReloadResult struct{}
 type SteerResult struct{}
 type FollowUpResult struct{}
-type SetModelResult struct{ Model provider.Model }
+type SetModelResult struct {
+	Model   provider.Model
+	Backend *ModelSelection
+}
 type CycleModelResult struct{ Result *agent.ModelCycleResult }
 type GetAvailableModelsResult struct{ Models []provider.Model }
 type ForkResult struct {
@@ -229,7 +233,27 @@ type CompactResult struct{ Result session.CompactResult }
 type AbortCompactionResult struct{}
 type AbortBranchSummaryResult struct{}
 type SetSessionNameResult struct{}
+
+// Optional accounting for sessions with per-prompt receipts. Cost is a
+// session snapshot in the reported unit. Nil indicates an unreported value.
+type SessionCost struct {
+	Amount   float64
+	Currency string
+}
+type RequestTiming struct {
+	Output          uint64
+	Generation      time.Duration
+	TokensPerSecond *float64
+}
+type SessionAccounting struct {
+	Requests               []RequestTiming
+	Turns, Reported        int
+	Cost                   *SessionCost
+	Latest                 *agent.SessionTokenTotals
+	GenerationTPS, TurnTPS *float64
+}
 type GetSessionStatsResult struct {
+	Accounting  *SessionAccounting
 	Stats       agent.SessionStats
 	SessionName *string
 }
@@ -340,6 +364,7 @@ func (GetCommandsResult) applicationCommandResult()                {}
 // advances by replaying events, so reconnecting transports observe the same
 // authoritative product state as in-process callers.
 type State struct {
+	Backend     *BackendState
 	SessionID   string
 	SessionFile *string
 	SessionName *string
@@ -405,10 +430,11 @@ type AgentSessionEvent struct {
 }
 
 type LiveResourceEvent struct {
-	Agent    *agent.ReadVersion
-	Session  *agent.SessionReadVersion
-	Activity *agent.ActivityReadSnapshot
-	Bash     *agent.BashReadSnapshot
+	SnapshotChanged bool
+	Agent           *agent.ReadVersion
+	Session         *agent.SessionReadVersion
+	Activity        *agent.ActivityReadSnapshot
+	Bash            *agent.BashReadSnapshot
 }
 
 type SessionAvailabilityEvent struct {
@@ -446,6 +472,7 @@ type ProjectCatalogEvent struct {
 	Path   string
 }
 type OperationEvent struct {
+	StopReason  string
 	OperationID uint64
 	Command     CommandType
 	Status      OperationStatus

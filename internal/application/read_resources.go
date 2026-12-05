@@ -122,6 +122,13 @@ func (s *Service) ReadSessionMetadata(id string) (SessionSnapshot, error) {
 		result.Version, result.FilePath, result.LeafID = value.Version, value.Info.Path, value.LeafID
 		result.LatestUsage = value.LatestUsage
 		result.Info = discoveredSessionInfo(value.Info, pathIDs)
+		if !s.nativeOnly && backendID(id) {
+			b, err := s.binding(id)
+			if err != nil {
+				return "", err
+			}
+			result.Info = b.Info
+		}
 		return value.Info.ID, nil
 	})
 	return result, err
@@ -131,6 +138,14 @@ func (s *Service) ReadSessionMetadata(id string) (SessionSnapshot, error) {
 // Retry against the actual owner rather than mixing its identity with a file
 // snapshot. No query opens or retains a Runtime just to obtain history.
 func (s *Service) readSessionResource(id string, read func(sessionResourceReader) (string, error)) error {
+	if !s.nativeOnly && backendID(id) {
+		m, err := s.open(s.ctx, id)
+		if err != nil {
+			return err
+		}
+		_, err = read(m.external.manager())
+		return err
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		if managed, active := s.active(id); active {
 			current, binding, err := managed.session.currentSession()

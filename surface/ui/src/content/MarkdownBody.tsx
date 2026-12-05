@@ -11,6 +11,7 @@ import {
 interface MarkdownBodyProps {
   children: string;
   isStreaming?: boolean;
+  loadImages?: boolean;
 }
 
 function CodeBlock({ code, language }: { code: string; language: string }) {
@@ -35,7 +36,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   );
 }
 
-export function MarkdownBody({ children, isStreaming }: MarkdownBodyProps) {
+export function MarkdownBody({ children, isStreaming, loadImages = true }: MarkdownBodyProps) {
   const normalized = useMemo(() => normalizeDisplayMath(children), [children]);
   const components = useMemo<Components>(() => ({
     code({ className, children: codeChildren, ...props }) {
@@ -67,12 +68,13 @@ export function MarkdownBody({ children, isStreaming }: MarkdownBodyProps) {
     },
     img({ src, alt, ...props }) {
       delete props.node;
+      if (!loadImages) return <span>{alt}</span>;
       return <img src={src} alt={alt ?? ""} loading="lazy" {...props} />;
     },
     table({ children: tableChildren }) {
       return <div className="pi-markdown-table"><table>{tableChildren}</table></div>;
     },
-  }), [isStreaming]);
+  }), [isStreaming, loadImages]);
 
   return (
     <div className="pi-markdown">

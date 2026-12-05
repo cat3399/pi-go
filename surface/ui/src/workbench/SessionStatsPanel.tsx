@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import type { SessionStatsInfo } from "../contracts";
+import { formatCost } from "../primitives/session-usage";
 import { useBackNavigation } from "../primitives/useBackNavigation";
 
 interface SessionStatsPanelProps {
@@ -87,7 +88,7 @@ export function SessionStatsPanel(props: SessionStatsPanelProps) {
     ["总计", stats.tokens.total.toLocaleString("zh-CN")],
   ] : [];
   const usageRows: Array<[string, string]> = stats ? [
-    ...(stats.cost > 0 ? [["费用", `$${stats.cost.toFixed(4)}`] as [string, string]] : []),
+    ...(stats.cost !== null && stats.cost > 0 ? [["费用", formatCost(stats.cost, stats.costCurrency)] as [string, string]] : []),
     ...(context?.contextWindow
       ? [[
           "上下文",

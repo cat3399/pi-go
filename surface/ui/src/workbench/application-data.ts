@@ -1141,6 +1141,10 @@ export class ApplicationDataStore {
       this.rebuildSnapshot();
       return;
     }
+    if (event.type === "live_resource" && event.snapshotChanged) {
+      this.invalidateSession(id, false);
+      return;
+    }
     if (event.type === "session_resource") {
       const version = { generation: String(event.generation), log: Number(event.logVersion), view: Number(event.viewVersion) };
       const head = view?.live.history ?? view?.metadata.version;

@@ -292,6 +292,12 @@ func ReadSessionResource(ctx context.Context, api application.API, id, kind stri
 			return ResourceResponse{}, err
 		}
 		return resourceResponse(map[string]any{"sessionId": id, "generation": value.Version.Generation, "entryId": query.EntryID, "contentToken": value.ContentToken, "message": message}, known)
+	case "tool-output":
+		value, err := api.ReadToolOutput(ctx, id, query.EntryID, query.Generation)
+		if err != nil {
+			return ResourceResponse{}, err
+		}
+		return resourceResponse(map[string]string{"text": value}, known)
 	case "image":
 		value, err := api.SessionImageAt(ctx, id, query.EntryID, query.Generation, query.BlockIndex)
 		if err != nil {

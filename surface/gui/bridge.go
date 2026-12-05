@@ -640,3 +640,25 @@ func (s *guiEventStream) isClosed() bool {
 	defer s.mu.Unlock()
 	return s.closed
 }
+
+func (b *GUIBridge) Backends() ([]surfacewire.BackendInfo, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	return surfacewire.Backends(api)
+}
+func (b *GUIBridge) SaveBackend(id string, settings coreapplication.BackendSettings) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	return api.SaveBackend(id, settings)
+}
+func (b *GUIBridge) ProbeBackend(id, login string) (map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	return surfacewire.ProbeBackend(b.context(), api, id, login)
+}

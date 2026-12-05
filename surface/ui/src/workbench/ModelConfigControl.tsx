@@ -8,12 +8,20 @@ import {
   useState,
 } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
-import type { ModelListItem, ModelsView, SelectedModel } from "../contracts";
+import type { BackendInfo, ModelListItem, ModelsView, SelectedModel } from "../contracts";
 import { modelThinkingChoices } from "./model-thinking";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { useInputModality } from "../primitives/useInputModality";
 
+export interface AgentSelection {
+  backend: string;
+  backends: BackendInfo[];
+  onSelect?(id: string): void;
+  loading: boolean;
+}
+
 interface ModelConfigControlProps {
+  agents?: AgentSelection;
   models: ModelsView | null;
   model: SelectedModel | null;
   thinkingLevel: string;
@@ -22,9 +30,10 @@ interface ModelConfigControlProps {
   onThinkingLevelChange(level: string): Promise<void>;
 }
 
-type ConfigPage = "root" | "models" | "thinking";
+type ConfigPage = "agents" | "root" | "models" | "thinking";
 
 const thinkingLabels: Record<string, string> = {
+  default: "默认",
   off: "关闭",
   minimal: "极低",
   low: "低",
@@ -71,9 +80,16 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
   const selectedModelName = selectedModel?.name?.trim()
     || props.models?.models[capabilityKey]
     || props.model?.modelId
-    || "未选择模型";
-  const thinkingLevels = modelThinkingChoices(props.models, props.model);
-  const disabled = props.disabled || modelOptions.length === 0;
+    || (props.agents?.backend ? "跟随 Agent" : "未选择模型");
+  const backend = props.agents?.backend;
+  const info = props.agents?.backends.find((item) => item.id === backend);
+  const enabled = props.agents?.backends.filter((item) => item.settings.enabled) ?? [];
+  const canSelectBackend = Boolean(props.agents?.onSelect && (enabled.length || backend));
+  const displayName = backend ? `${info?.name ?? backend} · ${selectedModelName}` : selectedModelName;
+  const thinkingLevels = backend
+    ? props.models?.thinkingLevels[capabilityKey] ?? []
+    : modelThinkingChoices(props.models, props.model);
+  const disabled = props.disabled || (!canSelectBackend && modelOptions.length === 0);
   const groups = useMemo(() => {
     const grouped = new Map<string, { id: string; label: string; models: ModelListItem[] }>();
     for (const candidate of modelOptions) {
@@ -140,7 +156,7 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
     items[nextIndex]?.focus({ preventScroll: true });
   };
 
-  const fullLabel = `${selectedModelName}，推理强度${thinkingLevelLabel(props.thinkingLevel)}`;
+  const fullLabel = `${displayName}，推理强度${thinkingLevelLabel(props.thinkingLevel)}`;
 
   return (
     <>
@@ -180,8 +196,13 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
         }}
       >
         <span className="pi-model-config-summary">
-          <span className="pi-model-config-model">{selectedModelName}</span>
-          <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>
+          {backend ? (
+            <span className="pi-agent-model">
+              <span>{info?.name ?? backend}</span>
+              <span>{selectedModelName}</span>
+            </span>
+          ) : <span className="pi-model-config-model">{selectedModelName}</span>}
+          {(!backend || props.thinkingLevel) && <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>}
         </span>
         <ChevronDown className="pi-model-config-chevron" size={13} strokeWidth={1.7} />
       </button>
@@ -205,6 +226,11 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
       >
         {page === "root" && (
           <div className="pi-model-config-root">
+            {canSelectBackend && <button data-pi-menu-item type="button" role="menuitem" onClick={() => showPage("agents")}>
+              <span>Agent</span>
+              <strong>{info?.name ?? "默认"}</strong>
+              <ChevronRight size={16} />
+            </button>}
             <button data-pi-menu-item type="button" role="menuitem" onClick={() => showPage("models")}>
               <span>模型</span>
               <strong title={selectedModelName}>{selectedModelName}</strong>
@@ -218,9 +244,27 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
               onClick={() => showPage("thinking")}
             >
               <span>推理强度</span>
-              <strong>{thinkingLevelLabel(props.thinkingLevel)}</strong>
+              <strong>{backend && !props.thinkingLevel ? "跟随 Agent" : thinkingLevelLabel(props.thinkingLevel)}</strong>
               <ChevronRight size={16} />
             </button>
+          </div>
+        )}
+        {page === "agents" && canSelectBackend && (
+          <div className="pi-model-config-options">
+            <button className="pi-model-config-back" data-pi-menu-item type="button" role="menuitem" onClick={() => showPage("root")}>
+              <ChevronLeft size={15} />Agent
+            </button>
+            <section>
+              {[{ id: "", name: "默认" }, ...enabled].map((item) => (
+                <button key={item.id} data-pi-menu-item type="button" role="menuitemradio" aria-checked={item.id === backend}
+                  onClick={() => {
+                    if (item.id !== backend) props.agents?.onSelect?.(item.id);
+                    showPage("models");
+                  }}>
+                  <span>{item.name}</span>{item.id === backend && <Check size={14} />}
+                </button>
+              ))}
+            </section>
           </div>
         )}
         {page === "models" && (
@@ -235,6 +279,13 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
               <ChevronLeft size={15} />
               <span>模型</span>
             </button>
+            {backend && canSelectBackend && <section>
+              <button data-pi-menu-item type="button" role="menuitem" onClick={() => {
+                props.agents?.onSelect?.(backend);
+                close();
+              }}>{info?.settings.defaultModel ? "使用默认模型" : "跟随 Agent"}</button>
+              {props.agents?.loading && <h3 role="status">正在获取模型…</h3>}
+            </section>}
             {groups.map((group) => (
               <section key={group.id}>
                 <h3>{group.label}</h3>

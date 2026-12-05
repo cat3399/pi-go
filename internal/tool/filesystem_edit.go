@@ -349,6 +349,12 @@ func applyEditsPreservingUnchangedLines(original, base string, edits []resolvedE
 	return out.String(), nil
 }
 
+// FilePatch formats a before/after pair without reading or changing the file.
+func FilePatch(path, before, after string) string {
+	_, patch, _ := makeEditDiff(path, before, after)
+	return patch
+}
+
 func makeEditDiff(path, before, after string) (display, patch string, firstChangedLine int) {
 	operations := lineDiff(splitDiffLines(before), splitDiffLines(after))
 	hunks := diffHunks(operations, 4)

@@ -1,0 +1,80 @@
+package acp
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os/exec"
+	"time"
+)
+
+// TurnRef identifies a locally observed turn. Supplementary data is optional:
+// a missing or ambiguous match cannot change the ACP conversation.
+type TurnRef struct {
+	InputHash, Model string
+	Started, Ended   time.Time
+}
+
+func (t TurnRef) matches(text string, start time.Time, precision time.Duration) bool {
+	if t.Started.IsZero() || !t.Ended.After(t.Started) ||
+		start.Before(t.Started.Truncate(precision)) || start.After(t.Ended) {
+		return false
+	}
+	hash := sha256.Sum256([]byte(text))
+	return t.InputHash == hex.EncodeToString(hash[:])
+}
+
+type SearchRef struct {
+	Turn          TurnRef
+	CallID, Query string
+	Ambiguous     bool // disables fallback by query alone
+}
+
+type RequestTiming struct {
+	Output     uint64
+	Generation time.Duration
+}
+type Measurement struct {
+	Requests   []RequestTiming
+	Generation time.Duration // total time streaming model responses, excluding tool execution
+	SessionUSD *float64
+}
+
+// Readers are bound to a specific Agent session and executable at open time.
+// There is no client-supplied file path or query in a lookup.
+type LocalSession struct {
+	SearchOutput func(context.Context, SearchRef) string
+	Measure      func(context.Context, TurnRef, uint64) Measurement
+}
+
+func (a Adapter) LocalSession(p Program, cwd, id string) LocalSession {
+	switch a.ID {
+	case "antigravity":
+		return antigravitySession(p, id)
+	case "opencode":
+		return opencodeSession(p, cwd, id)
+	default:
+		return LocalSession{}
+	}
+}
+
+type exportBuffer []byte
+
+func (b *exportBuffer) Write(p []byte) (int, error) {
+	if len(p) > (32<<20)-len(*b) {
+		return 0, errors.New("oversize session detail")
+	}
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func readDetails(ctx context.Context, cwd, path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
+	var buf exportBuffer
+	cmd.Dir, cmd.Stdout, cmd.WaitDelay = cwd, &buf, time.Second
+	err := cmd.Run()
+	return buf, err
+}

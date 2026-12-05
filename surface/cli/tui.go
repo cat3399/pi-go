@@ -75,7 +75,8 @@ func (c CommandLine) runTUI(ctx context.Context, args []string, stdin io.Reader,
 	}
 
 	service, err := application.NewService(application.ServiceOptions{
-		Context: ctx, Production: config,
+		NativeOnly: true,
+		Context:    ctx, Production: config,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "pi-go tui:", err)

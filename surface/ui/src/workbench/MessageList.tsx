@@ -1,3 +1,4 @@
+import { toolActivity, toolGroup, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
 import { writeClipboardText } from "../clipboard";
 import {
   createContext,
@@ -9,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, GitFork, Info, LoaderCircle, Pencil, Search, SquareTerminal } from "lucide-react";
+import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, LoaderCircle, Pencil, Search, SquareTerminal } from "lucide-react";
 import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock } from "../contracts";
 import { MarkdownBody } from "../content/MarkdownBody";
 import { ImagePreview } from "../primitives/ImagePreview";
@@ -26,7 +27,8 @@ import type { SessionImageCache } from "./session-images";
 import type { ApplicationDataStore, HistoryWindow, ScrollPosition } from "./application-data";
 
 const ImageCacheContext = createContext<SessionImageCache | null>(null);
-const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string } | null>(null);
+const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string } | null>(null);
+const RunningTurnContext = createContext(false);
 const ToolCallsContext = createContext<Set<string>>(new Set());
 const ToolResultEntriesContext = createContext<Map<string, string>>(new Map());
 
@@ -57,6 +59,8 @@ interface MessageListProps {
   compacting: boolean;
   mobile: boolean;
   anchorsEnabled: boolean;
+  cwd?: string;
+  onPreviewFile?(path: string): void;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
   onEdit?(entryId: string, text: string): Promise<void>;
@@ -123,31 +127,9 @@ function toolCallID(block: MessageContentBlock): string {
   return typeof block.id === "string" ? block.id : "";
 }
 
-function toolCallName(block: MessageContentBlock): string {
-  if (typeof block.toolName === "string") return block.toolName;
-  return typeof block.name === "string" ? block.name : "tool";
-}
-
-function toolCallInput(block: MessageContentBlock): unknown {
-  if (block.input && typeof block.input === "object") return block.input;
-  if (block.arguments && typeof block.arguments === "object") return block.arguments;
-  return {};
-}
-
 function resultText(message: AgentMessage | undefined): string {
   if (!message) return "";
   return messageText(message);
-}
-
-function toolInputRecord(block: MessageContentBlock): Record<string, unknown> {
-  const value = toolCallInput(block);
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
-}
-
-function inputString(input: Record<string, unknown>, key: string): string {
-  return typeof input[key] === "string" ? input[key] as string : "";
 }
 
 type FileChangeKind = "context" | "added" | "removed" | "separator";
@@ -157,12 +139,6 @@ interface FileChangeLine {
   oldLine?: number;
   newLine?: number;
   text: string;
-}
-
-function recordValue(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
 }
 
 function fileName(path: string): string {
@@ -243,7 +219,7 @@ function editFallbackLines(input: Record<string, unknown>): FileChangeLine[] {
   return rows;
 }
 
-function fileChangeLines(name: string, input: Record<string, unknown>, result?: AgentMessage): FileChangeLine[] {
+function fileChangeLines(name: string, input: Record<string, unknown>, details: Record<string, unknown>): FileChangeLine[] {
   if (name === "write") {
     return contentLines(inputString(input, "content")).map((text, index) => ({
       kind: "added",
@@ -251,7 +227,6 @@ function fileChangeLines(name: string, input: Record<string, unknown>, result?: 
       text,
     }));
   }
-  const details = recordValue(result?.details);
   const patch = details && typeof details.patch === "string" ? details.patch : "";
   const parsed = patch ? parseUnifiedPatch(patch) : [];
   if (parsed.length > 0) return parsed;
@@ -260,9 +235,8 @@ function fileChangeLines(name: string, input: Record<string, unknown>, result?: 
   return displayRows.length > 0 ? displayRows : editFallbackLines(input);
 }
 
-function fileChangeCopyValue(name: string, input: Record<string, unknown>, result?: AgentMessage): string {
+function fileChangeCopyValue(name: string, input: Record<string, unknown>, details: Record<string, unknown>): string {
   if (name === "write") return inputString(input, "content");
-  const details = recordValue(result?.details);
   if (details && typeof details.patch === "string" && details.patch) return details.patch;
   if (details && typeof details.diff === "string" && details.diff) return details.diff;
   return (Array.isArray(input.edits) ? input.edits : []).flatMap((value) => {
@@ -272,14 +246,25 @@ function fileChangeCopyValue(name: string, input: Record<string, unknown>, resul
   }).join("\n");
 }
 
+function ToolFileLink({ path }: { path: string }) {
+  const history = useContext(HistoryContext);
+  const absolute = /^(?:[a-z]:[\\/]|[\\/])/i.test(path) ? path : history?.cwd ? history.cwd + "/" + path : "";
+  if (!history?.onPreviewFile || !path || !absolute) return <span>{fileName(path)}</span>;
+  return <button type="button" className="pi-tool-file-link" title={absolute}
+    aria-label={`预览 ${fileName(path)}`} onClick={() => history.onPreviewFile?.(absolute)}>
+    {fileName(path)} <ArrowUpRight size={13} />
+  </button>;
+}
+
 function FileChangeCard({
-  rows,
+  rows, details,
   name,
   input,
   result,
   streaming,
 }: {
   rows: FileChangeLine[];
+  details: Record<string, unknown>;
   name: string;
   input: Record<string, unknown>;
   result?: AgentMessage;
@@ -288,7 +273,7 @@ function FileChangeCard({
   const [copied, setCopied] = useState(false);
   const viewportRef = useRef<HTMLDivElement>(null);
   const path = inputString(input, "path");
-  const copyValue = fileChangeCopyValue(name, input, result);
+  const copyValue = fileChangeCopyValue(name, input, details);
   const failed = result?.isError === true;
   const complete = Boolean(result && !result.partial);
   const running = streaming || result?.partial === true;
@@ -302,7 +287,7 @@ function FileChangeCard({
   return (
     <section className={`pi-file-change ${failed ? "is-error" : running && !complete ? "is-running" : ""}`}>
       <header className="pi-file-change-header">
-        <span className="pi-file-change-name" title={path}>{fileName(path)}</span>
+        <span className="pi-file-change-name" title={path}><ToolFileLink path={path} /></span>
         {(failed || !complete) && (
           <span className="pi-file-change-status">
             {running && !complete ? (name === "write" ? "写入中" : "修改中") : failed ? "失败" : "等待"}
@@ -339,33 +324,7 @@ function FileChangeCard({
   );
 }
 
-function toolPresentation(name: string, input: Record<string, unknown>, complete: boolean) {
-  switch (name) {
-    case "read":
-      return { icon: BookOpen, verb: complete ? "已读取" : "正在读取", target: inputString(input, "path"), card: "文件" };
-    case "write":
-      return { icon: FilePenLine, verb: complete ? "已写入" : "正在写入", target: inputString(input, "path"), card: "写入" };
-    case "edit":
-      return { icon: FilePenLine, verb: complete ? "已编辑" : "正在编辑", target: inputString(input, "path"), card: "编辑" };
-    case "grep":
-      return {
-        icon: Search,
-        verb: complete ? "已搜索" : "正在搜索",
-        target: [inputString(input, "pattern"), inputString(input, "path")].filter(Boolean).join(" · "),
-        card: "搜索",
-      };
-    case "find":
-      return { icon: Search, verb: complete ? "已查找" : "正在查找", target: inputString(input, "pattern"), card: "查找" };
-    case "ls":
-      return { icon: BookOpen, verb: complete ? "已读取目录" : "正在读取目录", target: inputString(input, "path") || ".", card: "目录" };
-    case "terminal":
-      return { icon: SquareTerminal, verb: "终端", target: inputString(input, "command") || inputString(input, "id"), card: "终端" };
-    case "bash":
-      return { icon: SquareTerminal, verb: complete ? "已运行" : "正在运行", target: inputString(input, "command"), card: "Shell" };
-    default:
-      return { icon: SquareTerminal, verb: complete ? "已调用" : "正在调用", target: name, card: name };
-  }
-}
+const groupIcons = { bash: SquareTerminal, edit: FilePenLine, read: BookOpen, search: Search, web: Globe };
 
 function ToolDataSection(props: {
   entryId?: string;
@@ -399,6 +358,25 @@ function ToolDataSection(props: {
   );
 }
 
+// The same result section handles inline and on-demand text. No agent or
+// file identity is selected by the view.
+function useToolOutput(entryId: string | undefined, needed: boolean) {
+  const history = useContext(HistoryContext);
+  const running = useContext(RunningTurnContext);
+  const [extra, setExtra] = useState<{ id: string; text: string } | null>(null);
+  const data = history?.data, sessionId = history?.sessionId, generation = history?.generation;
+  useEffect(() => {
+    if (!needed || running || !entryId || !data || !sessionId || !generation || extra?.id === entryId) return;
+    let current = true;
+    void data.read(sessionId, "tool-output", { entryId, generation }, true).then(
+      ({ data: value }) => { if (current && value.text) setExtra({ id: entryId, text: value.text }); },
+      () => {}, // Unavailable supplementary data leaves the original result intact.
+    );
+    return () => { current = false; };
+  }, [needed, running, entryId, data, sessionId, generation, extra?.id]);
+  return extra && extra.id === entryId ? extra.text : "";
+}
+
 function ToolCall({
   block,
   result,
@@ -410,43 +388,43 @@ function ToolCall({
   result?: AgentMessage;
   streaming: boolean;
 }) {
-  const name = toolCallName(block);
   const resultEntryId = useContext(ToolResultEntriesContext).get(toolCallID(block));
   const [expanded, setExpanded] = useDisclosure("tool", toolCallID(block), false);
-  const input = toolInputRecord(block);
-  const output = resultText(result);
+  const presentation = useMemo(() => toolActivity(block, result), [block, result]);
+  const { input, command, terminalId, query } = presentation;
+  const inline = resultText(result);
+  const extra = useToolOutput(resultEntryId, expanded && presentation.deferredOutput && !inline);
+  const output = inline || extra;
   const failed = result?.isError === true;
   const complete = Boolean(result && !result.partial);
   const running = streaming || result?.partial === true;
-  const presentation = toolPresentation(name, input, complete);
-  const Icon = presentation.icon;
-  const serializedInput = JSON.stringify(input, null, 2);
-  const command = inputString(input, "command");
-  const details = recordValue(result?.details);
-  const terminalId = name === "terminal"
-    ? typeof details?.terminalId === "string" ? details.terminalId : inputString(input, "id")
-    : "";
+  const Icon = presentation.group ? groupIcons[presentation.group] : SquareTerminal;
   const canOpenTerminal = Boolean(terminalId && onOpenTerminal);
-  const inputCopyValue = name === "bash" ? command : serializedInput;
-  const hasFileChange = name === "edit" || name === "write";
+  const inputCopyValue = command || JSON.stringify(input, null, 2);
   const change = useMemo(() => {
-    if (!hasFileChange) return null;
-    const rows = fileChangeLines(name, input, result);
+    if (!presentation.changes.length) return null;
     let additions = 0, removals = 0;
-    for (const line of rows) {
-      if (line.kind === "added") additions++;
-      else if (line.kind === "removed") removals++;
-    }
-    return { rows, additions, removals };
-  }, [hasFileChange, name, input, result]);
+    const files = presentation.changes.map((file) => {
+      const rows = fileChangeLines(file.name, file.input, file.details);
+      for (const line of rows) {
+        if (line.kind === "added") additions++;
+        else if (line.kind === "removed") removals++;
+      }
+      return { ...file, rows };
+    });
+    return { files, additions, removals };
+  }, [presentation]);
+  const hasFileChange = Boolean(change);
 
   return (
     <div className={`pi-tool ${failed ? "is-error" : running && !complete ? "is-running" : ""} ${expanded ? "is-open" : ""}`} data-entry-id={!output || hasFileChange && !failed ? resultEntryId : undefined}>
       <div className="pi-tool-heading">
         <button className="pi-tool-summary" type="button" aria-expanded={canOpenTerminal ? undefined : expanded} title={canOpenTerminal ? "打开终端" : undefined} onClick={() => canOpenTerminal ? onOpenTerminal?.(terminalId) : setExpanded((value) => !value)}>
           <Icon size={15} />
-          <span>{failed ? "调用失败" : presentation.verb}</span>
-          {presentation.target && <code>{presentation.target}</code>}
+          <span>{presentation.status === "interrupted" ? "调用中断" : presentation.status === "cancelled" ? "已取消" : failed ? "调用失败" : presentation.verb}</span>
+          {presentation.target && <code title={presentation.target}>{presentation.target}</code>}
+          {presentation.matches !== null && <span>{presentation.matches} 项匹配</span>}
+          {presentation.exitCode !== null && <span>退出码 {presentation.exitCode}</span>}
           {change && !failed && (
             <span className="pi-file-change-stats" aria-label={`${change.additions} 行新增，${change.removals} 行删除`}>
               <span className="is-added">+{change.additions}</span>
@@ -460,11 +438,15 @@ function ToolCall({
       {expanded && (
         <div className={`pi-tool-body ${hasFileChange ? "is-file-change" : ""}`}>
           {change ? (
-            <FileChangeCard rows={change.rows} name={name} input={input} result={result} streaming={streaming} />
+            change.files.map((file, index) => (
+              <FileChangeCard key={index} {...file} result={result} streaming={streaming} />
+            ))
           ) : (
             <>
               <div className="pi-tool-card-header">
                 <span>{presentation.card}</span>
+                {presentation.file && <ToolFileLink path={presentation.file} />}
+                {command && presentation.path && <code>{presentation.path}</code>}
                 {(failed || !complete) && (
                   <span className="pi-tool-card-status">
                     {running && !complete ? "运行中" : failed ? "失败" : "等待"}
@@ -472,13 +454,18 @@ function ToolCall({
                 )}
               </div>
               <ToolDataSection kind="input" value={inputCopyValue}>
-                <pre className="pi-tool-input">{name === "bash" ? `$ ${command}` : serializedInput}</pre>
+                <pre className="pi-tool-input">{command ? `$ ${command}` : inputCopyValue}</pre>
               </ToolDataSection>
             </>
           )}
           {output && (!hasFileChange || failed) && (
             <ToolDataSection kind="output" value={output} entryId={resultEntryId}>
-              <pre className="pi-tool-output">{output}</pre>
+              {presentation.markdownOutput ? <MarkdownBody loadImages={false}>{output}</MarkdownBody> : (
+                <pre className="pi-tool-output">{matchSegments(output, query).map((part, index) => (
+                  <span key={index}>{index > 0 && <mark>{query}</mark>}{part}</span>
+                ))}</pre>
+              )}
+              {presentation.truncated && <small>结果已截断</small>}
             </ToolDataSection>
           )}
           {result && contentBlocks(result).map((image, index) => image.type === "image" ? (
@@ -490,17 +477,8 @@ function ToolCall({
   );
 }
 
-function processKind(block: MessageContentBlock): "bash" | "edit" | "read" | "search" | null {
-  const name = toolCallName(block);
-  if (name === "bash") return "bash";
-  if (name === "edit" || name === "write") return "edit";
-  if (name === "read" || name === "ls") return "read";
-  if (name === "grep" || name === "find") return "search";
-  return null;
-}
-
 function ProcessGroup(props: {
-  kind: NonNullable<ReturnType<typeof processKind>>;
+  kind: ProcessGroupName;
   blocks: MessageContentBlock[];
   toolResults: Map<string, AgentMessage>;
   streaming: boolean;
@@ -520,13 +498,13 @@ function ProcessGroup(props: {
   const complete = props.blocks.every((block) => { const result = props.toolResults.get(toolCallID(block)); return Boolean(result && !result.partial); });
   const failed = props.blocks.some((block) => props.toolResults.get(toolCallID(block))?.isError === true);
   const labels = {
-    bash: "运行了命令",
+    bash: complete ? "运行了命令" : "正在运行命令",
+    web: complete ? "已检索网页" : "正在检索网页",
     edit: complete ? "已编辑文件" : "正在编辑文件",
     read: complete ? "已读取文件" : "正在读取文件",
     search: complete ? "已搜索文件" : "正在搜索文件",
   };
-  const icons = { bash: SquareTerminal, edit: FilePenLine, read: BookOpen, search: Search };
-  const Icon = icons[props.kind];
+  const Icon = groupIcons[props.kind];
 
   return (
     <div className={`pi-process-group ${failed ? "is-error" : ""} ${expanded ? "is-open" : ""}`}>
@@ -681,12 +659,12 @@ function Message({
       index += 1;
       continue;
     }
-    const kind = block.type === "toolCall" ? processKind(block) : null;
+    const kind = block.type === "toolCall" ? toolGroup(block, toolResults.get(toolCallID(block))) : null;
     if (kind) {
       const grouped: MessageContentBlock[] = [];
       while (index < blocks.length) {
         const candidate = blocks[index];
-        if (!candidate || candidate.type !== "toolCall" || processKind(candidate) !== kind) break;
+        if (!candidate || candidate.type !== "toolCall" || toolGroup(candidate, toolResults.get(toolCallID(candidate))) !== kind) break;
         grouped.push(candidate);
         index += 1;
       }
@@ -1149,9 +1127,11 @@ function Turn(props: {
           </button>
           {expanded && <div ref={processRef} className="pi-turn-process-body" data-run-start={detail?.start} data-run-end={detail?.end}>
             {detail?.older && <button className="pi-history-more" data-run-page="older" type="button" disabled={loading} aria-busy={loading} onClick={() => void load("older")}>{loading && <LoaderCircle className="pi-loading-spinner" size={13} />}{loading ? "正在加载过程…" : "查看更早的过程"}</button>}
-            {processMessages.map(({ message, entryId }, index) => <Message {...messageProps}
-              key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
-              editing={props.editingEntryId === entryId} streaming={message === props.streamingMessage} process />)}
+            <RunningTurnContext.Provider value={running}>
+              {processMessages.map(({ message, entryId }, index) => <Message {...messageProps}
+                key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
+                editing={props.editingEntryId === entryId} streaming={message === props.streamingMessage} process />)}
+            </RunningTurnContext.Provider>
             {loading && !detail && <div className="pi-process-loading" role="status"><LoaderCircle className="pi-loading-spinner" size={14} />正在加载过程…</div>}
             {error && <button className="pi-history-more is-error" type="button" onClick={() => void load(lastDirectionRef.current)}>加载失败，点击重试</button>}
             {(detail?.newer || detail?.latestAvailable || running && detail && !detail.following) && <button className="pi-history-more" data-run-page="newer" type="button" disabled={loading} aria-busy={loading} onClick={() => void load("newer")}>{loading && <LoaderCircle className="pi-loading-spinner" size={13} />}{loading ? "正在加载过程…" : "查看后续过程"}</button>}
@@ -1165,7 +1145,9 @@ function Turn(props: {
 }
 
 export function MessageList(props: MessageListProps) {
-  const history = useMemo(() => ({ data: props.data, sessionId: props.sessionId, generation: props.historyWindow?.version.generation ?? "" }), [props.data, props.sessionId, props.historyWindow?.version.generation]);
+  const history = useMemo(() => ({ data: props.data, sessionId: props.sessionId,
+    generation: props.historyWindow?.version.generation ?? "", cwd: props.cwd, onPreviewFile: props.onPreviewFile,
+  }), [props.data, props.sessionId, props.historyWindow?.version.generation, props.cwd, props.onPreviewFile]);
   const detailed = props.historyWindow?.pages.flatMap((page) => page.runs.flatMap((run) =>
     props.data.runDetails(props.sessionId, run.id)?.pages.flatMap((page) => page.items) ?? [])) ?? [];
   const allMessages = [...props.messages, ...detailed.flatMap((item) => item.message ? [item.message] : [])];

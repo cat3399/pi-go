@@ -5,7 +5,39 @@ export interface SelectedModel {
   modelId: string;
 }
 
+export interface BackendSettings {
+  enabled: boolean;
+  defaultModel?: string;
+  executable?: string;
+  arguments?: string[];
+}
+
+export interface BackendInfo {
+  loginStatus?: "used" | "authenticated" | "required" | "";
+  id: string;
+  name: string;
+  path: string;
+  loginCommand: string;
+  settings: BackendSettings;
+}
+
+export interface BackendModel {
+  id: string;
+  name: string;
+  levels: string[] | null;
+}
+
+export interface BackendProbe {
+  loginStatus?: "used" | "authenticated" | "required" | "";
+  version: string;
+  loadSession: boolean;
+  models: BackendModel[];
+  modelError: string;
+  logins: { id: string; name: string }[];
+}
+
 export interface SessionInfo {
+  backend?: string;
   path: string;
   id: string;
   cwd: string;
@@ -140,6 +172,9 @@ export interface TokenUsageInfo {
 }
 
 export interface SessionRuntimeState {
+  statsRevision?: number;
+  backend?: string;
+  backendModels?: BackendModel[];
   sessionId?: string;
   cwd?: string;
   thinkingLevel?: string;
@@ -378,6 +413,7 @@ export interface ResourceRevision {
 }
 
 export interface SessionResources {
+  "tool-output": { text: string };
   runs: RunsPage;
   history: HistoryPage;
   nodes: NodesPage;
@@ -388,6 +424,7 @@ export interface SessionResources {
 }
 
 export interface CreateSessionRequest {
+  backend?: string;
   cwd: string;
   provider?: string;
   modelId?: string;
@@ -458,7 +495,15 @@ export interface SessionStatsInfo {
     cacheWrite: number;
     total: number;
   };
-  cost: number;
+  cost: number | null;
+  costCurrency?: string;
+  usageCoverage?: { reported: number; turns: number };
+  latestTurn?: {
+    usage: TokenUsageInfo | null;
+    tokensPerSecond: number | null;
+    averageTokensPerSecond: number | null;
+    requests?: { output: number; generationSeconds: number; tokensPerSecond: number | null }[];
+  };
   contextUsage?: ContextUsage;
 }
 
@@ -483,6 +528,9 @@ export interface ApplicationClient {
   sessionView(sessionId: string, leafId?: string): Promise<SessionView>;
   readResource<K extends keyof SessionResources>(sessionId: string, kind: K, query?: ReadResourceRequest, known?: string): Promise<ResourceResponse<SessionResources[K]>>;
   createSession(input: CreateSessionRequest): Promise<CreateSessionResult>;
+  backends?(): Promise<BackendInfo[]>;
+  saveBackend?(id: string, settings: BackendSettings): Promise<void>;
+  probeBackend?(id: string, login?: string): Promise<BackendProbe>;
   models(cwd: string): Promise<ModelsView>;
   syncBuiltinModels(): Promise<ModelSyncResult>;
   modelProviders(cwd: string): Promise<ModelProviderInfo[]>;

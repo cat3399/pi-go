@@ -180,6 +180,12 @@ func decodeCommand(line []byte, promptSource agent.InputSource) (decodedCommand,
 			Summarize: input.Summarize, CustomInstructions: input.CustomInstructions,
 			ReplaceInstructions: input.ReplaceInstructions, Label: input.Label,
 		}}
+	case "set_backend_effort":
+		level, err := requiredString(input.Level, "level")
+		if err != nil {
+			return decoded, err
+		}
+		decoded.command = application.SetBackendEffort{Level: level}
 	case string(application.CommandSetThinkingLevel):
 		level, err := requiredString(input.Level, "level")
 		if err != nil {

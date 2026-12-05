@@ -32,7 +32,7 @@ import type { ToolPreset } from "../tool-presets";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { modelThinkingChoices } from "./model-thinking";
-import { ModelConfigControl, thinkingLevelLabel } from "./ModelConfigControl";
+import { type AgentSelection, ModelConfigControl, thinkingLevelLabel } from "./ModelConfigControl";
 import type { SendBehavior } from "./useApplicationController";
 import { draftRevision, type ComposerDraft, type DraftFile } from "./composer-drafts";
 import { useBackNavigation } from "../primitives/useBackNavigation";
@@ -42,6 +42,7 @@ interface ComposerProps {
   centered: boolean;
   active: boolean;
   mobile: boolean;
+  agents?: AgentSelection;
   models: ModelsView | null;
   model: SelectedModel | null;
   thinkingLevel: string;
@@ -207,9 +208,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       : matchSlashCommands(
           query.argumentMode ? argumentCommands : props.slashCommands,
           query.query,
-          !query.argumentMode,
+          !query.argumentMode, Boolean(props.agents?.backend),
         ),
-    [argumentCommands, props.slashCommands, query],
+    [argumentCommands, props.slashCommands, props.agents?.backend, query],
   );
   const slashMenuOpen = query !== null && !slashDismissed && (!query.argumentMode || argumentCommand);
   useBackNavigation(Boolean(slashMenuOpen), () => setSlashDismissed(true), 70);
@@ -303,7 +304,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const send = async () => {
     const value = text.trim();
-    if (!value || submitting || (props.busy && draftState.content.images.length > 0)) return;
+    if (!value || submitting || (props.busy && (props.agents?.backend || draftState.content.images.length > 0))) return;
     const draft = props.draft;
     const pending = draft.beginSend();
     if (!pending) return;
@@ -694,7 +695,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         )}
         rows={1}
         value={text}
-        placeholder={props.busy
+        placeholder={props.busy && props.agents?.backend ? "任务进行中，可以先写下一条消息" : props.busy
           ? (props.streamingInputBehavior === "steer" ? "输入消息以插入当前运行" : "输入消息以排到当前运行之后")
           : (props.mobile ? "输入消息，回车换行" : "输入消息 · / 命令 · Shift+Enter 换行")}
         aria-label="消息"
@@ -777,14 +778,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               />
             )}
             <ModelConfigControl
+              agents={props.agents}
               models={props.models}
               model={props.model}
               thinkingLevel={props.thinkingLevel}
-              disabled={props.busy}
+              disabled={props.busy || submitting}
               onModelChange={props.onModelChange}
               onThinkingLevelChange={props.onThinkingLevelChange}
             />
-            {props.busy && (!text.trim() || images.length > 0) ? (
+            {props.busy && (props.agents?.backend || !text.trim() || images.length > 0) ? (
               <button
                 className="pi-stop-button"
                 type="button"

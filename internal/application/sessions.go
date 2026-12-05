@@ -14,6 +14,7 @@ import (
 // SessionInfo is the surface-neutral session-list projection. Presentation
 // adapters decide how to format timestamps and which aliases to expose.
 type SessionInfo struct {
+	Backend                string
 	Path                   string
 	ID                     string
 	CWD                    string
@@ -57,7 +58,13 @@ func (s *Service) ListSessions() ([]SessionInfo, error) {
 	for _, info := range live {
 		byID[info.ID] = discoveredSessionInfo(info, pathIDs)
 	}
-	result := make([]SessionInfo, 0, len(byID))
+	result, err := s.backendSessions()
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		result = make([]SessionInfo, 0, len(byID))
+	}
 	for _, info := range byID {
 		result = append(result, info)
 	}
@@ -145,6 +152,21 @@ func cleanPathKey(value string) string {
 
 func (s *Service) SnapshotSession(id, leafID string) (SessionSnapshot, error) {
 	revision := s.CurrentRevision()
+	if backendID(id) && !s.nativeOnly {
+		m, err := s.open(s.ctx, id)
+		if err != nil {
+			return SessionSnapshot{}, err
+		}
+		x := m.external
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		v, err := x.view.history.manager.ReadSnapshot(session.SnapshotOptions{LeafID: leafID, IncludeContext: true, IncludeTree: true})
+		if err != nil {
+			return SessionSnapshot{}, err
+		}
+		state := x.stateLocked()
+		return SessionSnapshot{Revision: revision, Version: v.Version, SessionID: id, Info: x.view.binding.Info, LeafID: v.LeafID, Tree: v.Tree, Entries: v.Entries, Context: v.Context, LiveState: &state, LatestUsage: v.LatestUsage}, nil
+	}
 	manager, managed, closeManager, err := s.sessionManagerForRead(id)
 	if err != nil {
 		return SessionSnapshot{}, err
@@ -211,13 +233,20 @@ func (s *Service) SessionExists(id string) (bool, error) {
 	if _, ok := s.active(id); ok {
 		return true, nil
 	}
+	if backendID(id) && !s.nativeOnly {
+		_, err := s.binding(id)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 	_, found, err := s.findSession(id)
 	return found, err
 }
 
 func (s *Service) RenameSession(ctx context.Context, id, name string) error {
 	ctx = normalizeContext(ctx)
-	if _, ok := s.active(id); ok {
+	if _, ok := s.active(id); ok || backendID(id) {
 		_, err := s.Dispatch(ctx, id, SetSessionNameCommand{Name: name})
 		return err
 	}

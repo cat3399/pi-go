@@ -58,6 +58,7 @@ type ProjectInfo struct {
 }
 
 type CreateSessionRequest struct {
+	Backend       string                  `json:"backend,omitempty"`
 	CWD           string                  `json:"cwd"`
 	Provider      string                  `json:"provider,omitempty"`
 	ModelID       string                  `json:"modelId,omitempty"`
@@ -153,7 +154,7 @@ func CreateSession(ctx context.Context, api application.API, input CreateSession
 	if err != nil {
 		return CreateSessionResult{}, invalidRequest(err)
 	}
-	if (input.Provider == "") != (input.ModelID == "") {
+	if input.Backend == "" && (input.Provider == "") != (input.ModelID == "") {
 		return CreateSessionResult{}, invalidRequest(errors.New("provider and modelId must be provided together"))
 	}
 	if input.ToolNames != nil && *input.ToolNames == nil {
@@ -167,7 +168,7 @@ func CreateSession(ctx context.Context, api application.API, input CreateSession
 		toolNames = append(toolNames, (*input.ToolNames)...)
 	}
 	state, err := api.NewSession(ctx, application.NewSessionOptions{
-		CWD: resolved, Provider: input.Provider, ModelID: input.ModelID,
+		Backend: input.Backend, CWD: resolved, Provider: input.Provider, ModelID: input.ModelID,
 		ToolNames: toolNames, HasToolNames: input.ToolNames != nil, ThinkingLevel: input.ThinkingLevel,
 	})
 	if err != nil {

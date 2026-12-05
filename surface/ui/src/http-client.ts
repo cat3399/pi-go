@@ -5,6 +5,7 @@ import type {
   ApplicationEventEnvelope,
   ApplicationSnapshot,
   AuthState,
+  BackendInfo, BackendSettings, BackendProbe,
   CreateSessionRequest,
   CreateSessionResult,
   DirectoryView,
@@ -242,6 +243,18 @@ export class RemoteApplicationClient implements ApplicationClient {
       method: "POST",
       body: JSON.stringify(input),
     });
+  }
+
+  backends(): Promise<BackendInfo[]> {
+    return this.request("/api/v1/backends");
+  }
+
+  saveBackend(id: string, settings: BackendSettings): Promise<void> {
+    return this.request(`/api/v1/backends/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(settings) });
+  }
+
+  probeBackend(id: string, login?: string): Promise<BackendProbe> {
+    return this.request(`/api/v1/backends/${encodeURIComponent(id)}/probe`, { method: "POST", body: JSON.stringify({ login }) });
   }
 
   models(cwd: string): Promise<ModelsView> {
