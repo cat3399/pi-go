@@ -101,12 +101,12 @@ export function ContextUsageIndicator({
     ? `${usage.tokens === null ? "—" : formatTokens(usage.tokens)} / ${formatTokens(usage.contextWindow)} · ${typeof rawPercent === "number" ? `${rawPercent.toFixed(1)}%` : "未知"}`
     : "尚无数据";
   const { latestUsage, latestTokensPerSecond, total } = reportedUsage(sessionStats, messageUsage, messageSpeed);
-  const latestRows: Array<[string, string]> = latestUsage ? [
-    ["输入", formatTokens(promptTokens(latestUsage))],
-    ["缓存", cacheRate(latestUsage)],
-    ["输出", formatTokens(latestUsage.output)],
+  const latestRows: Array<[string, string]> = [
+    ["输入", latestUsage ? formatTokens(promptTokens(latestUsage)) : "—"],
+    ["缓存", latestUsage ? cacheRate(latestUsage) : "—"],
+    ["输出", latestUsage ? formatTokens(latestUsage.output) : "—"],
     ["TPS", formatTokensPerSecond(latestTokensPerSecond)],
-  ] : [["输入", "—"], ["缓存", "—"], ["输出", "—"], ["TPS", "—"]];
+  ];
   const cumulativeRows: Array<[string, string]> = [
     ["输入", total ? formatTokens(promptTokens(total)) : "—"],
     ["输出", total ? formatTokens(total.output) : "—"],
@@ -155,7 +155,7 @@ export function ContextUsageIndicator({
           <strong>{contextDetail}</strong>
         </div>
         <section>
-          <h3>最近一轮</h3>
+          <h3>最近一次请求</h3>
           <DetailRows rows={latestRows} />
         </section>
         <section>

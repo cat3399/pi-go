@@ -502,7 +502,7 @@ export interface SessionStatsInfo {
     usage: TokenUsageInfo | null;
     tokensPerSecond: number | null;
     averageTokensPerSecond: number | null;
-    requests?: { output: number; generationSeconds: number; tokensPerSecond: number | null }[];
+    requests?: { output: number; generationSeconds: number; tokensPerSecond: number | null; usage?: TokenUsageInfo | null }[];
   };
   contextUsage?: ContextUsage;
 }

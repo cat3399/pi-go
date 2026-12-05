@@ -610,8 +610,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               model={controller.selectedModel}
               thinkingLevel={controller.thinkingLevel}
               contextUsage={controller.runtimeState?.contextUsage ?? controller.sessionStats?.contextUsage ?? null}
-              latestUsage={latestUsage}
-              latestTokensPerSecond={latestTokensPerSecond}
+              latestUsage={controller.backend ? null : latestUsage}
+              latestTokensPerSecond={controller.backend ? null : latestTokensPerSecond}
               sessionStats={controller.sessionStats}
               busy={controller.busy}
               streamingInputBehavior={streamingInputBehavior}

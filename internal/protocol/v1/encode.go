@@ -322,7 +322,11 @@ func statsWire(value application.GetSessionStatsResult) map[string]any {
 		if len(a.Requests) > 0 {
 			reqs := make([]map[string]any, 0, len(a.Requests))
 			for _, req := range a.Requests {
-				reqs = append(reqs, map[string]any{"output": req.Output, "generationSeconds": req.Generation.Seconds(), "tokensPerSecond": req.TokensPerSecond})
+				r := map[string]any{"output": req.Output, "generationSeconds": req.Generation.Seconds(), "tokensPerSecond": req.TokensPerSecond, "usage": nil}
+				if u := req.Usage; u != nil {
+					r["usage"] = map[string]uint64{"input": u.Input(), "output": u.Output(), "cacheRead": u.CacheRead(), "cacheWrite": u.CacheWrite(), "totalTokens": u.TotalTokens()}
+				}
+				reqs = append(reqs, r)
 			}
 			turn["requests"] = reqs
 		}

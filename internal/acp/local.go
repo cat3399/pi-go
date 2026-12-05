@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os/exec"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/llm"
 )
 
 // TurnRef identifies a locally observed turn. Supplementary data is optional:
@@ -34,6 +36,9 @@ type SearchRef struct {
 type RequestTiming struct {
 	Output     uint64
 	Generation time.Duration
+	// Usage is per model request, never the aggregate ACP prompt usage.
+	// Nil means the local reader cannot report that breakdown.
+	Usage *llm.Usage
 }
 type Measurement struct {
 	Requests   []RequestTiming
