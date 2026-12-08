@@ -1,4 +1,4 @@
-import { toolActivity, toolGroup, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
+import { toolActivity, partitionToolBlocks, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
 import { writeClipboardText } from "../clipboard";
 import {
   createContext,
@@ -653,32 +653,20 @@ function Message({
         ? "bash"
         : "assistant";
   const renderedBlocks: ReactNode[] = [];
-  for (let index = 0; index < blocks.length;) {
-    const block = blocks[index];
-    if (!block) {
-      index += 1;
-      continue;
-    }
-    const kind = block.type === "toolCall" ? toolGroup(block, toolResults.get(toolCallID(block))) : null;
-    if (kind) {
-      const grouped: MessageContentBlock[] = [];
-      while (index < blocks.length) {
-        const candidate = blocks[index];
-        if (!candidate || candidate.type !== "toolCall" || toolGroup(candidate, toolResults.get(toolCallID(candidate))) !== kind) break;
-        grouped.push(candidate);
-        index += 1;
-      }
+  for (const item of partitionToolBlocks(blocks, (candidate) => toolResults.get(toolCallID(candidate)))) {
+    if (item.kind === "group") {
       renderedBlocks.push(
         <ProcessGroup
-          key={`process-${index}-${kind}`}
-          kind={kind}
-          blocks={grouped}
+          key={`process-${item.startIndex}-${item.group}`}
+          kind={item.group}
+          blocks={item.blocks}
           toolResults={toolResults}
           streaming={streaming}
         />,
       );
       continue;
     }
+    const { block, index } = item;
     if (block.type === "text" && typeof block.text === "string" && block.text && !(message.role === "user" && editing)) {
       renderedBlocks.push(<MarkdownBody key={index} isStreaming={streaming}>{block.text}</MarkdownBody>);
     } else if (block.type === "thinking" && block.thinking) {
@@ -691,7 +679,6 @@ function Message({
     } else if (block.type === "image") {
       renderedBlocks.push(<MessageImage key={imageBlockKey(block, index)} block={block} alt={`消息图片 ${index + 1}`} />);
     }
-    index += 1;
   }
 
   const copy = async () => {

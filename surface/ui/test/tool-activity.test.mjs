@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchSegments, toolGroup, toolActivity } from "../src/workbench/tool-activity.ts";
+import { matchSegments, partitionToolBlocks, toolGroup, toolActivity } from "../src/workbench/tool-activity.ts";
 import { backendModels } from "../src/workbench/backend-models.ts";
 
 const call = (toolName, input) => ({ type: "toolCall", toolCallId: "t", toolName, input });
@@ -57,4 +57,22 @@ test("output delivery and presentation depend on capabilities, not the agent nam
   assert.equal(toolActivity(block, { ...result(fields), isError: true }).deferredOutput, false);
   assert.equal(toolActivity(block, result({ operation: "read" })).markdownOutput, false);
   assert.equal(toolActivity(block, result({ operation: "web-search" })).markdownOutput, false);
+});
+
+test("single tool call renders directly without a secondary process group", () => {
+  const single = partitionToolBlocks([call("read", { path: "a.txt" })], () => undefined);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].kind, "block");
+
+  const mixed = partitionToolBlocks([
+    call("read", { path: "a.txt" }),
+    call("bash", { command: "pwd" }),
+    call("read", { path: "b.txt" }),
+    call("read", { path: "c.txt" }),
+  ], () => undefined);
+  assert.deepEqual(mixed.map((item) => item.kind === "group" ? `${item.group}:${item.blocks.length}` : item.block.toolName), [
+    "read",
+    "bash",
+    "read:2",
+  ]);
 });
