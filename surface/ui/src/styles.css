@@ -6844,9 +6844,33 @@ input:-webkit-autofill:focus {
   .pi-agent-model span:first-child::after { content: none; }
 }
 
+.pi-middle-truncate {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: baseline;
+  vertical-align: bottom;
+  overflow: hidden;
+}
+
+.pi-middle-truncate-head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-middle-truncate-tail {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .pi-tool-file-link {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   gap: 3px;
   padding: 0;
   border: none;
@@ -6855,6 +6879,7 @@ input:-webkit-autofill:focus {
   font: inherit;
   cursor: pointer;
 }
+.pi-tool-file-link > svg { flex: 0 0 auto; }
 .pi-tool-file-link:hover { text-decoration: underline; }
 .pi-tool-output mark { color: var(--pi-text); background: color-mix(in srgb, #e5ad21 30%, transparent); border-radius: 3px; }
 
