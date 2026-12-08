@@ -1,4 +1,4 @@
-import { toolActivity, toolGroup, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
+import { toolActivity, partitionToolBlocks, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
 import { writeClipboardText } from "../clipboard";
 import {
   createContext,
@@ -14,6 +14,7 @@ import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLi
 import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock } from "../contracts";
 import { MarkdownBody } from "../content/MarkdownBody";
 import { ImagePreview } from "../primitives/ImagePreview";
+import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { OverlayScrollbar } from "../primitives/OverlayScrollbar";
 import { messageText, visibleMessage } from "./message";
 import { ElapsedClock, elapsedBetween } from "./elapsed-time";
@@ -249,10 +250,11 @@ function fileChangeCopyValue(name: string, input: Record<string, unknown>, detai
 function ToolFileLink({ path }: { path: string }) {
   const history = useContext(HistoryContext);
   const absolute = /^(?:[a-z]:[\\/]|[\\/])/i.test(path) ? path : history?.cwd ? history.cwd + "/" + path : "";
-  if (!history?.onPreviewFile || !path || !absolute) return <span>{fileName(path)}</span>;
+  const label = fileName(path);
+  if (!history?.onPreviewFile || !path || !absolute) return <MiddleTruncate text={label} />;
   return <button type="button" className="pi-tool-file-link" title={absolute}
-    aria-label={`预览 ${fileName(path)}`} onClick={() => history.onPreviewFile?.(absolute)}>
-    {fileName(path)} <ArrowUpRight size={13} />
+    aria-label={`预览 ${label}`} onClick={() => history.onPreviewFile?.(absolute)}>
+    <MiddleTruncate text={label} /> <ArrowUpRight size={13} />
   </button>;
 }
 
@@ -422,7 +424,13 @@ function ToolCall({
         <button className="pi-tool-summary" type="button" aria-expanded={canOpenTerminal ? undefined : expanded} title={canOpenTerminal ? "打开终端" : undefined} onClick={() => canOpenTerminal ? onOpenTerminal?.(terminalId) : setExpanded((value) => !value)}>
           <Icon size={15} />
           <span>{presentation.status === "interrupted" ? "调用中断" : presentation.status === "cancelled" ? "已取消" : failed ? "调用失败" : presentation.verb}</span>
-          {presentation.target && <code title={presentation.target}>{presentation.target}</code>}
+          {presentation.target && (
+            <code title={presentation.target}>
+              {!command && (presentation.path || presentation.file)
+                ? <MiddleTruncate text={presentation.target} />
+                : presentation.target}
+            </code>
+          )}
           {presentation.matches !== null && <span>{presentation.matches} 项匹配</span>}
           {presentation.exitCode !== null && <span>退出码 {presentation.exitCode}</span>}
           {change && !failed && (
@@ -653,32 +661,20 @@ function Message({
         ? "bash"
         : "assistant";
   const renderedBlocks: ReactNode[] = [];
-  for (let index = 0; index < blocks.length;) {
-    const block = blocks[index];
-    if (!block) {
-      index += 1;
-      continue;
-    }
-    const kind = block.type === "toolCall" ? toolGroup(block, toolResults.get(toolCallID(block))) : null;
-    if (kind) {
-      const grouped: MessageContentBlock[] = [];
-      while (index < blocks.length) {
-        const candidate = blocks[index];
-        if (!candidate || candidate.type !== "toolCall" || toolGroup(candidate, toolResults.get(toolCallID(candidate))) !== kind) break;
-        grouped.push(candidate);
-        index += 1;
-      }
+  for (const item of partitionToolBlocks(blocks, (candidate) => toolResults.get(toolCallID(candidate)))) {
+    if (item.kind === "group") {
       renderedBlocks.push(
         <ProcessGroup
-          key={`process-${index}-${kind}`}
-          kind={kind}
-          blocks={grouped}
+          key={`process-${item.startIndex}-${item.group}`}
+          kind={item.group}
+          blocks={item.blocks}
           toolResults={toolResults}
           streaming={streaming}
         />,
       );
       continue;
     }
+    const { block, index } = item;
     if (block.type === "text" && typeof block.text === "string" && block.text && !(message.role === "user" && editing)) {
       renderedBlocks.push(<MarkdownBody key={index} isStreaming={streaming}>{block.text}</MarkdownBody>);
     } else if (block.type === "thinking" && block.thinking) {
@@ -691,7 +687,6 @@ function Message({
     } else if (block.type === "image") {
       renderedBlocks.push(<MessageImage key={imageBlockKey(block, index)} block={block} alt={`消息图片 ${index + 1}`} />);
     }
-    index += 1;
   }
 
   const copy = async () => {

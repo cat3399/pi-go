@@ -104,7 +104,10 @@ type CycleThinkingLevelCommand struct{}
 type GetAvailableThinkingLevelsCommand struct{}
 type SetSteeringModeCommand struct{ Mode agent.QueueMode }
 type SetFollowUpModeCommand struct{ Mode agent.QueueMode }
-type CompactCommand struct{ CustomInstructions string }
+type CompactCommand struct {
+	CustomInstructions string
+	Async              bool
+}
 type AbortCompactionCommand struct{}
 type AbortBranchSummaryCommand struct{}
 type SetSessionNameCommand struct{ Name string }
@@ -119,6 +122,7 @@ type BashCommand struct {
 	Command            string
 	ExcludeFromContext bool
 	ExecutionID        *string
+	Async              bool
 }
 type AbortBashCommand struct{}
 type GetCommandsCommand struct{}
@@ -230,6 +234,8 @@ type GetAvailableThinkingLevelsResult struct{ Levels []provider.ThinkingLevel }
 type SetSteeringModeResult struct{}
 type SetFollowUpModeResult struct{}
 type CompactResult struct{ Result session.CompactResult }
+
+type CompactStartedResult struct{ OperationID uint64 }
 type AbortCompactionResult struct{}
 type AbortBranchSummaryResult struct{}
 type SetSessionNameResult struct{}
@@ -273,6 +279,7 @@ type ToolInfo struct {
 type GetToolsResult struct{ Tools []ToolInfo }
 type SetToolsResult struct{}
 type BashResult struct{ Result agent.BashResult }
+type BashStartedResult struct{ OperationID uint64 }
 type AbortBashResult struct{}
 type CommandSource string
 
@@ -314,6 +321,7 @@ func (GetAvailableThinkingLevelsResult) CommandType() CommandType {
 func (SetSteeringModeResult) CommandType() CommandType      { return CommandSetSteeringMode }
 func (SetFollowUpModeResult) CommandType() CommandType      { return CommandSetFollowUpMode }
 func (CompactResult) CommandType() CommandType              { return CommandCompact }
+func (CompactStartedResult) CommandType() CommandType       { return CommandCompact }
 func (AbortCompactionResult) CommandType() CommandType      { return CommandAbortCompaction }
 func (AbortBranchSummaryResult) CommandType() CommandType   { return CommandAbortBranchSummary }
 func (SetSessionNameResult) CommandType() CommandType       { return CommandSetSessionName }
@@ -325,6 +333,7 @@ func (AbortRetryResult) CommandType() CommandType           { return CommandAbor
 func (GetToolsResult) CommandType() CommandType             { return CommandGetTools }
 func (SetToolsResult) CommandType() CommandType             { return CommandSetTools }
 func (BashResult) CommandType() CommandType                 { return CommandBash }
+func (BashStartedResult) CommandType() CommandType          { return CommandBash }
 func (AbortBashResult) CommandType() CommandType            { return CommandAbortBash }
 func (GetCommandsResult) CommandType() CommandType          { return CommandGetCommands }
 
@@ -347,6 +356,7 @@ func (GetAvailableThinkingLevelsResult) applicationCommandResult() {}
 func (SetSteeringModeResult) applicationCommandResult()            {}
 func (SetFollowUpModeResult) applicationCommandResult()            {}
 func (CompactResult) applicationCommandResult()                    {}
+func (CompactStartedResult) applicationCommandResult()             {}
 func (AbortCompactionResult) applicationCommandResult()            {}
 func (AbortBranchSummaryResult) applicationCommandResult()         {}
 func (SetSessionNameResult) applicationCommandResult()             {}
@@ -358,6 +368,7 @@ func (AbortRetryResult) applicationCommandResult()                 {}
 func (GetToolsResult) applicationCommandResult()                   {}
 func (SetToolsResult) applicationCommandResult()                   {}
 func (BashResult) applicationCommandResult()                       {}
+func (BashStartedResult) applicationCommandResult()                {}
 func (AbortBashResult) applicationCommandResult()                  {}
 func (GetCommandsResult) applicationCommandResult()                {}
 

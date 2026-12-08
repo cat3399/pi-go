@@ -199,15 +199,83 @@ func (s *ApplicationSession) dispatchSetFollowUpMode(command SetFollowUpModeComm
 }
 
 func (s *ApplicationSession) dispatchCompact(ctx context.Context, command CompactCommand) (CommandResult, error) {
-	session, _, err := s.currentSession()
+	operationID, current, err := s.beginPrompt()
 	if err != nil {
 		return nil, err
 	}
-	result, err := session.Compact(ctx, command.CustomInstructions)
-	if err != nil {
-		return nil, err
+	type compactOutcome struct {
+		result session.CompactResult
+		err    error
 	}
-	return CompactResult{Result: result}, nil
+	preflight := make(chan bool, 1)
+	outcome := make(chan compactOutcome, 1)
+	sessionID := current.SessionManager().SessionID()
+	go func() {
+		defer s.operations.Done()
+		accepted := false
+		result, compactErr := current.CompactWithOptions(s.ctx, command.CustomInstructions, agent.CompactOptions{
+			PreflightResult: func(success bool) {
+				accepted = success
+				preflight <- success
+			},
+		})
+		s.finishPromptState()
+		if command.Async && accepted {
+			operation := OperationEvent{
+				OperationID: operationID,
+				Command:     CommandCompact,
+				Status:      OperationCompleted,
+			}
+			if compactErr != nil {
+				operation.Status = OperationFailed
+				operation.Error = compactErr.Error()
+			}
+			s.enqueue(context.Background(), sessionID, operation)
+		}
+		outcome <- compactOutcome{result: result, err: compactErr}
+	}()
+
+	if !command.Async {
+		select {
+		case res := <-outcome:
+			if res.err != nil {
+				return nil, res.err
+			}
+			return CompactResult{Result: res.result}, nil
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+
+	select {
+	case accepted := <-preflight:
+		if accepted {
+			return CompactStartedResult{OperationID: operationID}, nil
+		}
+		select {
+		case res := <-outcome:
+			if res.err == nil {
+				return nil, fmt.Errorf("%w: %s preflight failed without an error", ErrInvalidCommand, CommandCompact)
+			}
+			return nil, res.err
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	case res := <-outcome:
+		select {
+		case accepted := <-preflight:
+			if accepted {
+				return CompactStartedResult{OperationID: operationID}, nil
+			}
+		default:
+		}
+		if res.err == nil {
+			return nil, fmt.Errorf("%w: %s completed without preflight acknowledgement", ErrInvalidCommand, CommandCompact)
+		}
+		return nil, res.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
 }
 
 func (s *ApplicationSession) dispatchAbortCompaction() (CommandResult, error) {
@@ -336,19 +404,109 @@ func (s *ApplicationSession) dispatchSetTools(command SetToolsCommand) (CommandR
 	return SetToolsResult{}, nil
 }
 
+func (s *ApplicationSession) dispatchContextCompact(ctx context.Context, command ContextChangeCommand) (CommandResult, error) {
+	_, current, err := s.beginPrompt()
+	if err != nil {
+		return nil, err
+	}
+	type changeOutcome struct {
+		result CommandResult
+		err    error
+	}
+	outcome := make(chan changeOutcome, 1)
+	go func() {
+		defer s.operations.Done()
+		result, changeErr := BorrowSessionContext(current).Dispatch(s.ctx, command)
+		s.finishPromptState()
+		outcome <- changeOutcome{result: result, err: changeErr}
+	}()
+	select {
+	case res := <-outcome:
+		return res.result, res.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
 func (s *ApplicationSession) dispatchBash(ctx context.Context, command BashCommand) (CommandResult, error) {
-	session, _, err := s.currentSession()
+	operationID, current, err := s.beginOperation(false)
 	if err != nil {
 		return nil, err
 	}
-	result, err := session.ExecuteBash(ctx, command.Command, nil, agent.ExecuteBashOptions{
-		ExcludeFromContext: command.ExcludeFromContext,
-		ID:                 cloneOptionalString(command.ExecutionID),
-	})
-	if err != nil {
-		return nil, err
+	type bashOutcome struct {
+		result agent.BashResult
+		err    error
 	}
-	return BashResult{Result: result}, nil
+	preflight := make(chan bool, 1)
+	outcome := make(chan bashOutcome, 1)
+	sessionID := current.SessionManager().SessionID()
+	go func() {
+		defer s.operations.Done()
+		accepted := false
+		result, bashErr := current.ExecuteBash(s.ctx, command.Command, nil, agent.ExecuteBashOptions{
+			ExcludeFromContext: command.ExcludeFromContext,
+			ID:                 cloneOptionalString(command.ExecutionID),
+			PreflightResult: func(success bool) {
+				accepted = success
+				preflight <- success
+			},
+		})
+		if command.Async && accepted {
+			operation := OperationEvent{
+				OperationID: operationID,
+				Command:     CommandBash,
+				Status:      OperationCompleted,
+			}
+			if bashErr != nil {
+				operation.Status = OperationFailed
+				operation.Error = bashErr.Error()
+			}
+			s.enqueue(context.Background(), sessionID, operation)
+		}
+		outcome <- bashOutcome{result: result, err: bashErr}
+	}()
+
+	if !command.Async {
+		select {
+		case res := <-outcome:
+			if res.err != nil {
+				return nil, res.err
+			}
+			return BashResult{Result: res.result}, nil
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+
+	select {
+	case accepted := <-preflight:
+		if accepted {
+			return BashStartedResult{OperationID: operationID}, nil
+		}
+		select {
+		case res := <-outcome:
+			if res.err == nil {
+				return nil, fmt.Errorf("%w: %s preflight failed without an error", ErrInvalidCommand, CommandBash)
+			}
+			return nil, res.err
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	case res := <-outcome:
+		select {
+		case accepted := <-preflight:
+			if accepted {
+				return BashStartedResult{OperationID: operationID}, nil
+			}
+		default:
+		}
+		if res.err == nil {
+			return nil, fmt.Errorf("%w: %s completed without preflight acknowledgement", ErrInvalidCommand, CommandBash)
+		}
+		return nil, res.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
 }
 
 func (s *ApplicationSession) dispatchAbortBash() (CommandResult, error) {

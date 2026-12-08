@@ -90,6 +90,46 @@ export function toolActivity(block: MessageContentBlock, result?: AgentMessage) 
   };
 }
 
+export type GroupedToolRun =
+  | { kind: "group"; group: ProcessGroupName; blocks: MessageContentBlock[]; startIndex: number }
+  | { kind: "block"; block: MessageContentBlock; index: number };
+
+// Only fold consecutive same-group tool calls into a secondary ProcessGroup
+// when there are at least two calls; a single call renders directly.
+export function partitionToolBlocks(
+  blocks: MessageContentBlock[],
+  resultFor: (block: MessageContentBlock) => AgentMessage | undefined,
+): GroupedToolRun[] {
+  const runs: GroupedToolRun[] = [];
+  for (let index = 0; index < blocks.length;) {
+    const block = blocks[index];
+    if (!block) {
+      index += 1;
+      continue;
+    }
+    const group = block.type === "toolCall" ? toolGroup(block, resultFor(block)) : null;
+    if (group) {
+      const startIndex = index;
+      const grouped: MessageContentBlock[] = [];
+      while (index < blocks.length) {
+        const candidate = blocks[index];
+        if (!candidate || candidate.type !== "toolCall" || toolGroup(candidate, resultFor(candidate)) !== group) break;
+        grouped.push(candidate);
+        index += 1;
+      }
+      if (grouped.length > 1) {
+        runs.push({ kind: "group", group, blocks: grouped, startIndex });
+      } else if (grouped[0]) {
+        runs.push({ kind: "block", block: grouped[0], index: startIndex });
+      }
+      continue;
+    }
+    runs.push({ kind: "block", block, index });
+    index += 1;
+  }
+  return runs;
+}
+
 // Highlight literal hits without evaluating model-supplied regular expressions.
 export function matchSegments(value: string, query: string): string[] {
   if (!query || value.length > 64_000) return [value];

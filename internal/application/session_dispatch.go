@@ -18,7 +18,16 @@ func (s *ApplicationSession) Dispatch(ctx context.Context, command Command) (Com
 		return nil, fmt.Errorf("%w: nil command", ErrInvalidCommand)
 	}
 	switch command := command.(type) {
-	case ContextChangeCommand, ContextStatusCommand:
+	case ContextChangeCommand:
+		if command.Request.Mode == "compact" {
+			return s.dispatchContextCompact(ctx, command)
+		}
+		current, _, err := s.currentSession()
+		if err != nil {
+			return nil, err
+		}
+		return BorrowSessionContext(current).Dispatch(ctx, command)
+	case ContextStatusCommand:
 		current, _, err := s.currentSession()
 		if err != nil {
 			return nil, err
@@ -124,7 +133,7 @@ func (s *ApplicationSession) Dispatch(ctx context.Context, command Command) (Com
 	}
 }
 
-func (s *ApplicationSession) beginPrompt() (uint64, *agent.AgentSession, error) {
+func (s *ApplicationSession) beginOperation(trackPrompt bool) (uint64, *agent.AgentSession, error) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if s.closed || s.closing {
@@ -138,9 +147,15 @@ func (s *ApplicationSession) beginPrompt() (uint64, *agent.AgentSession, error) 
 	}
 	s.nextOpID++
 	operationID := s.nextOpID
-	s.promptCount++
+	if trackPrompt {
+		s.promptCount++
+	}
 	s.operations.Add(1)
 	return operationID, session, nil
+}
+
+func (s *ApplicationSession) beginPrompt() (uint64, *agent.AgentSession, error) {
+	return s.beginOperation(true)
 }
 
 func (s *ApplicationSession) finishPromptState() {

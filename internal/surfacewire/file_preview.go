@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +64,41 @@ var documentMIMEByExtension = map[string]string{
 	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
+var downloadMIMEByExtension = map[string]string{
+	"txt":   "text/plain; charset=utf-8",
+	"log":   "text/plain; charset=utf-8",
+	"md":    "text/markdown; charset=utf-8",
+	"mdx":   "text/markdown; charset=utf-8",
+	"csv":   "text/csv; charset=utf-8",
+	"tsv":   "text/tab-separated-values; charset=utf-8",
+	"json":  "application/json; charset=utf-8",
+	"jsonl": "application/x-ndjson; charset=utf-8",
+	"xml":   "application/xml; charset=utf-8",
+	"html":  "text/html; charset=utf-8",
+	"htm":   "text/html; charset=utf-8",
+	"css":   "text/css; charset=utf-8",
+	"js":    "text/javascript; charset=utf-8",
+	"mjs":   "text/javascript; charset=utf-8",
+	"cjs":   "text/javascript; charset=utf-8",
+	"yaml":  "text/yaml; charset=utf-8",
+	"yml":   "text/yaml; charset=utf-8",
+	"toml":  "application/toml; charset=utf-8",
+	"zip":   "application/zip",
+	"gz":    "application/gzip",
+	"tar":   "application/x-tar",
+	"7z":    "application/x-7z-compressed",
+	"rar":   "application/vnd.rar",
+	"mp4":   "video/mp4",
+	"mov":   "video/quicktime",
+	"mkv":   "video/x-matroska",
+	"doc":   "application/msword",
+	"xls":   "application/vnd.ms-excel",
+	"xlsx":  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"ppt":   "application/vnd.ms-powerpoint",
+	"pptx":  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"apk":   "application/vnd.android.package-archive",
+}
+
 func FileExtension(path string) string {
 	base := strings.ToLower(filepath.Base(path))
 	return strings.TrimPrefix(filepath.Ext(base), ".")
@@ -100,6 +136,18 @@ func FileMIME(path string) string {
 	}
 	if value := DocumentMIME(path); value != "" {
 		return value
+	}
+	ext := FileExtension(path)
+	if value := downloadMIMEByExtension[ext]; value != "" {
+		return value
+	}
+	if _, isCode := fileLanguageByExtension[ext]; isCode {
+		return "text/plain; charset=utf-8"
+	}
+	if ext != "" {
+		if value := mime.TypeByExtension("." + ext); value != "" {
+			return value
+		}
 	}
 	return "application/octet-stream"
 }

@@ -101,3 +101,21 @@ func previewAPIForPath(t *testing.T, path string) filePreviewAPI {
 		Path: path, Name: info.Name(), Size: info.Size(), Modified: time.Now(), IsFile: true,
 	}}
 }
+
+func TestFileMIMEResolvesTextCodeAndBinaryTypes(t *testing.T) {
+	cases := map[string]string{
+		"notes.txt":   "text/plain; charset=utf-8",
+		"README.md":   "text/markdown; charset=utf-8",
+		"config.json": "application/json; charset=utf-8",
+		"main.go":     "text/plain; charset=utf-8",
+		"archive.zip": "application/zip",
+		"photo.png":   "image/png",
+		"raw.bin":     "application/octet-stream",
+		"noext":       "application/octet-stream",
+	}
+	for name, want := range cases {
+		if got := FileMIME(name); got != want {
+			t.Errorf("FileMIME(%q) = %q, want %q", name, got, want)
+		}
+	}
+}

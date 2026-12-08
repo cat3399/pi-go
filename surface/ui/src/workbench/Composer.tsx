@@ -17,6 +17,7 @@ import type {
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { ContextUsageIndicator } from "../primitives/ContextUsageIndicator";
 import { ImagePreview } from "../primitives/ImagePreview";
+import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { SelectMenu } from "../primitives/SelectMenu";
 import { pastedAttachments } from "./composer-paste";
 import { validateUploadFiles } from "../upload-files";
@@ -676,7 +677,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       onClick={() => props.onPreviewFile(file.path)}
                     >
                       <FileText size={15} />
-                      <span>{file.name}</span>
+                      <MiddleTruncate text={file.name} />
                     </button>
                     <button
                       className="pi-composer-file-remove"

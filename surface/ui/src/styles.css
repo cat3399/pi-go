@@ -649,6 +649,7 @@ input:-webkit-autofill:focus {
   z-index: 18;
   inset: 0 0 0 auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   width: var(--pi-side-panel-width);
   min-width: 0;
@@ -662,6 +663,7 @@ input:-webkit-autofill:focus {
   align-items: end;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
   height: var(--pi-topbar-height);
   padding: 0 10px;
   border-bottom: 1px solid var(--pi-border-subtle);
@@ -675,6 +677,7 @@ input:-webkit-autofill:focus {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
   width: min(250px, 100%);
   height: 32px;
   margin-bottom: -1px;
@@ -6841,9 +6844,33 @@ input:-webkit-autofill:focus {
   .pi-agent-model span:first-child::after { content: none; }
 }
 
+.pi-middle-truncate {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: baseline;
+  vertical-align: bottom;
+  overflow: hidden;
+}
+
+.pi-middle-truncate-head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-middle-truncate-tail {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .pi-tool-file-link {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
   gap: 3px;
   padding: 0;
   border: none;
@@ -6852,6 +6879,7 @@ input:-webkit-autofill:focus {
   font: inherit;
   cursor: pointer;
 }
+.pi-tool-file-link > svg { flex: 0 0 auto; }
 .pi-tool-file-link:hover { text-decoration: underline; }
 .pi-tool-output mark { color: var(--pi-text); background: color-mix(in srgb, #e5ad21 30%, transparent); border-radius: 3px; }
 

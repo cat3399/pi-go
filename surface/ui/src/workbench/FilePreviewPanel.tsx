@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Download, FileText, LoaderCircle } from "lucide-react";
 import type { FilePreview } from "../contracts";
 import { MarkdownFilePreview } from "./MarkdownFilePreview";
+import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { SidePanel } from "./SidePanel";
 
 interface FilePreviewPanelProps {
@@ -67,7 +68,7 @@ export function FilePreviewPanel({ path, previewFile, downloadFile, mobile, anch
   return (
     <SidePanel
       label={`预览 ${name}`}
-      title={name}
+      title={<MiddleTruncate text={name} />}
       tooltip={path}
       icon={<FileText size={14} strokeWidth={1.8} />}
       loading={loading}

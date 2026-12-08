@@ -3426,17 +3426,30 @@ func cloneHeaderMap(values map[string]string) map[string]string {
 	return copy
 }
 
+type CompactOptions struct {
+	// PreflightResult is invoked once after manual compaction admission either
+	// accepts the request or rejects it before running.
+	PreflightResult func(accepted bool)
+}
+
 // Compact requests a handoff through the ordinary Agent tool loop and waits
 // for its CLI submission to be committed. Running callers share the same
 // request as the nonblocking context command.
 func (s *AgentSession) Compact(ctx context.Context, instructions string) (session.CompactResult, error) {
+	return s.CompactWithOptions(ctx, instructions, CompactOptions{})
+}
+
+func (s *AgentSession) CompactWithOptions(ctx context.Context, instructions string, options CompactOptions) (session.CompactResult, error) {
 	if s == nil {
+		if options.PreflightResult != nil {
+			options.PreflightResult(false)
+		}
 		return session.CompactResult{}, fmt.Errorf("%w: nil agent session", ErrInvalidRun)
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, pending, err := s.requestContextCompaction(ctx, ContextChangeRequest{Mode: "compact", Instructions: instructions})
+	_, pending, err := s.requestContextCompaction(ctx, ContextChangeRequest{Mode: "compact", Instructions: instructions}, options.PreflightResult)
 	if err != nil {
 		return session.CompactResult{}, err
 	}

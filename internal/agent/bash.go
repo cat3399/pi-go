@@ -42,6 +42,9 @@ type ExecuteBashOptions struct {
 	// Executor is the Go equivalent of user_bash's custom BashOperations. Nil
 	// uses the session's configured local executor.
 	Executor StandaloneBashExecutor
+	// PreflightResult is invoked once after bash execution registration either
+	// succeeds or fails before running.
+	PreflightResult func(accepted bool)
 }
 
 type RecordBashOptions struct{ ExcludeFromContext bool }
@@ -122,6 +125,15 @@ func (s *AgentSession) ExecuteBash(
 	onChunk func(string),
 	options ExecuteBashOptions,
 ) (BashResult, error) {
+	preflightReported := false
+	reportPreflight := func(accepted bool) {
+		if preflightReported || options.PreflightResult == nil {
+			return
+		}
+		preflightReported = true
+		options.PreflightResult(accepted)
+	}
+	defer func() { reportPreflight(false) }()
 	if s == nil || s.loop == nil {
 		return BashResult{}, fmt.Errorf("%w: nil agent session", ErrInvalidRun)
 	}
@@ -154,6 +166,7 @@ func (s *AgentSession) ExecuteBash(
 		return BashResult{}, err
 	}
 	defer s.unregisterBashExecution(registration)
+	reportPreflight(true)
 
 	resolvedCommand := command
 	if prefix != "" {

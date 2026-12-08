@@ -66,6 +66,10 @@ func encodeResult(result application.CommandResult) (any, error) {
 		return map[string]any{"operationId": value.OperationID}, nil
 	case application.EditAndResendStartedResult:
 		return map[string]any{"operationId": value.OperationID}, nil
+	case application.CompactStartedResult:
+		return map[string]any{"operationId": value.OperationID}, nil
+	case application.BashStartedResult:
+		return map[string]any{"operationId": value.OperationID}, nil
 	case application.AbortResult, application.SteerResult, application.FollowUpResult,
 		application.SetThinkingLevelResult, application.AbortCompactionResult, application.AbortBranchSummaryResult,
 		application.SetSessionNameResult, application.SetSteeringModeResult, application.SetFollowUpModeResult,

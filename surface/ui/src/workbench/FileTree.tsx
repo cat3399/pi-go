@@ -16,6 +16,7 @@ import {
 import type { FileEntry, FileList } from "../contracts";
 import { IconAction } from "../primitives/InlineActions";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
+import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { FileContextMenu, useFileContextMenu } from "./FileContextMenu";
 
 interface FileTreeProps {
@@ -189,7 +190,7 @@ function TreeNode(props: {
                 <span className="pi-file-chevron" />
               )}
               <Icon size={14} strokeWidth={1.7} />
-              <span>{props.node.name}</span>
+              <MiddleTruncate text={props.node.name} />
               {(loading || downloading) && <RefreshCw className="pi-file-loading" size={11} aria-label={downloading ? "正在下载" : "正在读取"} />}
             </button>
             <div className="pi-file-quick-actions">

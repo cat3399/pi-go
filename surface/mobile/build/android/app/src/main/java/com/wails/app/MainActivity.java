@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -17,6 +18,7 @@ import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
@@ -33,6 +35,7 @@ import android.view.View;
 import android.view.ContextMenu;
 import android.view.MotionEvent;
 import android.widget.Toast;
+import android.webkit.MimeTypeMap;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.ValueCallback;
@@ -749,8 +752,31 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static String resolveDownloadMimeType(String name, String mimeType) {
+        String base = mimeType == null ? "" : mimeType.split(";", 2)[0].trim();
+        if (!base.isEmpty() && !base.equalsIgnoreCase("application/octet-stream")) {
+            return base;
+        }
+        if (name != null) {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0 && dot < name.length() - 1) {
+                String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+                String inferred = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                if (inferred != null && !inferred.isEmpty()) {
+                    return inferred;
+                }
+                if (ext.equals("txt") || ext.equals("md") || ext.equals("log") || ext.equals("csv")
+                        || ext.equals("yaml") || ext.equals("yml") || ext.equals("toml")) {
+                    return "text/plain";
+                }
+            }
+        }
+        return "application/octet-stream";
+    }
+
     // Export only files staged by the Go download bridge. Authentication and
-    // network bytes stay in Go; Android owns the user-selected document URI.
+    // network bytes stay in Go; Android 10+ writes directly to MediaStore.Downloads
+    // while older Android versions fall back to ACTION_CREATE_DOCUMENT.
     public void saveDownloadedFile(String id, String path, String name, String mimeType) {
         if (pendingDownloadId != null) {
             finishDownloadSave(id, "请先完成当前文件的保存");
@@ -763,12 +789,48 @@ public class MainActivity extends AppCompatActivity {
                     || !source.getName().equals(id) || !id.startsWith("pi-download-")) {
                 throw new java.io.IOException("下载文件不可用");
             }
+            final String resolvedMime = resolveDownloadMimeType(name, mimeType);
+            final String displayName = (name == null || name.trim().isEmpty()) ? "download" : name.trim();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                new Thread(() -> {
+                    String failure = null;
+                    Uri inserted = null;
+                    try {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
+                        values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+                        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                        values.put(MediaStore.Downloads.IS_PENDING, 1);
+                        inserted = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (inserted == null) throw new java.io.IOException("无法创建下载文件");
+                        try (InputStream input = new java.io.FileInputStream(source);
+                                OutputStream output = getContentResolver().openOutputStream(inserted, "wt")) {
+                            if (output == null) throw new java.io.IOException("无法写入下载文件");
+                            byte[] buffer = new byte[64 * 1024];
+                            int count;
+                            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                            output.flush();
+                        }
+                        ContentValues ready = new ContentValues();
+                        ready.put(MediaStore.Downloads.IS_PENDING, 0);
+                        getContentResolver().update(inserted, ready, null, null);
+                        runOnUiThread(() -> Toast.makeText(this, "已保存到下载目录: " + displayName, Toast.LENGTH_SHORT).show());
+                    } catch (Exception error) {
+                        if (inserted != null) {
+                            try { getContentResolver().delete(inserted, null, null); } catch (Exception ignored) {}
+                        }
+                        failure = error.getMessage() == null ? "文件保存失败" : error.getMessage();
+                    }
+                    finishDownloadSave(id, failure);
+                }, "pi-download-save").start();
+                return;
+            }
             pendingDownloadId = id;
             pendingDownloadFile = source;
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType(mimeType == null || mimeType.isEmpty() ? "application/octet-stream" : mimeType.split(";", 2)[0]);
-            intent.putExtra(Intent.EXTRA_TITLE, name);
+            intent.setType(resolvedMime);
+            intent.putExtra(Intent.EXTRA_TITLE, displayName);
             startActivityForResult(intent, DOWNLOAD_SAVE_REQUEST);
         } catch (Exception error) {
             pendingDownloadId = null;

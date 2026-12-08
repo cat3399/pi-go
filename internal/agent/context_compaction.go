@@ -32,7 +32,16 @@ func newContextRequestID() (string, error) {
 	return hex.EncodeToString(value[:]), nil
 }
 
-func (s *AgentSession) requestContextCompaction(ctx context.Context, request ContextChangeRequest) (ContextChangeResult, *contextCompactionRequest, error) {
+func (s *AgentSession) requestContextCompaction(ctx context.Context, request ContextChangeRequest, preflight func(bool)) (ContextChangeResult, *contextCompactionRequest, error) {
+	preflightReported := false
+	reportPreflight := func(accepted bool) {
+		if preflightReported || preflight == nil {
+			return
+		}
+		preflightReported = true
+		preflight(accepted)
+	}
+	defer func() { reportPreflight(false) }()
 	if err := s.rejectIfClosed(); err != nil {
 		return ContextChangeResult{}, nil, err
 	}
@@ -74,6 +83,7 @@ func (s *AgentSession) requestContextCompaction(ctx context.Context, request Con
 	if pending := s.contextCompaction; pending != nil {
 		s.unlockLifecycle()
 		if pending.request == request {
+			reportPreflight(true)
 			return acceptedContextChange(request), pending, nil
 		}
 		return ContextChangeResult{}, nil, fmt.Errorf("%w: another context handoff is requested", ErrBusy)
@@ -81,6 +91,7 @@ func (s *AgentSession) requestContextCompaction(ctx context.Context, request Con
 	if previous := s.lastContextChange; previous != nil && previous.Mode == "compact" && previous.RequestID == request.ID && previous.State == "completed" {
 		value := *previous
 		s.unlockLifecycle()
+		reportPreflight(true)
 		return value, nil, nil
 	}
 	if s.standaloneMutation || s.contextRequest != nil {
@@ -109,6 +120,7 @@ func (s *AgentSession) requestContextCompaction(ctx context.Context, request Con
 	if err != nil {
 		return ContextChangeResult{}, nil, err
 	}
+	reportPreflight(true)
 	if !idle {
 		s.emitControl(ctx, "queue_update")
 		return acceptedContextChange(request), pending, nil
