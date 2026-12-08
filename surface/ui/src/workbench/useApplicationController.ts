@@ -439,7 +439,7 @@ export function useApplicationController(client: ApplicationClient): Application
         const duration = generationClockNow() - timing.firstOutputAt;
         if (duration > 0) setLatestGenerationSpeed({ responseKey, tokensPerSecond: usage.output * 1000 / duration });
       }
-    } else if (event.type === "turn_end" || event.type === "agent_settled" || event.type === "compaction_end") {
+    } else if (event.type === "turn_end" || event.type === "agent_settled" || event.type === "compaction_end" || (event.type === "operation" && event.status === "completed")) {
       eventRefreshes.request({ generation: generationRef.current, sessionId: envelope.sessionId, turn: true });
     } else if (event.type === "operation" && event.status === "failed") {
       setError(typeof event.errorMessage === "string" ? event.errorMessage : "指令执行失败");
@@ -806,22 +806,12 @@ export function useApplicationController(client: ApplicationClient): Application
         ? text.slice(bashExcluded ? 2 : 1).trim()
         : "";
       if (!backend && !busy && bashCommand) {
-        if (selected()) {
-          setBusy(true);
-          setRuntimeState((current) => ({ ...current, isBashRunning: true }));
-        }
-        try {
-          await dispatchInput({
-            type: "bash",
-            command: bashCommand,
-            excludeFromContext: bashExcluded,
-          });
-        } finally {
-          if (selected()) {
-            setBusy(false);
-            setRuntimeState((current) => ({ ...current, isBashRunning: false }));
-          }
-        }
+        await dispatchInput({
+          type: "bash",
+          command: bashCommand,
+          excludeFromContext: bashExcluded,
+          async: true,
+        });
         return;
       }
 

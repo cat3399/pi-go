@@ -122,6 +122,7 @@ type BashCommand struct {
 	Command            string
 	ExcludeFromContext bool
 	ExecutionID        *string
+	Async              bool
 }
 type AbortBashCommand struct{}
 type GetCommandsCommand struct{}
@@ -278,6 +279,7 @@ type ToolInfo struct {
 type GetToolsResult struct{ Tools []ToolInfo }
 type SetToolsResult struct{}
 type BashResult struct{ Result agent.BashResult }
+type BashStartedResult struct{ OperationID uint64 }
 type AbortBashResult struct{}
 type CommandSource string
 
@@ -331,6 +333,7 @@ func (AbortRetryResult) CommandType() CommandType           { return CommandAbor
 func (GetToolsResult) CommandType() CommandType             { return CommandGetTools }
 func (SetToolsResult) CommandType() CommandType             { return CommandSetTools }
 func (BashResult) CommandType() CommandType                 { return CommandBash }
+func (BashStartedResult) CommandType() CommandType          { return CommandBash }
 func (AbortBashResult) CommandType() CommandType            { return CommandAbortBash }
 func (GetCommandsResult) CommandType() CommandType          { return CommandGetCommands }
 
@@ -365,6 +368,7 @@ func (AbortRetryResult) applicationCommandResult()                 {}
 func (GetToolsResult) applicationCommandResult()                   {}
 func (SetToolsResult) applicationCommandResult()                   {}
 func (BashResult) applicationCommandResult()                       {}
+func (BashStartedResult) applicationCommandResult()                {}
 func (AbortBashResult) applicationCommandResult()                  {}
 func (GetCommandsResult) applicationCommandResult()                {}
 

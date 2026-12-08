@@ -265,7 +265,7 @@ func decodeCommand(line []byte, promptSource agent.InputSource) (decodedCommand,
 		if err != nil {
 			return decoded, err
 		}
-		decoded.command = application.BashCommand{Command: command, ExcludeFromContext: input.ExcludeFromContext}
+		decoded.command = application.BashCommand{Command: command, ExcludeFromContext: input.ExcludeFromContext, Async: input.Async}
 	case string(application.CommandAbortBash):
 		decoded.command = application.AbortBashCommand{}
 	case string(application.CommandGetCommands):

@@ -64,6 +64,7 @@ func (s sessionSummarizer) Summarize(ctx context.Context, _ session.SummaryInput
 
 type sessionBashExecutor struct {
 	started chan struct{}
+	release chan struct{}
 	wait    bool
 }
 
@@ -74,7 +75,13 @@ func (e sessionBashExecutor) ExecuteBash(ctx context.Context, command string, on
 	if onChunk != nil {
 		onChunk("chunk:" + command)
 	}
-	if e.wait {
+	if e.release != nil {
+		select {
+		case <-e.release:
+		case <-ctx.Done():
+			return agent.BashResult{Output: "partial"}, context.Cause(ctx)
+		}
+	} else if e.wait {
 		<-ctx.Done()
 		return agent.BashResult{Output: "partial"}, context.Cause(ctx)
 	}
@@ -1002,6 +1009,86 @@ func TestApplicationSessionBashCommandsUseSessionExecutionAndEvents(t *testing.T
 			}
 		case <-time.After(time.Second):
 			t.Fatal("bash abort did not settle")
+		}
+	})
+
+	t.Run("survives caller cancellation", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		harness := newSessionHarnessWithOptions(t, sessionHarnessOptions{Configure: func(config *agent.SessionConfig) {
+			config.StandaloneBash = sessionBashExecutor{started: started, release: release}
+		}})
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := harness.session.Dispatch(reqCtx, application.BashCommand{Command: "bg"})
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("bash did not start")
+		}
+		cancelReq()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("bash caller did not unwind on cancel")
+		}
+		if state, err := harness.session.State(); err != nil || !state.IsBashRunning || state.IsPromptRunning {
+			t.Fatalf("bash state after caller cancel = (%#v, %v)", state, err)
+		}
+		close(release)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			state, err := harness.session.State()
+			if err == nil && !state.IsBashRunning && state.MessageCount == 1 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		state, err := harness.session.State()
+		t.Fatalf("bash did not persist after caller cancel: (%#v, %v)", state, err)
+	})
+
+	t.Run("async", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		harness := newSessionHarnessWithOptions(t, sessionHarnessOptions{Configure: func(config *agent.SessionConfig) {
+			config.StandaloneBash = sessionBashExecutor{started: started, release: release}
+		}})
+		events := make(chan application.Event, 16)
+		unsubscribe := harness.session.Subscribe(func(_ context.Context, event application.Event) { events <- event })
+		defer unsubscribe()
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		result, err := harness.session.Dispatch(reqCtx, application.BashCommand{Command: "async-cmd", Async: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		startedResult, ok := result.(application.BashStartedResult)
+		if !ok || startedResult.OperationID == 0 {
+			t.Fatalf("async bash result = %#v", result)
+		}
+		cancelReq()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("async bash did not start")
+		}
+		if state, err := harness.session.State(); err != nil || !state.IsBashRunning || state.IsPromptRunning {
+			t.Fatalf("async bash active state = (%#v, %v)", state, err)
+		}
+		close(release)
+		op := waitApplicationEvent(t, events, func(event application.Event) bool {
+			val, ok := event.Value.(application.OperationEvent)
+			return ok && val.OperationID == startedResult.OperationID && val.Command == application.CommandBash
+		})
+		if op.Value.(application.OperationEvent).Status != application.OperationCompleted {
+			t.Fatalf("bash operation event = %#v", op.Value)
 		}
 	})
 }
