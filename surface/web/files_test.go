@@ -92,6 +92,9 @@ func TestTextPreviewLimitMatchesNativeAndDownloadRemainsAvailable(t *testing.T) 
 	if download.Code != http.StatusOK || !bytes.Equal(download.Body.Bytes(), content) {
 		t.Fatalf("oversized file download = %d, bytes=%d", download.Code, download.Body.Len())
 	}
+	if got := download.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/markdown") {
+		t.Fatalf("markdown download Content-Type = %q, want text/markdown*", got)
+	}
 }
 
 func TestFileGitAndIndexHTTPContracts(t *testing.T) {
