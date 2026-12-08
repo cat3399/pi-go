@@ -29,6 +29,7 @@ type request struct {
 	TargetID            *string        `json:"targetId"`
 	Summarize           bool           `json:"summarize"`
 	CustomInstructions  *string        `json:"customInstructions"`
+	Async               bool           `json:"async"`
 	ReplaceInstructions *bool          `json:"replaceInstructions"`
 	Label               *string        `json:"label"`
 	Level               *string        `json:"level"`
@@ -225,7 +226,7 @@ func decodeCommand(line []byte, promptSource agent.InputSource) (decodedCommand,
 		if input.CustomInstructions != nil {
 			instructions = *input.CustomInstructions
 		}
-		decoded.command = application.CompactCommand{CustomInstructions: instructions}
+		decoded.command = application.CompactCommand{CustomInstructions: instructions, Async: input.Async}
 	case string(application.CommandAbortCompaction):
 		decoded.command = application.AbortCompactionCommand{}
 	case string(application.CommandAbortBranchSummary):

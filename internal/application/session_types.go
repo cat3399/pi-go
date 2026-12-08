@@ -104,7 +104,10 @@ type CycleThinkingLevelCommand struct{}
 type GetAvailableThinkingLevelsCommand struct{}
 type SetSteeringModeCommand struct{ Mode agent.QueueMode }
 type SetFollowUpModeCommand struct{ Mode agent.QueueMode }
-type CompactCommand struct{ CustomInstructions string }
+type CompactCommand struct {
+	CustomInstructions string
+	Async              bool
+}
 type AbortCompactionCommand struct{}
 type AbortBranchSummaryCommand struct{}
 type SetSessionNameCommand struct{ Name string }
@@ -230,6 +233,8 @@ type GetAvailableThinkingLevelsResult struct{ Levels []provider.ThinkingLevel }
 type SetSteeringModeResult struct{}
 type SetFollowUpModeResult struct{}
 type CompactResult struct{ Result session.CompactResult }
+
+type CompactStartedResult struct{ OperationID uint64 }
 type AbortCompactionResult struct{}
 type AbortBranchSummaryResult struct{}
 type SetSessionNameResult struct{}
@@ -314,6 +319,7 @@ func (GetAvailableThinkingLevelsResult) CommandType() CommandType {
 func (SetSteeringModeResult) CommandType() CommandType      { return CommandSetSteeringMode }
 func (SetFollowUpModeResult) CommandType() CommandType      { return CommandSetFollowUpMode }
 func (CompactResult) CommandType() CommandType              { return CommandCompact }
+func (CompactStartedResult) CommandType() CommandType       { return CommandCompact }
 func (AbortCompactionResult) CommandType() CommandType      { return CommandAbortCompaction }
 func (AbortBranchSummaryResult) CommandType() CommandType   { return CommandAbortBranchSummary }
 func (SetSessionNameResult) CommandType() CommandType       { return CommandSetSessionName }
@@ -347,6 +353,7 @@ func (GetAvailableThinkingLevelsResult) applicationCommandResult() {}
 func (SetSteeringModeResult) applicationCommandResult()            {}
 func (SetFollowUpModeResult) applicationCommandResult()            {}
 func (CompactResult) applicationCommandResult()                    {}
+func (CompactStartedResult) applicationCommandResult()             {}
 func (AbortCompactionResult) applicationCommandResult()            {}
 func (AbortBranchSummaryResult) applicationCommandResult()         {}
 func (SetSessionNameResult) applicationCommandResult()             {}

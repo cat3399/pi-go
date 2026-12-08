@@ -172,7 +172,7 @@ func (s *AgentSession) RequestContextChange(ctx context.Context, request Context
 		return ContextChangeResult{}, cause
 	}
 	if request.Mode == "compact" {
-		result, _, err := s.requestContextCompaction(ctx, request)
+		result, _, err := s.requestContextCompaction(ctx, request, nil)
 		return result, err
 	}
 	if request.ID == "" {

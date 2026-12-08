@@ -780,6 +780,146 @@ func TestApplicationSessionCompactionCommandsExposeManualActivityAndAbort(t *tes
 		}
 	})
 
+	t.Run("survives caller cancellation", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		call, err := llm.NewToolCallBlock("handoff-call-cancel", "handoff", []byte(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		terminal, err := llm.NewAssistantToolUseMessage([]llm.AssistantBlock{call}, llm.Usage{}, sessionTestEpoch, llm.AssistantProvenance{Provider: "scripted", API: "scripted", Model: "application-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		definition, err := provider.NewToolDefinition("handoff", "submit handoff", false, []byte(`{"type":"object"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, _ := provider.FactoryResponseStep(func(ctx context.Context, _ provider.Request, _ uint64) (llm.AssistantTerminal, error) {
+			close(started)
+			select {
+			case <-release:
+				return terminal, nil
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+		})
+		var harness *sessionHarness
+		harness = newSessionHarnessWithOptions(t, sessionHarnessOptions{
+			SetupManager: setup(t),
+			Configure: func(config *agent.SessionConfig) {
+				config.Tools = []provider.ToolDefinition{definition}
+				config.Tool = sessionToolExecutor{name: "handoff", execute: func(ctx context.Context) (agent.ToolOutput, error) {
+					_, err := harness.runtime.Session().RequestContextChange(ctx, agent.ContextChangeRequest{Mode: "handoff", Handoff: "survived disconnect"})
+					return agent.ToolOutput{Text: "accepted"}, err
+				}}
+			},
+		}, step)
+		_ = harness.runtime.Session().ConfigureContextAccess(agent.ContextAccessInstructions{Handoff: "Submit through the session CLI."}, nil, nil)
+		events := make(chan application.Event, 32)
+		unsubscribe := harness.session.Subscribe(func(_ context.Context, event application.Event) { events <- event })
+		defer unsubscribe()
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := harness.session.Dispatch(reqCtx, application.CompactCommand{CustomInstructions: "keep running"})
+			done <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("handoff did not reach provider")
+		}
+		cancelReq()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("caller dispatch did not unwind on cancel")
+		}
+		close(release)
+		ended := waitApplicationEvent(t, events, func(event application.Event) bool {
+			wrapped, ok := event.Value.(application.AgentSessionEvent)
+			if !ok {
+				return false
+			}
+			ce, ok := wrapped.Event.(agent.CompactionEndEvent)
+			return ok && !ce.Aborted && ce.Result != nil && ce.Result.Committed
+		})
+		ce := ended.Value.(application.AgentSessionEvent).Event.(agent.CompactionEndEvent)
+		if ce.Result.Output.Text != "survived disconnect" {
+			t.Fatalf("committed handoff = %q", ce.Result.Output.Text)
+		}
+	})
+
+	t.Run("async", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		call, err := llm.NewToolCallBlock("handoff-call-async", "handoff", []byte(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		terminal, err := llm.NewAssistantToolUseMessage([]llm.AssistantBlock{call}, llm.Usage{}, sessionTestEpoch, llm.AssistantProvenance{Provider: "scripted", API: "scripted", Model: "application-model"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		definition, err := provider.NewToolDefinition("handoff", "submit handoff", false, []byte(`{"type":"object"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, _ := provider.FactoryResponseStep(func(ctx context.Context, _ provider.Request, _ uint64) (llm.AssistantTerminal, error) {
+			close(started)
+			select {
+			case <-release:
+				return terminal, nil
+			case <-ctx.Done():
+				return nil, context.Cause(ctx)
+			}
+		})
+		var harness *sessionHarness
+		harness = newSessionHarnessWithOptions(t, sessionHarnessOptions{
+			SetupManager: setup(t),
+			Configure: func(config *agent.SessionConfig) {
+				config.Tools = []provider.ToolDefinition{definition}
+				config.Tool = sessionToolExecutor{name: "handoff", execute: func(ctx context.Context) (agent.ToolOutput, error) {
+					_, err := harness.runtime.Session().RequestContextChange(ctx, agent.ContextChangeRequest{Mode: "handoff", Handoff: "async handoff"})
+					return agent.ToolOutput{Text: "accepted"}, err
+				}}
+			},
+		}, step)
+		_ = harness.runtime.Session().ConfigureContextAccess(agent.ContextAccessInstructions{Handoff: "Submit through the session CLI."}, nil, nil)
+		events := make(chan application.Event, 32)
+		unsubscribe := harness.session.Subscribe(func(_ context.Context, event application.Event) { events <- event })
+		defer unsubscribe()
+
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		result, err := harness.session.Dispatch(reqCtx, application.CompactCommand{CustomInstructions: "focus", Async: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		startedResult, ok := result.(application.CompactStartedResult)
+		if !ok || startedResult.OperationID == 0 {
+			t.Fatalf("async compact result = %#v", result)
+		}
+		cancelReq()
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("async handoff did not reach provider")
+		}
+		close(release)
+		op := waitApplicationEvent(t, events, func(event application.Event) bool {
+			val, ok := event.Value.(application.OperationEvent)
+			return ok && val.OperationID == startedResult.OperationID && val.Command == application.CommandCompact
+		})
+		if op.Value.(application.OperationEvent).Status != application.OperationCompleted {
+			t.Fatalf("operation event = %#v", op.Value)
+		}
+	})
+
 }
 
 func TestApplicationSessionExposesBranchSummaryAbortCommand(t *testing.T) {

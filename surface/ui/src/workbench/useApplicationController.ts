@@ -439,7 +439,7 @@ export function useApplicationController(client: ApplicationClient): Application
         const duration = generationClockNow() - timing.firstOutputAt;
         if (duration > 0) setLatestGenerationSpeed({ responseKey, tokensPerSecond: usage.output * 1000 / duration });
       }
-    } else if (event.type === "turn_end" || event.type === "agent_settled") {
+    } else if (event.type === "turn_end" || event.type === "agent_settled" || event.type === "compaction_end") {
       eventRefreshes.request({ generation: generationRef.current, sessionId: envelope.sessionId, turn: true });
     } else if (event.type === "operation" && event.status === "failed") {
       setError(typeof event.errorMessage === "string" ? event.errorMessage : "指令执行失败");
@@ -614,24 +614,17 @@ export function useApplicationController(client: ApplicationClient): Application
 
   const runCompact = useCallback(async (sessionId: string, customInstructions = "") => {
     const finishActivity = data.beginLocalActivity(sessionId);
-    if (activeSessionRef.current === sessionId) {
-      setBusy(true);
-      setRuntimeState((current) => ({ ...current, isCompacting: true }));
-    }
     try {
       await client.dispatch(sessionId, {
         type: "compact",
+        async: true,
         ...(customInstructions ? { customInstructions } : {}),
       });
-      await loadSession(sessionId);
+      await data.loadSession(sessionId, true).catch(() => undefined);
     } finally {
       finishActivity();
-      if (activeSessionRef.current === sessionId) {
-        setBusy(false);
-        setRuntimeState((current) => ({ ...current, isCompacting: false }));
-      }
     }
-  }, [client, data, loadSession]);
+  }, [client, data]);
 
   const reloadSessionResources = useCallback(async (sessionId: string) => {
     await client.dispatch(sessionId, { type: "reload" });
