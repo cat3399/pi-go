@@ -2,6 +2,8 @@ import type { Options as ReactMarkdownOptions } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 
@@ -96,7 +98,7 @@ export function normalizeDisplayMath(markdown: string): string {
     const displayMathMatch = line.match(/^([ \t]{0,3})\$\$(.+)\$\$[ \t]*$/);
     if (displayMathMatch) {
       const math = displayMathMatch[2]!.trim();
-      if (math) {
+      if (math && !math.includes("$$")) {
         normalized.push(`${displayMathMatch[1]!}$$`, math, `${displayMathMatch[1]!}$$`);
         continue;
       }
@@ -157,12 +159,19 @@ function normalizeInlineLatexMath(line: string): string {
 
   return line.replace(
     /(?<!\\)\\\(([^`\r\n$]+?)(?<!\\)\\\)/g,
-    (match, math: string) => (math.trim() ? `$${math}$` : match),
+    (match, math: string) => (math.trim() ? `$$${math}$$` : match),
   );
 }
 
-export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [remarkGfm, remarkMath];
-export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [remarkGfm, remarkMath];
+const sharedRemarkPlugins: NonNullable<ReactMarkdownOptions["remarkPlugins"]> = [
+  [remarkGfm, { singleTilde: false }],
+  remarkCjkFriendly,
+  [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }],
+  [remarkMath, { singleDollarTextMath: false }],
+];
+
+export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = sharedRemarkPlugins;
+export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = sharedRemarkPlugins;
 
 export const markdownRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
   rehypeRaw,
