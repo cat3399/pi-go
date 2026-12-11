@@ -2,6 +2,7 @@ import { KeyboardEvent, MouseEvent, useEffect, useMemo, useRef, useState } from 
 import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
 import type { BackendInfo, FileList, ProjectInfo, SessionInfo } from "../contracts";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
+import { BackendIcon } from "../primitives/BackendIcon";
 import { IconAction } from "../primitives/InlineActions";
 import { ContextMenu, useContextMenu } from "../primitives/ContextMenu";
 import { writeClipboardText } from "../clipboard";
@@ -66,6 +67,7 @@ function SessionRow({
   session,
   active,
   readOnly,
+  backendName,
   remoteDelete,
   onSelect,
   onRename,
@@ -77,6 +79,7 @@ function SessionRow({
   session: SessionInfo;
   active: boolean;
   readOnly: boolean;
+  backendName?: string;
   remoteDelete: boolean;
   onSelect(): void;
   onRename(name: string): Promise<void>;
@@ -203,8 +206,11 @@ function SessionRow({
     );
   }
 
+  const rowLabel = sessionTitle(session);
+  const rowTooltip = session.backend ? `${backendName || session.backend} · ${rowLabel}` : rowLabel;
   const content = <>
-    <span>{sessionTitle(session)}</span>
+    {session.backend && <BackendIcon backend={session.backend} size={12} className="pi-session-backend-icon" />}
+    <span className="pi-session-title">{rowLabel}</span>
     {copied && <Check size={12} role="status" aria-label="已复制对话 ID" />}
     {running && <LoaderCircle className="pi-session-running-spinner pi-loading-spinner" size={12} role="img" aria-label="运行中" />}
     {unread && <i className="pi-session-unread" role="img" aria-label="未读" />}
@@ -213,7 +219,7 @@ function SessionRow({
     <>
     <div
       className={`pi-session-item ${active ? "is-active" : ""} ${menu.open ? "is-menu-open" : ""}`}
-      title={sessionTitle(session)}
+      title={rowTooltip}
     >
       {href ? <a {...triggerProps} className="pi-session-open" href={href} aria-current={active ? "page" : undefined}
         onClick={(event) => {
@@ -241,7 +247,7 @@ interface ProjectGroup {
 
 function ProjectSessions(props: {
   project: ProjectGroup;
-  remoteDeleteByBackend: Map<string, boolean>;
+  backendsById: Map<string, BackendInfo>;
   activeSessionId: string | null;
   isSessionReadOnly(id: string): boolean;
   sessionHref?(sessionId: string): string;
@@ -370,7 +376,8 @@ function ProjectSessions(props: {
               session={session}
               active={session.id === props.activeSessionId}
               readOnly={props.isSessionReadOnly(session.id)}
-              remoteDelete={session.backend ? Boolean(props.remoteDeleteByBackend.get(session.backend)) : true}
+              backendName={session.backend ? props.backendsById.get(session.backend)?.name : undefined}
+              remoteDelete={session.backend ? Boolean(props.backendsById.get(session.backend)?.remoteDelete) : true}
               href={props.sessionHref?.(session.id)}
               running={props.runningSessionIds.has(session.id)}
               unread={props.unreadSessionIds.has(session.id)}
@@ -420,8 +427,8 @@ export function Sidebar(props: SidebarProps) {
     event.preventDefault();
     selectSection(next, true);
   };
-  const remoteDeleteByBackend = useMemo(
-    () => new Map((props.backends ?? []).map((item) => [item.id, Boolean(item.remoteDelete)])),
+  const backendsById = useMemo(
+    () => new Map((props.backends ?? []).map((item) => [item.id, item])),
     [props.backends],
   );
   const projects = useMemo(() => {
@@ -541,7 +548,7 @@ export function Sidebar(props: SidebarProps) {
                   <ProjectSessions
                     key={project.root}
                     project={project}
-                    remoteDeleteByBackend={remoteDeleteByBackend}
+                    backendsById={backendsById}
                     activeSessionId={props.activeSessionId}
                     isSessionReadOnly={props.isSessionReadOnly}
                     sessionHref={props.sessionHref}

@@ -11,6 +11,7 @@ import { Check, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import type { BackendInfo, ModelListItem, ModelsView, SelectedModel } from "../contracts";
 import { modelThinkingChoices } from "./model-thinking";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
+import { BackendIcon, hasBackendIcon } from "../primitives/BackendIcon";
 import { useInputModality } from "../primitives/useInputModality";
 
 export interface AgentSelection {
@@ -198,8 +199,9 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
         <span className="pi-model-config-summary">
           {backend ? (
             <span className="pi-agent-model">
-              <span>{info?.name ?? backend}</span>
-              <span>{selectedModelName}</span>
+              <BackendIcon backend={backend} size={13} className="pi-agent-model-icon" />
+              {!hasBackendIcon(backend) && <span className="pi-agent-model-name">{info?.name ?? backend}</span>}
+              <span className="pi-model-config-model">{selectedModelName}</span>
             </span>
           ) : <span className="pi-model-config-model">{selectedModelName}</span>}
           {(!backend || props.thinkingLevel) && <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>}
@@ -228,7 +230,10 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
           <div className="pi-model-config-root">
             {canSelectBackend && <button data-pi-menu-item type="button" role="menuitem" onClick={() => showPage("agents")}>
               <span>Agent</span>
-              <strong>{info?.name ?? "默认"}</strong>
+              <strong className="pi-backend-label">
+                <BackendIcon backend={backend} size={14} />
+                <span>{info?.name ?? "默认"}</span>
+              </strong>
               <ChevronRight size={16} />
             </button>}
             <button data-pi-menu-item type="button" role="menuitem" onClick={() => showPage("models")}>
@@ -261,7 +266,10 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
                     if (item.id !== backend) props.agents?.onSelect?.(item.id);
                     showPage("models");
                   }}>
-                  <span>{item.name}</span>{item.id === backend && <Check size={14} />}
+                  <span className="pi-backend-label">
+                    <BackendIcon backend={item.id} size={14} />
+                    <span>{item.name}</span>
+                  </span>{item.id === backend && <Check size={14} />}
                 </button>
               ))}
             </section>
@@ -288,7 +296,10 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
             </section>}
             {groups.map((group) => (
               <section key={group.id}>
-                <h3>{group.label}</h3>
+                <h3 className={backend && group.id === backend ? "pi-backend-heading" : undefined}>
+                  {backend && group.id === backend && <BackendIcon backend={group.id} size={12} />}
+                  <span>{group.label}</span>
+                </h3>
                 {group.models.map((candidate) => {
                   const candidateKey = routeKey(candidate);
                   const selected = candidateKey === selectedKey;

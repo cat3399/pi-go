@@ -9,6 +9,7 @@ import {
   type StreamingInputBehavior,
 } from "../streaming-input-behavior";
 import { AuthGate } from "./AuthGate";
+import { BackendIcon } from "../primitives/BackendIcon";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { DirectoryPicker } from "./DirectoryPicker";
@@ -628,6 +629,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
                 <div className="pi-fork-banner" role="status">
                   <div className="pi-fork-banner-row">
                     <GitBranch size={13} aria-hidden="true" />
+                    {controller.pendingFork.sourceBackend && (
+                      <BackendIcon backend={controller.pendingFork.sourceBackend} size={12} className="pi-fork-backend-icon" />
+                    )}
                     <span className="pi-fork-banner-text">
                       {controller.pendingFork.mode === "branch"
                         ? `从「${controller.pendingFork.sourceTitle}」分支继续 · 发送首条消息后创建`

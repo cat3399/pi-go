@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { RotateCw } from "lucide-react";
+import { BackendIcon } from "../primitives/BackendIcon";
 import type { ApplicationClient, BackendInfo, BackendProbe, BackendSettings } from "../contracts";
 
 function AgentSettings({ client, item }: { client: ApplicationClient; item: BackendInfo }) {
@@ -39,7 +40,10 @@ function AgentSettings({ client, item }: { client: ApplicationClient; item: Back
   return (
     <fieldset className="pi-settings-card pi-agent-card" aria-label={item.name} disabled={!!busy}>
       <div className="pi-model-section-title">
-        <strong>{item.name}</strong>
+        <strong className="pi-backend-label">
+          <BackendIcon backend={item.id} size={17} />
+          <span>{item.name}</span>
+        </strong>
         <label className="pi-agent-check">
           <input type="checkbox" aria-label={item.name + " 用于新对话"} checked={info.settings.enabled}
             onChange={(e) => void run({ ...info.settings, enabled: e.target.checked }, e.target.checked)} />

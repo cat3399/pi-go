@@ -469,6 +469,7 @@ input:-webkit-autofill:focus {
   overflow-wrap: anywhere;
 }
 
+.pi-session-open > .pi-session-title,
 .pi-session-open > span:first-child {
   display: block;
   flex: 1;
@@ -476,6 +477,18 @@ input:-webkit-autofill:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.pi-session-backend-icon {
+  color: var(--pi-text-tertiary, var(--pi-text-secondary));
+  opacity: 0.9;
+  transition: color 100ms ease, opacity 100ms ease;
+}
+
+.pi-session-item:hover .pi-session-backend-icon,
+.pi-session-item.is-active .pi-session-backend-icon {
+  color: var(--pi-text-secondary);
+  opacity: 1;
 }
 
 .pi-session-item.is-active {
@@ -6901,15 +6914,82 @@ input:-webkit-autofill:focus {
 .pi-agent-card .pi-model-actions { flex-wrap: wrap; }
 .pi-agent-card [role="status"] { flex: 1 1 140px; }
 
-.pi-agent-model { display: flex; align-items: baseline; min-width: 0; gap: 5px; font-size: 13px; }
-.pi-agent-model span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pi-agent-model span:first-child { flex-shrink: 0; color: var(--pi-text-secondary); }
-.pi-agent-model span:first-child::after { content: " ·"; }
-.pi-agent-model span:last-child { color: var(--pi-text); font-weight: var(--pi-font-medium); }
-@media (max-width: 700px) {
-  .pi-agent-model { display: grid; grid-template-columns: minmax(0, 1fr); text-align: left; line-height: 1.3; gap: 0; }
-  .pi-agent-model span:first-child { font-size: 11px; }
-  .pi-agent-model span:first-child::after { content: none; }
+.pi-backend-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+  vertical-align: middle;
+}
+
+.pi-backend-icon.is-native {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  color: var(--pi-text-secondary);
+  font-weight: var(--pi-font-semibold);
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.pi-backend-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pi-backend-label > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-model-config-root > button .pi-backend-label {
+  justify-content: flex-end;
+}
+
+.pi-backend-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pi-fork-backend-icon {
+  color: var(--pi-text-secondary);
+}
+
+.pi-agent-model {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.pi-agent-model .pi-model-config-model {
+  max-width: none;
+  flex: 0 1 auto;
+}
+
+.pi-agent-model-icon {
+  color: var(--pi-text-secondary);
+  transition: color 100ms ease;
+}
+
+.pi-model-config-trigger:hover:not(:disabled) .pi-agent-model-icon,
+.pi-model-config-trigger.is-open .pi-agent-model-icon {
+  color: var(--pi-text);
+}
+
+.pi-agent-model-name {
+  flex: 0 0 auto;
+  color: var(--pi-text-secondary);
+  white-space: nowrap;
+}
+
+.pi-agent-model-name::after {
+  content: " ·";
 }
 
 .pi-middle-truncate {
