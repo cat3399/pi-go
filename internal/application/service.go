@@ -22,6 +22,7 @@ import (
 	"github.com/cat3399/pi-go/internal/provider"
 	agentruntime "github.com/cat3399/pi-go/internal/runtime"
 	"github.com/cat3399/pi-go/internal/session"
+	"github.com/cat3399/pi-go/internal/translation"
 )
 
 const defaultSessionIdleTimeout = 10 * time.Minute
@@ -41,6 +42,7 @@ type ServiceOptions struct {
 	ReadIndexBytes  int64
 	SkillHTTP       HTTPDoer
 	ModelHTTP       HTTPDoer
+	TranslationHTTP HTTPDoer
 	ModelCatalogURL string
 	SkillsAPIURL    string
 	GitHubAPIURL    string
@@ -166,6 +168,9 @@ type Service struct {
 	skillHTTP           HTTPDoer
 	skillsAPI           string
 	githubAPI           string
+	translationMu       sync.Mutex
+	translationHTTP     HTTPDoer
+	translationCache    *translation.Cache
 
 	mu         sync.Mutex
 	sessions   map[string]*managedSession
@@ -200,6 +205,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if modelHTTP == nil {
 		modelHTTP = &http.Client{Timeout: 30 * time.Second}
 	}
+	translationHTTP := options.TranslationHTTP
+	if translationHTTP == nil {
+		translationHTTP = &http.Client{Timeout: 60 * time.Second}
+	}
 	modelCatalogURL := strings.TrimRight(strings.TrimSpace(options.ModelCatalogURL), "/")
 	if modelCatalogURL == "" {
 		modelCatalogURL = catalog.ModelsDevURL
@@ -229,6 +238,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		paths: paths, idle: idle, openRuntime: opener, attachExternal: options.AttachExternalSession,
 		modelHTTP: modelHTTP, modelCatalogURL: modelCatalogURL,
 		skillHTTP: skillHTTP, skillsAPI: skillsAPI, githubAPI: githubAPI,
+		translationHTTP: translationHTTP, translationCache: translation.NewCache(filepath.Join(paths.AgentDir, translation.CacheFilename), 0, 0),
 		allowedRoots:   make(map[string]struct{}),
 		fileIndexCache: make(map[string]*fileIndexCacheEntry),
 		fileIndexLoads: make(map[string]*fileIndexLoad),

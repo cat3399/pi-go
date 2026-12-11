@@ -40,6 +40,84 @@ export interface BackendModel {
   levels: string[] | null;
 }
 
+export type TranslationMode = "machine" | "llm";
+export type TranslationMachineProvider = "google" | "deepl" | "microsoft" | "custom";
+export type TranslationCustomFormat = "deeplx" | "deepl" | "libretranslate";
+
+export interface TranslationLanguageOption {
+  code: string;
+  label: string;
+}
+
+export interface TranslationMachineConfigView {
+  hasApiKey: boolean;
+  apiKeyHint?: string;
+  endpoint?: string;
+  region?: string;
+  format?: TranslationCustomFormat | "";
+}
+
+export interface TranslationSettingsView {
+  enabled: boolean;
+  configured: boolean;
+  fingerprint: string;
+  targetLang: string;
+  mode: TranslationMode;
+  machine: { provider: TranslationMachineProvider };
+  llm: {
+    provider?: string;
+    modelId?: string;
+    customPrompt?: string;
+  };
+  providers: Record<TranslationMachineProvider, TranslationMachineConfigView>;
+  languages: TranslationLanguageOption[];
+}
+
+export interface TranslationMachineConfigUpdate {
+  apiKey?: string;
+  clearApiKey?: boolean;
+  endpoint?: string;
+  region?: string;
+  format?: TranslationCustomFormat;
+}
+
+export interface TranslationSettingsUpdate {
+  enabled: boolean;
+  targetLang: string;
+  mode: TranslationMode;
+  machine: { provider: TranslationMachineProvider };
+  llm: {
+    provider?: string;
+    modelId?: string;
+    customPrompt?: string;
+  };
+  providers: Partial<Record<TranslationMachineProvider, TranslationMachineConfigUpdate>>;
+}
+
+export interface TranslationTranslateRequest {
+  text: string;
+  skipSameLanguage?: boolean;
+}
+
+export interface TranslationTranslateResult {
+  text: string;
+  cached?: boolean;
+  skipped?: boolean;
+  mode: TranslationMode;
+  provider: string;
+  modelId?: string;
+  latencyMs?: number;
+}
+
+export interface TranslationTestResult {
+  sample: string;
+  text: string;
+  mode: TranslationMode;
+  provider: string;
+  modelId?: string;
+  latencyMs: number;
+}
+
 export interface BackendProbe {
   loginStatus?: "used" | "authenticated" | "required" | "";
   version: string;
@@ -554,6 +632,10 @@ export interface ApplicationClient {
   backends?(): Promise<BackendInfo[]>;
   saveBackend?(id: string, settings: BackendSettings): Promise<void>;
   probeBackend?(id: string, login?: string): Promise<BackendProbe>;
+  translationSettings?(): Promise<TranslationSettingsView>;
+  saveTranslationSettings?(settings: TranslationSettingsUpdate): Promise<TranslationSettingsView>;
+  translateThinking?(request: TranslationTranslateRequest, signal?: AbortSignal): Promise<TranslationTranslateResult>;
+  testTranslation?(settings: TranslationSettingsUpdate, sample?: string): Promise<TranslationTestResult>;
   models(cwd: string): Promise<ModelsView>;
   syncBuiltinModels(): Promise<ModelSyncResult>;
   modelProviders(cwd: string): Promise<ModelProviderInfo[]>;

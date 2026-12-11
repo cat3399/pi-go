@@ -73,7 +73,14 @@ export class WailsRemoteTransport implements RemoteApplicationTransport {
     token: string,
     init: RemoteRequestInit = {},
   ): Promise<RemoteTransportResponse> {
+    if (init.signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     const requestId = `${this.requestPrefix}-${++this.requestSequence}`;
+    const onAbort = () => {
+      void call("CancelRequest", requestId);
+    };
+    init.signal?.addEventListener("abort", onAbort, { once: true });
     this.requests.add(requestId);
     try {
       return await call(
@@ -85,7 +92,13 @@ export class WailsRemoteTransport implements RemoteApplicationTransport {
         token,
         init.body ?? "",
       );
+    } catch (error) {
+      if (init.signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      throw error;
     } finally {
+      init.signal?.removeEventListener("abort", onAbort);
       this.requests.delete(requestId);
     }
   }

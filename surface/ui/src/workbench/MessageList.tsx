@@ -8,11 +8,15 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, LoaderCircle, Pencil, Search, SquareTerminal } from "lucide-react";
-import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock } from "../contracts";
+import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, Languages, LoaderCircle, Pencil, RotateCcw, Search, SquareTerminal, X } from "lucide-react";
+import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
 import { MarkdownBody } from "../content/MarkdownBody";
+import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { ImagePreview } from "../primitives/ImagePreview";
 import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { OverlayScrollbar } from "../primitives/OverlayScrollbar";
@@ -23,6 +27,7 @@ import { MessageAnchors, type MessageAnchorsHandle } from "./MessageAnchors";
 import { TranscriptViewport } from "./TranscriptViewport";
 import { captureTranscriptPosition, restoreTranscriptPosition, transcriptPositionTarget } from "./transcript-position";
 import { useAnchorGestures } from "./useAnchorGestures";
+import { hashThinkingText, thinkingBlockKey, useThinkingTranslation, type TranslateThinkingFn } from "./thinking-translation";
 
 import type { SessionImageCache } from "./session-images";
 import type { ApplicationDataStore, HistoryWindow, ScrollPosition } from "./application-data";
@@ -30,6 +35,9 @@ import type { ApplicationDataStore, HistoryWindow, ScrollPosition } from "./appl
 const ImageCacheContext = createContext<SessionImageCache | null>(null);
 const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string } | null>(null);
 const RunningTurnContext = createContext(false);
+const TurnIDContext = createContext("");
+type ThinkingTranslationController = ReturnType<typeof useThinkingTranslation>;
+const ThinkingTranslationContext = createContext<ThinkingTranslationController | null>(null);
 const ToolCallsContext = createContext<Set<string>>(new Set());
 const ToolResultEntriesContext = createContext<Map<string, string>>(new Map());
 
@@ -65,6 +73,8 @@ interface MessageListProps {
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
   onEdit?(entryId: string, text: string): Promise<void>;
+  translationSettings?: TranslationSettingsView | null;
+  onTranslateThinking?: TranslateThinkingFn;
 }
 
 function contentBlocks(message: AgentMessage): MessageContentBlock[] {
@@ -540,25 +550,283 @@ function ProcessGroup(props: {
   );
 }
 
+function ThinkingTranslationMenu({ controller }: { controller: ThinkingTranslationController }) {
+  const menu = controller.menu;
+  const anchorRef = useRef<HTMLElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  anchorRef.current = menu?.anchor ?? null;
+
+  useEffect(() => {
+    if (!menu) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      if (target && surfaceRef.current?.contains(target)) return;
+      controller.setMenu(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [controller, menu]);
+
+  if (!menu) return null;
+  const textHash = hashThinkingText(menu.text);
+  const translated = controller.getTranslatedText(menu.blockKey, textHash) !== null;
+  const pending = controller.pendingKeys.has(menu.blockKey);
+  const turnActive = controller.activeTurns.has(menu.turnId);
+
+  const runAction = (action: "block" | "turn") => {
+    controller.setMenu(null);
+    if (action === "block") {
+      if (pending) controller.cancelBlock(menu.blockKey);
+      else if (translated) controller.restoreBlock(menu.turnId, menu.blockKey);
+      else controller.translateBlock(menu.turnId, menu.blockKey, menu.text);
+      return;
+    }
+    if (turnActive) controller.restoreTurn(menu.turnId);
+    else controller.translateTurn(menu.turnId);
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" || event.key === "Tab") {
+      if (event.key === "Escape") event.preventDefault();
+      event.stopPropagation();
+      controller.setMenu(null);
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const items = Array.from(surfaceRef.current?.querySelectorAll<HTMLButtonElement>("[role=menuitem]") ?? []);
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (current + delta + items.length) % items.length;
+    items[next]?.focus();
+  };
+
+  return (
+    <AnchoredPopover
+      ref={surfaceRef}
+      anchorRef={anchorRef}
+      anchorPoint={menu.point}
+      open
+      onDismiss={() => controller.setMenu(null)}
+      align="center"
+      placement="above"
+      gap={10}
+      className="pi-context-menu pi-thinking-translate-menu"
+      role="menu"
+      aria-label="思考翻译操作"
+      onKeyDown={onKeyDown}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <button type="button" role="menuitem" data-translate-action="block" onClick={() => runAction("block")}>
+        {pending ? <X size={15} /> : translated ? <RotateCcw size={15} /> : <Languages size={15} />}
+        <span>{pending ? "取消本段翻译" : translated ? "显示原文" : "仅翻译本段"}</span>
+      </button>
+      <button type="button" role="menuitem" data-translate-action="turn" onClick={() => runAction("turn")}>
+        {turnActive ? <RotateCcw size={15} /> : <Languages size={15} />}
+        <span>{turnActive ? "整轮显示原文" : "翻译整轮"}</span>
+      </button>
+    </AnchoredPopover>
+  );
+}
+
 function ThinkingBlock({ block, streaming, identity }: { block: MessageContentBlock; streaming: boolean; identity: string }) {
   const [expanded, setExpanded] = useDisclosure("thinking", identity, false);
+  const turnId = useContext(TurnIDContext);
+  const translation = useContext(ThinkingTranslationContext);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const cancelGestureRef = useRef<(() => void) | null>(null);
+  const suppressClickUntilRef = useRef(0);
+
   const value = typeof block.thinking === "string" ? block.thinking.trim() : "";
+  const textHash = useMemo(() => (value ? hashThinkingText(value) : ""), [value]);
+  const blockKey = useMemo(
+    () => (value ? thinkingBlockKey(identity || turnId, textHash) : ""),
+    [identity, textHash, turnId, value],
+  );
+  const translatable = Boolean(translation?.enabled && !streaming && value);
+
+  useEffect(() => {
+    if (!translation?.enabled || !value || !rootRef.current) return;
+    return translation.registerBlock({
+      node: rootRef.current,
+      blockKey,
+      turnId,
+      text: value,
+      textHash,
+      streaming,
+    });
+  }, [blockKey, streaming, textHash, translation, turnId, value]);
+
+  useEffect(() => () => cancelGestureRef.current?.(), []);
+
   if (!value) return null;
   const [summary, ...remainder] = value.split("\n");
   const body = remainder.join("\n").trim();
-  if (streaming || !body) return <div className="pi-thinking-line">{summary}</div>;
+  const translatedText = translation ? translation.getTranslatedText(blockKey, textHash) : null;
+  const pending = Boolean(translation?.pendingKeys.has(blockKey));
+
+  let displaySummary = summary;
+  let displayBody = body;
+  if (translatedText !== null) {
+    const [tSummary, ...tRemainder] = translatedText.split("\n");
+    displaySummary = tSummary || translatedText;
+    displayBody = body ? (tRemainder.join("\n").trim() || translatedText) : "";
+  }
+
+  const openMenuAt = (point?: { x: number; y: number }) => {
+    if (!translation || !translatable) return;
+    translation.setMenu({
+      blockKey,
+      turnId,
+      text: value,
+      point,
+      anchor: rootRef.current,
+    });
+  };
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!translatable || event.pointerType === "mouse" || !event.isPrimary || event.button !== 0) return;
+    cancelGestureRef.current?.();
+    suppressClickUntilRef.current = 0;
+    const { pointerId, clientX: startX, clientY: startY } = event;
+    let opened = false;
+    let highlighted: HTMLButtonElement | null = null;
+
+    const clearHighlight = () => {
+      highlighted?.classList.remove("is-active");
+      highlighted = null;
+    };
+    const itemAt = (x: number, y: number): HTMLButtonElement | null => {
+      const candidate = document.elementFromPoint(x, y)?.closest<HTMLButtonElement>(".pi-thinking-translate-menu [data-translate-action]");
+      return candidate && !candidate.disabled ? candidate : null;
+    };
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onCancel);
+      document.removeEventListener("pointerdown", onExtraPointer, true);
+      document.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", onCancel);
+      clearHighlight();
+      cancelGestureRef.current = null;
+      if (opened) suppressClickUntilRef.current = performance.now() + 700;
+    };
+    const onCancel = () => {
+      const wasOpen = opened;
+      cleanup();
+      if (wasOpen) translation?.setMenu(null);
+    };
+    const onScroll = () => {
+      if (!opened) cleanup();
+    };
+    const onMove = (next: globalThis.PointerEvent) => {
+      if (next.pointerId !== pointerId) return;
+      if (!opened) {
+        if (Math.hypot(next.clientX - startX, next.clientY - startY) > 10) cleanup();
+        return;
+      }
+      next.preventDefault();
+      const target = itemAt(next.clientX, next.clientY);
+      if (target !== highlighted) {
+        clearHighlight();
+        highlighted = target;
+        highlighted?.classList.add("is-active");
+      }
+    };
+    const onUp = (next: globalThis.PointerEvent) => {
+      if (next.pointerId !== pointerId) return;
+      const target = opened ? itemAt(next.clientX, next.clientY) : null;
+      cleanup();
+      if (!opened) return;
+      next.preventDefault();
+      // Drag-release runs the hovered item immediately; lifting in place keeps
+      // the two-button popover open so the user can tap either action.
+      if (target) target.click();
+    };
+    const onExtraPointer = (next: globalThis.PointerEvent) => {
+      if (next.pointerId !== pointerId) onCancel();
+    };
+    const onTouchMove = (next: TouchEvent) => {
+      if (opened && next.cancelable) next.preventDefault();
+    };
+    const timer = window.setTimeout(() => {
+      opened = true;
+      suppressClickUntilRef.current = Number.POSITIVE_INFINITY;
+      if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+        navigator.vibrate(10);
+      }
+      openMenuAt({ x: startX, y: startY });
+    }, 360);
+
+    cancelGestureRef.current = cleanup;
+    document.addEventListener("pointermove", onMove, { passive: false });
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onCancel);
+    document.addEventListener("pointerdown", onExtraPointer, true);
+    document.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", onCancel);
+  };
+
+  const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!translatable) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (performance.now() < suppressClickUntilRef.current) return;
+    openMenuAt({ x: event.clientX, y: event.clientY });
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!translatable) return;
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openMenuAt(undefined);
+  };
+
+  const onClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.detail === 0 || performance.now() >= suppressClickUntilRef.current) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const gestureProps = translatable
+    ? { onPointerDown, onContextMenu, onKeyDown, onClickCapture, "data-thinking-translatable": "true" as const }
+    : {};
+  const stateClasses = `${translatable ? "is-translatable" : ""} ${pending ? "is-translating" : ""}`.trim();
+
+  if (streaming || !body) {
+    return (
+      <div
+        ref={rootRef}
+        className={`pi-thinking-line ${stateClasses}`.trim()}
+        data-thinking-translated={translatedText !== null ? "true" : undefined}
+        {...gestureProps}
+      >
+        {displaySummary}
+      </div>
+    );
+  }
   return (
-    <div className={`pi-thinking ${expanded ? "is-open" : ""}`}>
+    <div
+      ref={rootRef}
+      className={`pi-thinking ${expanded ? "is-open" : ""} ${stateClasses}`.trim()}
+      data-thinking-translated={translatedText !== null ? "true" : undefined}
+      {...gestureProps}
+    >
       <button
         className="pi-thinking-summary"
         type="button"
         aria-expanded={expanded}
         onClick={() => setExpanded((current) => !current)}
       >
-        <span>{summary}</span>
+        <span>{displaySummary}</span>
         <ChevronRight className="pi-disclosure" size={14} />
       </button>
-      {expanded && <MarkdownBody>{body}</MarkdownBody>}
+      {expanded && <MarkdownBody>{displayBody}</MarkdownBody>}
     </div>
   );
 }
@@ -1111,6 +1379,7 @@ function Turn(props: {
     editAvailable: props.editAvailable, editEnabled: props.editEnabled, onEditStart: props.onEditStart,
     onEditCancel: props.onEditCancel, onEdit: props.onEdit };
   return (
+    <TurnIDContext.Provider value={turn.id}>
     <section className="pi-turn" data-run-id={turn.id}>
       <Message {...messageProps} message={turn.anchor.message} entryId={turn.anchor.entryId} editing={props.editingEntryId === turn.anchor.entryId} />
       {(processVisible || running) && (
@@ -1136,6 +1405,7 @@ function Turn(props: {
       )}
       {turn.result && <Message {...messageProps} message={turn.result.message} entryId={turn.result.entryId} editing={props.editingEntryId === turn.result.entryId} />}
     </section>
+    </TurnIDContext.Provider>
   );
 }
 
@@ -1183,9 +1453,17 @@ function MessageListContent({
   onFork,
   onOpenTerminal,
   onEdit,
+  translationSettings,
+  onTranslateThinking,
 }: MessageListProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const thinkingTranslation = useThinkingTranslation({
+    sessionId,
+    settings: translationSettings,
+    translate: onTranslateThinking,
+    viewportRef: transcriptRef,
+  });
   const turnRefs = useRef<(HTMLDivElement | null)[]>([]);
   const messageAnchorsRef = useRef<MessageAnchorsHandle>(null);
   const atBottomRef = useRef(true);
@@ -1580,6 +1858,7 @@ function MessageListContent({
       onPointerCancelCapture={anchorGestures.onPointerCancelCapture}
     >
       <div className="pi-transcript-scroll pi-overlay-scroll-host">
+        <ThinkingTranslationContext.Provider value={thinkingTranslation}>
         <TranscriptViewport viewportRef={transcriptRef} start={historyWindow?.start} end={historyWindow?.end} loading={loadingHistory}
           capture={() => initializedScrollRef.current ? capturePosition() : null} restore={restoreAfterRender}>
             {historyWindow?.older && <button className="pi-history-more" type="button" disabled={loadingHistory} onClick={() => void loadHistory("older")}>查看更早的对话</button>}
@@ -1652,6 +1931,8 @@ function MessageListContent({
             ))}
             {(historyWindow?.newer || historyWindow?.latestAvailable && !historyWindow.preview) && <button className="pi-history-more" type="button" disabled={loadingHistory} onClick={() => void loadHistory("newer")}>查看后续对话</button>}
         </TranscriptViewport>
+        </ThinkingTranslationContext.Provider>
+        <ThinkingTranslationMenu controller={thinkingTranslation} />
         <OverlayScrollbar viewportRef={transcriptRef} />
         {loadingHistory && <div className="pi-history-loading" role="status"><LoaderCircle className="pi-loading-spinner" size={14} />正在加载历史…</div>}
         {showScrollToBottom && (
@@ -1675,6 +1956,29 @@ function MessageListContent({
             }}
           >
             <ArrowDown size={18} />
+          </button>
+        )}
+        {thinkingTranslation.notice && (
+          <button
+            className={`pi-translation-notice ${thinkingTranslation.translating ? "has-indicator" : ""}`}
+            type="button"
+            role="status"
+            onClick={thinkingTranslation.dismissNotice}
+          >
+            {thinkingTranslation.notice}
+          </button>
+        )}
+        {thinkingTranslation.translating && (
+          <button
+            className="pi-translation-indicator"
+            type="button"
+            aria-label="取消翻译"
+            title="点击取消翻译"
+            data-swipe-ignore
+            onClick={thinkingTranslation.cancelAll}
+          >
+            <span className="pi-translation-ring" aria-hidden="true" />
+            <Languages size={13} aria-hidden="true" />
           </button>
         )}
       </div>

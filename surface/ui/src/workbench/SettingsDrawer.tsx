@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, MessageSquareText, Pencil, Radio, Settings, Trash2 } from "lucide-react";
-import type { ApplicationClient, ClientKind } from "../contracts";
+import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, Languages, MessageSquareText, Pencil, Radio, Settings, Trash2 } from "lucide-react";
+import type { ApplicationClient, ClientKind, TranslationSettingsView } from "../contracts";
 import { useDialogFocus } from "../primitives/useDialogFocus";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
@@ -10,6 +10,7 @@ import { HostUpdatePanel } from "./HostUpdatePanel";
 import { useBackNavigation } from "../primitives/useBackNavigation";
 import { ExternalAgents } from "./ExternalAgents";
 import { ModelManagement } from "./ModelManagement";
+import { TranslationSettings } from "./TranslationSettings";
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -30,6 +31,7 @@ interface SettingsDrawerProps {
   onSaveRemote(node: RemoteConnection, previousEndpoint?: string): void;
   onRemoveRemote(endpoint: string): void;
   onStreamingInputBehaviorChange(value: StreamingInputBehavior): void;
+  onTranslationSettingsChange?(value: TranslationSettingsView): void;
 }
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
@@ -38,7 +40,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [editingEndpoint, setEditingEndpoint] = useState<string | undefined>();
   const [removingEndpoint, setRemovingEndpoint] = useState("");
   const [error, setError] = useState("");
-  const [page, setPage] = useState<"connection" | "agents" | "models" | "input" | "about">("connection");
+  const [page, setPage] = useState<"connection" | "agents" | "models" | "translation" | "input" | "about">("connection");
   const dialogRef = useRef<HTMLElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const removeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -121,6 +123,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <Radio size={17} />
             <span>连接</span>
           </button>
+          {props.client.translationSettings && <button
+            type="button"
+            className={page === "translation" ? "is-active" : ""}
+            aria-label="翻译"
+            onClick={() => setPage("translation")}
+          >
+            <Languages size={17} />
+            <span>翻译</span>
+          </button>}
           <button
             type="button"
             className={page === "input" ? "is-active" : ""}
@@ -270,7 +281,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               </div>
             </section>
           </>
-        ) : page === "agents" ? <ExternalAgents key={props.client.endpoint} client={props.client} /> : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "input" ? (
+        ) : page === "agents" ? <ExternalAgents key={props.client.endpoint} client={props.client} /> : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "translation" ? <TranslationSettings key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} onChange={props.onTranslationSettingsChange} /> : page === "input" ? (
           <>
             <h1>输入</h1>
             <section className="pi-settings-content-section">

@@ -34,6 +34,7 @@ func registerAPIRoutes(mux *http.ServeMux, api application.API) {
 
 	mux.HandleFunc("GET /api/v1/sessions", handleSessions(api))
 	backendRoutes(mux, api)
+	translationRoutes(mux, api)
 	mux.HandleFunc("POST /api/v1/sessions", handleCreateSession(api))
 	mux.HandleFunc("GET /api/v1/sessions/running", handleRunningSessions(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", handleSessionView(api))

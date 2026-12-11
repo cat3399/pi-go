@@ -1,6 +1,6 @@
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Folder, GitBranch, LoaderCircle, PanelLeft, Settings, SquareTerminal, X } from "lucide-react";
-import type { ApplicationClient, ImageAttachment } from "../contracts";
+import type { ApplicationClient, ImageAttachment, TranslationSettingsView, TranslationTranslateRequest } from "../contracts";
 import { HTTPApplicationClient, normalizeRemoteEndpoint } from "../http-client";
 import { readRemoteConnections, writeRemoteConnections, type RemoteConnection, type RemoteConnections } from "../remote-connections";
 import {
@@ -131,6 +131,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const [pointPicker, setPointPicker] = useState<"tree" | "fork" | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(hostKind === "mobile" && !initialRemote);
   const [streamingInputBehavior, setStreamingInputBehavior] = useState(readStreamingInputBehavior);
+  const [translationSettings, setTranslationSettings] = useState<TranslationSettingsView | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
   const controller = useApplicationController(client);
   const readOnly = controller.activeSessionId !== null && controller.data.isSessionReadOnly(controller.activeSessionId);
@@ -177,6 +178,21 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const workbenchClass = `pi-workbench is-${hostKind} ${sidebar.resizing ? "is-resizing" : ""}`;
 
   useEffect(() => () => client.close(), [client]);
+  useEffect(() => {
+    if (controller.status !== "ready" || !client.translationSettings) {
+      if (controller.status !== "ready") setTranslationSettings(null);
+      return;
+    }
+    let active = true;
+    client.translationSettings()
+      .then((view) => { if (active) setTranslationSettings(view); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [client, controller.status, settingsOpen]);
+  const translateThinking = useMemo(() => {
+    if (!client.translateThinking) return undefined;
+    return (request: TranslationTranslateRequest, signal?: AbortSignal) => client.translateThinking!(request, signal);
+  }, [client]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !(event.target instanceof Element && event.target.closest(".pi-terminal-screen")) && handleBackNavigation()) {
@@ -408,6 +424,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       onSaveRemote={saveRemote}
       onRemoveRemote={removeRemote}
       onStreamingInputBehaviorChange={changeStreamingInputBehavior}
+      onTranslationSettingsChange={setTranslationSettings}
     />
   );
 
@@ -595,6 +612,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               onFork={readOnly || !controller.activeSessionId ? undefined : controller.fork}
               onEdit={readOnly || !controller.activeSessionId || controller.backend ? undefined : controller.editAndResend}
               onOpenTerminal={readOnly || !controller.activeSessionId || controller.backend ? undefined : openTerminal}
+              translationSettings={translationSettings}
+              onTranslateThinking={translateThinking}
             />
           ) : null}
           {!controller.sessionLoading && (readOnly ? (
