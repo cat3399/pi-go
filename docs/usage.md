@@ -52,6 +52,10 @@ Web、桌面和移动端默认使用原生 pi-go，也可通过 ACP 接入 Antig
 3. 在新对话的模型菜单里选择后端和模型。首次发送即锁定后端，之后仍可切换该后端支持的模型和推理强度。
 
 关闭「用于新对话」不影响已有会话。完整对话由外部 Agent 保存，pi-go 只保存会话索引和统计。
+启动外部 Agent 时，pi-go 会通过追加指令提供宿主说明、本地文档路径与受信任的 `APPEND_SYSTEM.md`（不覆盖基础提示，也不重复注入项目 `AGENTS.md`）；变量与实时状态查询见[版本、运行状态与本地源码](self-knowledge.md)。
+删除会话时，若外部 Agent 握手声明支持 `session/delete`（如 OpenCode），会同步删除远端会话；否则界面显示“从 pi-go 移除”，仅删除本地绑定。
+运行期间可继续输入纯文本排入 Follow-up 队列，在当前轮正常结束后顺序发送（支持 `/clear-queue` 清空，不支持无中断插话）；对话末尾且服务端声明 `session/fork` 时支持直接分支。
+Web、桌面与移动端对原生和外部会话的分支操作（含 `/fork`、`/clone`）统一先进入新对话草稿态，直接复用新对话的后端、模型与推理强度控件，发送首条消息后才正式创建；切换后端或在横幅切到“交接”时，以引用方式新建会话（不改动源对话，由新会话按需通过 `pi-go session history` 读取历史）。TUI 的 `/fork` 维持即时命令行为。
 TPS 表示最近一轮的模型生成速度。Antigravity 的 TPS 需要主机安装 `sqlite3`。缺失的统计项显示为 `—`。
 
 启用后端后，也可在项目目录运行 `pi-go run`。回答写入标准输出，会话 ID 写入标准错误。
@@ -67,6 +71,7 @@ pi-go run --resume "$SESSION_ID" -p "继续修复"
 
 ```sh
 pi-go session list
+pi-go session --id <session-id> info
 pi-go session --id <session-id> history read --view dialogue
 pi-go session --file /path/to/session.jsonl history search '关键词'
 ```

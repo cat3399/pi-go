@@ -44,7 +44,7 @@ func (c CommandLine) runTask(ctx context.Context, args []string, stdout, stderr 
 	if resume == "" && (native || backend == "") {
 		return app.RunProduction(ctx, config, rest, stdout, stderr)
 	}
-	service, err := application.NewService(application.ServiceOptions{Context: ctx, Production: config})
+	service, err := application.NewService(application.ServiceOptions{Context: ctx, Production: config, AttachExternalSession: AttachExternalSession})
 	if err != nil {
 		return fail(err)
 	}

@@ -58,12 +58,13 @@ type ProjectInfo struct {
 }
 
 type CreateSessionRequest struct {
-	Backend       string                  `json:"backend,omitempty"`
-	CWD           string                  `json:"cwd"`
-	Provider      string                  `json:"provider,omitempty"`
-	ModelID       string                  `json:"modelId,omitempty"`
-	ToolNames     *[]string               `json:"toolNames,omitempty"`
-	ThinkingLevel *provider.ThinkingLevel `json:"thinkingLevel,omitempty"`
+	Backend       string                      `json:"backend,omitempty"`
+	CWD           string                      `json:"cwd"`
+	Provider      string                      `json:"provider,omitempty"`
+	ModelID       string                      `json:"modelId,omitempty"`
+	ToolNames     *[]string                   `json:"toolNames,omitempty"`
+	ThinkingLevel *provider.ThinkingLevel     `json:"thinkingLevel,omitempty"`
+	Handoff       *application.SessionHandoff `json:"handoff,omitempty"`
 }
 
 type CreateSessionResult struct {
@@ -170,6 +171,7 @@ func CreateSession(ctx context.Context, api application.API, input CreateSession
 	state, err := api.NewSession(ctx, application.NewSessionOptions{
 		Backend: input.Backend, CWD: resolved, Provider: input.Provider, ModelID: input.ModelID,
 		ToolNames: toolNames, HasToolNames: input.ToolNames != nil, ThinkingLevel: input.ThinkingLevel,
+		Handoff: input.Handoff,
 	})
 	if err != nil {
 		return CreateSessionResult{}, err

@@ -18,6 +18,7 @@ import (
 const sessionHelp = `Usage: %s [--id ID] [--agent-dir DIR] [--file JSONL] [--json] <command>
 
 Commands:
+  info             Show live or saved metadata, backend, model, and thinking level
   list             List saved sessions and the current live session
   history --help   Read original dialogue, raw entries, or search history
   context --help   Inspect usage, submit a short handoff, or request one
@@ -100,6 +101,83 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		config := c.productionConfig()
 		config.AgentDir = *agentDir
 		return application.NewService(application.ServiceOptions{Context: ctx, Production: config, DisableReaper: true})
+	}
+	if args[0] == "info" {
+		if len(args) != 1 {
+			return fail(fmt.Errorf("info takes no arguments"))
+		}
+		if *file != "" {
+			return fail(fmt.Errorf("--file is only supported for history commands"))
+		}
+		if *id == "" {
+			return fail(fmt.Errorf("select --id or run from an agent bash call"))
+		}
+		var info sessionLiveInfo
+		if live {
+			response, err := call("info", session.HistoryViewQuery{}, agent.ContextChangeRequest{})
+			if err != nil {
+				return fail(err)
+			}
+			if response.Live != nil {
+				info = *response.Live
+			} else if response.Info != nil {
+				info = sessionLiveInfo{SessionID: response.Info.ID, Backend: response.Info.Backend, CWD: response.Info.CWD, SessionName: response.Info.Name, MessageCount: response.Info.MessageCount}
+			}
+		} else {
+			service, err := openService()
+			if err != nil {
+				return fail(err)
+			}
+			defer service.Close(context.Background())
+			snapshot, err := service.SnapshotSession(*id, "")
+			if err != nil {
+				return fail(err)
+			}
+			if snapshot.LiveState != nil {
+				info = liveInfoFromState(*snapshot.LiveState)
+			} else {
+				info = sessionLiveInfo{
+					SessionID:    snapshot.SessionID,
+					Backend:      snapshot.Info.Backend,
+					CWD:          snapshot.Info.CWD,
+					SessionName:  snapshot.Info.Name,
+					MessageCount: snapshot.Info.MessageCount,
+				}
+				if level, ok := snapshot.Context.ThinkingLevel(); ok {
+					info.ThinkingLevel = level
+				}
+				if model, ok := snapshot.Context.Model(); ok {
+					info.Provider = model.Provider
+					info.Model = model.ModelID
+				}
+			}
+		}
+		if *jsonOutput {
+			return writeSessionJSON(stdout, stderr, info)
+		}
+		fmt.Fprintf(stdout, "session=%s\n", info.SessionID)
+		if info.Backend != "" {
+			fmt.Fprintf(stdout, "backend=%s\n", info.Backend)
+		} else {
+			fmt.Fprintln(stdout, "backend=native")
+		}
+		if info.Provider != "" || info.Model != "" {
+			fmt.Fprintf(stdout, "model=%s/%s\n", info.Provider, info.Model)
+		}
+		if info.ThinkingLevel != "" {
+			fmt.Fprintf(stdout, "reasoning=%s\n", info.ThinkingLevel)
+		}
+		if info.CWD != "" {
+			fmt.Fprintf(stdout, "cwd=%s\n", info.CWD)
+		}
+		if info.SessionName != "" {
+			fmt.Fprintf(stdout, "name=%s\n", info.SessionName)
+		}
+		if info.Phase != "" {
+			fmt.Fprintf(stdout, "phase=%s\n", info.Phase)
+		}
+		fmt.Fprintf(stdout, "messages=%d\n", info.MessageCount)
+		return 0
 	}
 	if args[0] == "list" {
 		if len(args) != 1 {

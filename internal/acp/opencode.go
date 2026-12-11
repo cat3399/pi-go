@@ -3,9 +3,58 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
+
+const openCodeConfigEnv = "OPENCODE_CONFIG_CONTENT"
+
+// MergeOpenCodeInstructions returns an OPENCODE_CONFIG_CONTENT assignment that
+// appends instructionPath without discarding other runtime configuration fields.
+func MergeOpenCodeInstructions(baseEnv []string, instructionPath string) (string, error) {
+	config := map[string]any{}
+	raw := ""
+	for _, entry := range baseEnv {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok && envKeyEqual(key, openCodeConfigEnv) {
+			raw = strings.TrimSpace(value)
+		}
+	}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &config); err != nil {
+			return "", fmt.Errorf("parse %s: %w", openCodeConfigEnv, err)
+		}
+		if config == nil {
+			config = map[string]any{}
+		}
+	}
+	var instructions []string
+	if existing, ok := config["instructions"]; ok && existing != nil {
+		items, ok := existing.([]any)
+		if !ok {
+			return "", fmt.Errorf("%s.instructions must be an array", openCodeConfigEnv)
+		}
+		for _, item := range items {
+			text, ok := item.(string)
+			if !ok {
+				return "", fmt.Errorf("%s.instructions entries must be strings", openCodeConfigEnv)
+			}
+			instructions = append(instructions, text)
+		}
+	}
+	if !slices.Contains(instructions, instructionPath) {
+		instructions = append(instructions, instructionPath)
+	}
+	config["instructions"] = instructions
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return "", err
+	}
+	return openCodeConfigEnv + "=" + string(encoded), nil
+}
 
 var opencodeSessionID = regexp.MustCompile(`^ses_[a-zA-Z0-9]+$`)
 

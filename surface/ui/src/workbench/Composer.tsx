@@ -1,4 +1,4 @@
-import { forwardRef, KeyboardEvent, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { forwardRef, KeyboardEvent, type ReactNode, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, Square, X } from "lucide-react";
 import type {
   ContextUsage,
@@ -56,6 +56,8 @@ interface ComposerProps {
   sessions: SessionInfo[];
   projects: ProjectInfo[];
   workingDirectory: string;
+  projectDisabled?: boolean;
+  banner?: ReactNode;
   toolPreset: ToolPreset;
   slashCommands: SlashCommandInfo[];
   onSend(text: string, behavior?: SendBehavior, images?: ImageAttachment[]): Promise<void>;
@@ -303,9 +305,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
   }, [text]);
 
+  const effectiveStreamingBehavior: StreamingInputBehavior = props.agents?.backend
+    ? "follow_up"
+    : props.streamingInputBehavior;
+
   const send = async () => {
     const value = text.trim();
-    if (!value || submitting || (props.busy && (props.agents?.backend || draftState.content.images.length > 0))) return;
+    if (!value || submitting || (props.busy && draftState.content.images.length > 0)) return;
     const draft = props.draft;
     const pending = draft.beginSend();
     if (!pending) return;
@@ -316,7 +322,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         const data = await draft.store.images.get(image.id);
         return { ...data, previewUrl: `data:${data.mimeType};base64,${data.data}` };
       }));
-      await props.onSend(prompt, props.busy ? props.streamingInputBehavior : "prompt", attachments);
+      await props.onSend(prompt, props.busy ? effectiveStreamingBehavior : "prompt", attachments);
       draft.finishSend(pending.id, true);
       setPreviewImage(null);
       setUploadResult(null);
@@ -594,6 +600,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               </div>
             )}
+            {props.banner}
             {Boolean(uploadBusy || pendingUploadConflict || uploadError || uploadResult?.skipped.length || uploadResult?.errors.length) && (
               <div className="pi-composer-upload-feedback">
                 {uploadBusy && (
@@ -696,8 +703,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         )}
         rows={1}
         value={text}
-        placeholder={props.busy && props.agents?.backend ? "任务进行中，可以先写下一条消息" : props.busy
-          ? (props.streamingInputBehavior === "steer" ? "输入消息以插入当前运行" : "输入消息以排到当前运行之后")
+        placeholder={props.busy
+          ? (effectiveStreamingBehavior === "steer" ? "输入消息以插入当前运行" : "输入消息以排到当前运行之后")
           : (props.mobile ? "输入消息，回车换行" : "输入消息 · / 命令 · Shift+Enter 换行")}
         aria-label="消息"
         aria-haspopup="listbox"
@@ -762,7 +769,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 placeholder="选择项目"
                 variant="project"
                 leadingIcon={<Folder size={15} />}
-                disabled={props.busy || projectOptions.length === 0}
+                disabled={props.busy || props.projectDisabled || projectOptions.length === 0}
                 onChange={(value) => void props.onProjectChange(value)}
               />
             )}
@@ -787,7 +794,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onModelChange={props.onModelChange}
               onThinkingLevelChange={props.onThinkingLevelChange}
             />
-            {props.busy && (props.agents?.backend || !text.trim() || images.length > 0) ? (
+            {props.busy && (!text.trim() || images.length > 0) ? (
               <button
                 className="pi-stop-button"
                 type="button"
@@ -800,7 +807,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <ComposerSendButton
                 className={props.busy ? "is-queue" : ""}
                 aria-label={props.busy
-                  ? (props.streamingInputBehavior === "steer" ? "插入消息" : "稍后发送")
+                  ? (effectiveStreamingBehavior === "steer" ? "插入消息" : "稍后发送")
                   : "发送"}
                 disabled={!text.trim() || submitting}
                 submitting={submitting}

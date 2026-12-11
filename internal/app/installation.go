@@ -30,6 +30,12 @@ func PrepareProduction(ctx context.Context, config ProductionConfig) (Production
 	return paths, nil
 }
 
+// ProductionDocumentation resolves and installs local pi-go docs and knowledge
+// files using the same contract for native and external sessions.
+func ProductionDocumentation(ctx context.Context, config ProductionConfig, paths ProductionPaths) (product.Documentation, error) {
+	return productionDocumentation(ctx, config, paths)
+}
+
 func productionDocumentation(ctx context.Context, config ProductionConfig, paths ProductionPaths) (product.Documentation, error) {
 	docsDirectory := ""
 	if config.DocsDir != "" {

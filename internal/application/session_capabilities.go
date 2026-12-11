@@ -127,6 +127,9 @@ func (s *Service) DeleteSession(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("session id is required")
 	}
+	if backendID(id) && !s.nativeOnly {
+		return s.deleteExternalSession(ctx, id)
+	}
 	discovered, err := s.discoveredSessions()
 	if err != nil {
 		return err

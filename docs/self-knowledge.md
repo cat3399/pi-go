@@ -43,4 +43,6 @@ printf 'model=%s/%s\nreasoning=%s\nsession=%s\nfile=%s\nagent_dir=%s\n' \
 
 Agent 通过 `terminal` 工具打开的持久终端在创建时注入稳定的会话变量（`PI_EXECUTABLE`、`PI_SESSION_ID`、`PI_SESSION_FILE` 及 CLI 会话访问变量），不注入会随会话变化的 `PI_PROVIDER`、`PI_MODEL` 和 `PI_REASONING_LEVEL`；查询当前模型状态使用 `bash`。所有持久终端（包括用户在面板中新建的终端）启动前都会清除进程继承的旧会话变量。
 
-自定义 `SYSTEM.md` 按[配置](configuration.md)中的规则替换默认系统提示。
+通过 ACP 启动的外部 Agent 同样通过追加指令获得宿主身份、本地文档根目录与受信任的 `APPEND_SYSTEM.md`（Antigravity 使用 `_meta.antigravity.systemPrompt.append` 字符串，OpenCode 通过合并 `OPENCODE_CONFIG_CONTENT.instructions` 注入临时指令文件；标准 `sessionCapabilities.systemPrompt` 优先），进程环境仅注入稳定的会话变量（`PI_EXECUTABLE`、`PI_BACKEND`、`PI_SESSION_ID`、`PI_SESSION_AGENT_DIR`、可用时的 `PI_DOCS_DIR` 及 loopback CLI 访问变量），启动前先清除继承的旧值，不设置 `PI_SESSION_FILE`，也不注入会随会话变化的 `PI_PROVIDER`、`PI_MODEL` 和 `PI_REASONING_LEVEL`。外部会话通过 `"$PI_EXECUTABLE" session info`（可加 `--json`）读取实时模型与推理级别。
+
+自定义 `SYSTEM.md` 按[配置](configuration.md)中的规则替换默认系统提示（仅作用于原生会话）。

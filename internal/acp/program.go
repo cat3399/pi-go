@@ -19,12 +19,17 @@ type Program struct {
 	Args []string
 }
 
-type Adapter struct{ ID, Name, Binary, Login string }
+type Adapter struct {
+	ID, Name, Binary, Login string
+	// RemoteDelete reflects whether this adapter's ACP server is expected to
+	// advertise session/delete. Live deletion still requires handshake confirmation.
+	RemoteDelete bool
+}
 
 func Adapters() []Adapter {
 	return []Adapter{
-		{"antigravity", "Antigravity", "agy", "agy acp --login"},
-		{"opencode", "OpenCode", "opencode", "opencode auth login"},
+		{ID: "antigravity", Name: "Antigravity", Binary: "agy", Login: "agy acp --login"},
+		{ID: "opencode", Name: "OpenCode", Binary: "opencode", Login: "opencode auth login", RemoteDelete: true},
 	}
 }
 
@@ -113,15 +118,102 @@ func (c Config) Option(category string) Option {
 	return Option{}
 }
 
+type Capabilities struct {
+	LoadSession     bool `json:"loadSession"`
+	Image           bool `json:"image"`
+	EmbeddedContext bool `json:"embeddedContext"`
+	Close           bool `json:"close"`
+	Delete          bool `json:"delete"`
+	Fork            bool `json:"fork"`
+	List            bool `json:"list"`
+	Resume          bool `json:"resume"`
+	SystemPrompt    bool `json:"systemPrompt"`
+}
+
 type Hello struct {
 	ProtocolVersion   int
 	AgentInfo         struct{ Name, Version string }
 	AgentCapabilities struct {
-		LoadSession         bool
-		PromptCapabilities  struct{ Image bool }
-		SessionCapabilities struct{ Close *struct{} }
+		LoadSession        bool
+		PromptCapabilities struct {
+			Image           bool
+			Audio           bool
+			EmbeddedContext bool
+		}
+		SessionCapabilities struct {
+			Close        *struct{}
+			Delete       *struct{}
+			Fork         *struct{}
+			List         *struct{}
+			Resume       *struct{}
+			SystemPrompt *struct {
+				Append   bool
+				Override bool
+			}
+		}
+		Meta struct {
+			Antigravity struct {
+				SystemPrompt struct {
+					Append bool
+				}
+			} `json:"antigravity"`
+		} `json:"_meta"`
 	}
 	AuthMethods []struct{ ID, Name, Type string }
+}
+
+func (a Adapter) Capabilities(h Hello) Capabilities {
+	ac := h.AgentCapabilities
+	sc := ac.SessionCapabilities
+	return Capabilities{
+		LoadSession:     ac.LoadSession,
+		Image:           ac.PromptCapabilities.Image,
+		EmbeddedContext: ac.PromptCapabilities.EmbeddedContext,
+		Close:           sc.Close != nil,
+		Delete:          sc.Delete != nil,
+		Fork:            sc.Fork != nil,
+		List:            sc.List != nil,
+		Resume:          sc.Resume != nil,
+		SystemPrompt:    a.supportsProtocolSystemPrompt(h) || a.ID == "opencode",
+	}
+}
+
+func (a Adapter) supportsProtocolSystemPrompt(h Hello) bool {
+	if sp := h.AgentCapabilities.SessionCapabilities.SystemPrompt; sp != nil && sp.Append {
+		return true
+	}
+	return a.ID == "antigravity" && h.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append
+}
+
+// ApplySystemPrompt attaches host-appended instructions to ACP session lifecycle
+// params when negotiated via standard sessionCapabilities.systemPrompt or
+// Antigravity's verified _meta.antigravity.systemPrompt.append string field.
+func (a Adapter) ApplySystemPrompt(h Hello, params map[string]any, prompt string) bool {
+	if strings.TrimSpace(prompt) == "" {
+		return true
+	}
+	if sp := h.AgentCapabilities.SessionCapabilities.SystemPrompt; sp != nil && sp.Append {
+		params["systemPrompt"] = map[string]any{
+			"mode":    "append",
+			"content": []any{map[string]string{"type": "text", "text": prompt}},
+		}
+		return true
+	}
+	if a.ID == "antigravity" && h.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append {
+		meta, _ := params["_meta"].(map[string]any)
+		if meta == nil {
+			meta = map[string]any{}
+			params["_meta"] = meta
+		}
+		ag, _ := meta["antigravity"].(map[string]any)
+		if ag == nil {
+			ag = map[string]any{}
+			meta["antigravity"] = ag
+		}
+		ag["systemPrompt"] = map[string]any{"append": prompt}
+		return true
+	}
+	return false
 }
 
 type Update struct {

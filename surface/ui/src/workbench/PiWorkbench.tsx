@@ -1,5 +1,5 @@
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Folder, LoaderCircle, PanelLeft, Settings, SquareTerminal } from "lucide-react";
+import { Folder, GitBranch, LoaderCircle, PanelLeft, Settings, SquareTerminal, X } from "lucide-react";
 import type { ApplicationClient, ImageAttachment } from "../contracts";
 import { HTTPApplicationClient, normalizeRemoteEndpoint } from "../http-client";
 import { readRemoteConnections, writeRemoteConnections, type RemoteConnection, type RemoteConnections } from "../remote-connections";
@@ -164,7 +164,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     if (navigation && controller.status === "ready" && !navigationApplying.current) navigation.write(controller.activeSessionId, client.endpoint);
   }, [client, navigation, navigationRevision, controller.activeSessionId, controller.status]);
   const drafts = useMemo(() => composerDraftsFor(client, controller.snapshot?.agentDir ?? ""), [client, controller.snapshot?.agentDir]);
-  const draftKey = composerDraftKey(controller.activeSessionId, controller.workingDirectory || controller.snapshot?.defaultCwd || "");
+  const draftKey = controller.pendingFork
+    ? `fork:${controller.pendingFork.sourceSessionId}:${controller.pendingFork.sourceEntryId}:${controller.pendingFork.position}`
+    : composerDraftKey(controller.activeSessionId, controller.workingDirectory || controller.snapshot?.defaultCwd || "");
   const draft = useMemo(() => drafts.open(draftKey), [drafts, draftKey]);
   useBackNavigation(mobile && sidebarOpen, () => setSidebarOpen(false), 10);
   const sidebar = useResizableSidebar();
@@ -187,8 +189,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
 
   const sessions = controller.snapshot?.sessions ?? [];
   const title = useMemo(
-    () => activeTitle(controller.activeSessionId, sessions),
-    [controller.activeSessionId, sessions],
+    () => (controller.pendingFork
+      ? (controller.pendingFork.mode === "branch" ? "新分支" : "交接新会话")
+      : activeTitle(controller.activeSessionId, sessions)),
+    [controller.activeSessionId, controller.pendingFork, sessions],
   );
   const latestUsageInfo = controller.latestUsageInfo;
   const latestUsage = latestUsageInfo?.usage ?? null;
@@ -196,7 +200,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     && latestUsageInfo.responseKey === controller.latestGenerationSpeed?.responseKey
     ? controller.latestGenerationSpeed.tokensPerSecond
     : null;
-  const empty = controller.messages.length === 0 && !controller.streamingMessage;
+  const empty = controller.messages.length === 0 && !controller.streamingMessage && !controller.pendingFork;
   const mobileGesturesAvailable = mobile
     && controller.status === "ready"
     && !settingsOpen
@@ -486,6 +490,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         section={sidebarSection}
         projects={controller.snapshot?.projects ?? []}
         sessions={sessions}
+        backends={controller.backends}
         runningSessionIds={controller.snapshot?.runningSessionIds ?? []}
         unreadSessionIds={controller.data.unreadSessionIds}
         directory={controller.directory}
@@ -568,27 +573,27 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               <LoaderCircle size={20} />
               <span>正在加载会话…</span>
             </div>
-          ) : !empty && controller.activeSessionId ? (
+          ) : !empty && (controller.activeSessionId || controller.pendingFork) ? (
             <MessageList
               cwd={controller.workingDirectory}
               onPreviewFile={openFile}
               imageCache={controller.imageCache}
               data={controller.data}
-              historyWindow={controller.historyWindow}
-              toolProgress={controller.toolProgress}
+              historyWindow={controller.activeSessionId ? controller.historyWindow : null}
+              toolProgress={controller.activeSessionId ? controller.toolProgress : []}
               onLoadHistory={controller.loadHistory}
-              sessionId={controller.activeSessionId}
+              sessionId={controller.activeSessionId ?? controller.pendingFork!.sourceSessionId}
               messages={controller.messages}
               pendingMessages={controller.pendingMessages}
-              entryIds={controller.sessionView?.context.entryIds ?? []}
+              entryIds={controller.activeSessionId ? (controller.sessionView?.context.entryIds ?? []) : []}
               streamingMessage={controller.streamingMessage}
               busy={controller.busy && controller.historyWindow?.following !== false}
               compacting={Boolean(controller.runtimeState?.isCompacting)}
               mobile={mobile}
               anchorsEnabled={!mobile || anchorGesturesEnabled}
-              onFork={readOnly || controller.backend ? undefined : controller.fork}
-              onEdit={readOnly || controller.backend ? undefined : controller.editAndResend}
-              onOpenTerminal={readOnly || controller.backend ? undefined : openTerminal}
+              onFork={readOnly || !controller.activeSessionId ? undefined : controller.fork}
+              onEdit={readOnly || !controller.activeSessionId || controller.backend ? undefined : controller.editAndResend}
+              onOpenTerminal={readOnly || !controller.activeSessionId || controller.backend ? undefined : openTerminal}
             />
           ) : null}
           {!controller.sessionLoading && (readOnly ? (
@@ -618,6 +623,46 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               sessions={sessions}
               projects={controller.snapshot?.projects ?? []}
               workingDirectory={controller.workingDirectory}
+              projectDisabled={Boolean(controller.pendingFork && controller.pendingFork.mode === "branch" && controller.backend === controller.pendingFork.sourceBackend)}
+              banner={controller.pendingFork ? (
+                <div className="pi-fork-banner" role="status">
+                  <div className="pi-fork-banner-row">
+                    <GitBranch size={13} aria-hidden="true" />
+                    <span className="pi-fork-banner-text">
+                      {controller.pendingFork.mode === "branch"
+                        ? `从「${controller.pendingFork.sourceTitle}」分支继续 · 发送首条消息后创建`
+                        : `交接「${controller.pendingFork.sourceTitle}」上文 · 发送首条消息后创建（按需读取历史，不改动原对话）`}
+                    </span>
+                    {controller.pendingFork.branchSupported && controller.backend === controller.pendingFork.sourceBackend && (
+                      <button
+                        type="button"
+                        className="pi-fork-banner-toggle"
+                        onClick={() => controller.setPendingForkMode(controller.pendingFork?.mode === "branch" ? "handoff" : "branch")}
+                      >
+                        {controller.pendingFork.mode === "branch" ? "改为交接" : "改回分支"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="pi-fork-banner-close"
+                      aria-label="取消分支"
+                      onClick={controller.cancelPendingFork}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  {controller.pendingFork.mode === "handoff" && (
+                    <input
+                      type="text"
+                      className="pi-fork-banner-note"
+                      value={controller.pendingFork.note}
+                      placeholder="交接备注（可选）"
+                      aria-label="交接备注"
+                      onChange={(event) => controller.setPendingForkNote(event.target.value)}
+                    />
+                  )}
+                </div>
+              ) : undefined}
               toolPreset={controller.toolPreset}
               slashCommands={controller.slashCommands}
               onSend={(text, behavior, images) => send(text, behavior, images, (sessionId) => drafts.move(draftKey, composerDraftKey(sessionId, "")))}

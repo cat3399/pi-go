@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/session"
@@ -30,45 +31,107 @@ type sessionControlRequest struct {
 	Change    agent.ContextChangeRequest `json:"change,omitempty"`
 }
 
+type sessionLiveInfo struct {
+	SessionID     string              `json:"sessionId"`
+	Backend       string              `json:"backend,omitempty"`
+	Provider      string              `json:"provider,omitempty"`
+	Model         string              `json:"model,omitempty"`
+	ThinkingLevel string              `json:"thinkingLevel,omitempty"`
+	CWD           string              `json:"cwd"`
+	SessionName   string              `json:"sessionName,omitempty"`
+	Phase         string              `json:"phase,omitempty"`
+	MessageCount  int                 `json:"messageCount"`
+	ContextUsage  *agent.ContextUsage `json:"contextUsage,omitempty"`
+	Capabilities  *acp.Capabilities   `json:"capabilities,omitempty"`
+}
+
+func liveInfoFromState(state application.State) sessionLiveInfo {
+	info := sessionLiveInfo{
+		SessionID:     state.SessionID,
+		ThinkingLevel: string(state.ThinkingLevel),
+		CWD:           state.CWD,
+		Phase:         state.Phase.String(),
+		MessageCount:  state.MessageCount,
+		ContextUsage:  state.ContextUsage,
+	}
+	if state.SessionName != nil {
+		info.SessionName = *state.SessionName
+	}
+	if state.Backend != nil {
+		caps := state.Backend.Capabilities
+		info.Backend = state.Backend.ID
+		info.Provider = state.Backend.ID
+		info.Model = state.Backend.Model
+		info.Capabilities = &caps
+	} else if state.HasModel {
+		info.Provider = state.Model.Provider()
+		info.Model = state.Model.ID()
+	}
+	return info
+}
+
 type sessionControlResponse struct {
 	Status  *agent.ContextStatus       `json:"status,omitempty"`
 	Change  *agent.ContextChangeResult `json:"change,omitempty"`
 	History *session.HistoryView       `json:"history,omitempty"`
 	Info    *application.SessionInfo   `json:"info,omitempty"`
+	Live    *sessionLiveInfo           `json:"live,omitempty"`
 	Error   string                     `json:"error,omitempty"`
+}
+
+func startSessionControlListener(target application.SessionControlTarget) (string, string, *http.Server, error) {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", "", nil, err
+	}
+	token := hex.EncodeToString(secret[:])
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", "", nil, fmt.Errorf("start session CLI access: %w", err)
+	}
+	server := &http.Server{Handler: sessionControlHandler(target, token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	return "http://" + listener.Addr().String() + "/session", token, server, nil
 }
 
 // AttachSession mounts a CLI-only wire protocol over the typed Application
 // boundary. The loopback listener is capability-scoped to this session and is
 // closed by the owning AgentSession on replacement or shutdown.
 func AttachSession(current *agent.AgentSession, agentDir, docsDir string) error {
-	var secret [32]byte
-	if _, err := rand.Read(secret[:]); err != nil {
+	endpoint, token, server, err := startSessionControlListener(application.BorrowSessionContext(current))
+	if err != nil {
 		return err
 	}
-	token := hex.EncodeToString(secret[:])
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return fmt.Errorf("start session CLI access: %w", err)
-	}
-	server := &http.Server{Handler: sessionControlHandler(application.BorrowSessionContext(current), token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	instructions := agent.ContextAccessInstructions{
 		Handoff: contextHandoffInstruction,
 		History: fmt.Sprintf("To look up original dialogue or tool results, see %s (原始历史与对话视图).", filepath.Join(docsDir, "context-management.md")),
 	}
 	if err := current.ConfigureContextAccess(instructions, map[string]string{
-		"PI_SESSION_ENDPOINT":  "http://" + listener.Addr().String() + "/session",
+		"PI_SESSION_ENDPOINT":  endpoint,
 		"PI_SESSION_TOKEN":     token,
 		"PI_SESSION_AGENT_DIR": agentDir,
 	}, server); err != nil {
-		_ = listener.Close()
+		_ = server.Close()
 		return err
 	}
-	go func() { _ = server.Serve(listener) }()
 	return nil
 }
 
-func sessionControlHandler(access application.SessionContextAccess, token string) http.Handler {
+// AttachExternalSession mounts the same capability-scoped loopback CLI listener
+// for an external ACP session so shell invocations read live host state and
+// in-memory replayed history without opening a second ACP subprocess.
+func AttachExternalSession(target application.SessionControlTarget) (map[string]string, io.Closer, error) {
+	endpoint, token, server, err := startSessionControlListener(target)
+	if err != nil {
+		return nil, nil, err
+	}
+	return map[string]string{
+		"PI_SESSION_ENDPOINT": endpoint,
+		"PI_SESSION_TOKEN":    token,
+	}, server, nil
+}
+
+func sessionControlHandler(access application.SessionControlTarget, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/session" {
 			http.NotFound(w, r)
@@ -100,6 +163,12 @@ func sessionControlHandler(access application.SessionContextAccess, token string
 		case "info":
 			info := access.Info()
 			response.Info = &info
+			if state, stateErr := access.LiveState(); stateErr == nil {
+				live := liveInfoFromState(state)
+				response.Live = &live
+			} else {
+				err = stateErr
+			}
 		case "history":
 			value, readErr := access.ReadHistoryView(request.Query)
 			response.History, err = &value, readErr

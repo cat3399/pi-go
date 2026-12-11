@@ -13,6 +13,7 @@ type BackendInfo struct {
 	Name         string                      `json:"name"`
 	Path         string                      `json:"path"`
 	LoginCommand string                      `json:"loginCommand"`
+	RemoteDelete bool                        `json:"remoteDelete"`
 	Settings     application.BackendSettings `json:"settings"`
 }
 
@@ -23,7 +24,7 @@ func Backends(api application.API) ([]BackendInfo, error) {
 	}
 	result := make([]BackendInfo, 0, len(list))
 	for _, v := range list {
-		result = append(result, BackendInfo{LoginStatus: v.LoginStatus, ID: v.ID, Name: v.Name, Path: v.Path, LoginCommand: v.LoginCommand, Settings: v.Settings})
+		result = append(result, BackendInfo{LoginStatus: v.LoginStatus, ID: v.ID, Name: v.Name, Path: v.Path, LoginCommand: v.LoginCommand, RemoteDelete: v.RemoteDelete, Settings: v.Settings})
 	}
 	return result, nil
 }
@@ -37,5 +38,5 @@ func ProbeBackend(ctx context.Context, api application.API, id, login string) (m
 	for _, l := range v.Logins {
 		logins = append(logins, map[string]string{"id": l.ID, "name": l.Name})
 	}
-	return map[string]any{"version": v.Version, "loginStatus": v.LoginStatus, "loadSession": v.LoadSession, "logins": logins, "modelError": v.ModelError, "models": protocolv1.BackendModels(v.Models)}, nil
+	return map[string]any{"version": v.Version, "loginStatus": v.LoginStatus, "loadSession": v.LoadSession, "capabilities": v.Capabilities, "logins": logins, "modelError": v.ModelError, "models": protocolv1.BackendModels(v.Models)}, nil
 }

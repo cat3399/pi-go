@@ -12,12 +12,25 @@ export interface BackendSettings {
   arguments?: string[];
 }
 
+export interface BackendCapabilities {
+  loadSession: boolean;
+  image: boolean;
+  embeddedContext: boolean;
+  close: boolean;
+  delete: boolean;
+  fork: boolean;
+  list: boolean;
+  resume: boolean;
+  systemPrompt: boolean;
+}
+
 export interface BackendInfo {
   loginStatus?: "used" | "authenticated" | "required" | "";
   id: string;
   name: string;
   path: string;
   loginCommand: string;
+  remoteDelete?: boolean;
   settings: BackendSettings;
 }
 
@@ -31,6 +44,7 @@ export interface BackendProbe {
   loginStatus?: "used" | "authenticated" | "required" | "";
   version: string;
   loadSession: boolean;
+  capabilities?: BackendCapabilities;
   models: BackendModel[];
   modelError: string;
   logins: { id: string; name: string }[];
@@ -174,6 +188,7 @@ export interface TokenUsageInfo {
 export interface SessionRuntimeState {
   statsRevision?: number;
   backend?: string;
+  backendCapabilities?: BackendCapabilities;
   backendModels?: BackendModel[];
   sessionId?: string;
   cwd?: string;
@@ -423,6 +438,13 @@ export interface SessionResources {
   image: { sessionId: string; generation: string; entryId: string; mimeType: string; data: string };
 }
 
+export interface SessionHandoffRequest {
+  sourceSessionId: string;
+  sourceEntryId?: string;
+  position?: "at" | "before";
+  note?: string;
+}
+
 export interface CreateSessionRequest {
   backend?: string;
   cwd: string;
@@ -430,6 +452,7 @@ export interface CreateSessionRequest {
   modelId?: string;
   toolNames?: string[];
   thinkingLevel?: string;
+  handoff?: SessionHandoffRequest;
 }
 
 export interface CreateSessionResult {

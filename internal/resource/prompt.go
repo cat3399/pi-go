@@ -271,24 +271,130 @@ In addition to the tools above, you may have access to other custom tools depend
 Guidelines:
 %s`, product.Name, toolsList, strings.Join(guidelines, "\n"))
 	if options.DocsPath != "" {
-		locations := fmt.Sprintf("- Main documentation: %s\n- Additional docs: %s\n- Resolve docs/... under Additional docs, not the current working directory", options.ReadmePath, options.DocsPath)
-		root := filepath.Dir(options.ReadmePath)
-		if options.ReadmePath == filepath.Join(root, "README.md") && options.DocsPath == filepath.Join(root, "docs") {
-			locations = fmt.Sprintf("- Documentation root: %s\n- Resolve README.md and docs/... under this root, not the current working directory", root)
-		}
-		prompt += fmt.Sprintf(`
-
-Local documentation for the references above and for questions about pi-go itself:
-%s
-- When asked about: usage and sessions (docs/usage.md), configuration and environment variables (docs/configuration.md), providers and authentication (docs/providers.md), models (docs/models.md), tools, skills, and prompt templates (docs/tools.md), interfaces (docs/SURFACES.md, docs/gui.md, docs/mobile.md), building and releasing (docs/RELEASING.md)
-- When working on pi-go topics, read the docs and follow .md cross-references before implementing
-- Always read pi-go .md files completely and follow links to related docs`, locations)
+		prompt += formatLocalDocumentationSection(options.ReadmePath, options.DocsPath)
 	}
 	prompt += appendSection + formatContextFiles(options.ContextFiles)
 	if hasRead {
 		prompt += formatSkillsForPrompt(options.Skills)
 	}
 	return prompt + "\nCurrent working directory: " + promptCWD
+}
+
+// ExternalHandoffPrompt describes the source session slice passed into a newly
+// created external ACP session created through handoff fork.
+type ExternalHandoffPrompt struct {
+	SourceSessionID string
+	SourceBackend   string
+	CutoffEntryID   string
+	Note            string
+}
+
+// BuildExternalSystemPromptOptions describes host awareness appended to an
+// external ACP agent without assuming native pi-go tools or JSONL persistence.
+type BuildExternalSystemPromptOptions struct {
+	Backend            string
+	Version            string
+	Executable         string
+	SessionID          string
+	AgentDir           string
+	ReadmePath         string
+	DocsPath           string
+	AppendSystemPrompt string
+	HasLiveEndpoint    bool
+	Handoff            *ExternalHandoffPrompt
+}
+
+// BuildExternalSystemPrompt constructs concise append-only instructions so an
+// external ACP agent understands its pi-go host, local docs, and session CLI.
+func BuildExternalSystemPrompt(options BuildExternalSystemPromptOptions) string {
+	var out strings.Builder
+	host := product.Name
+	if version := strings.TrimSpace(options.Version); version != "" {
+		host += " " + version
+	}
+	backend := strings.TrimSpace(options.Backend)
+	if backend != "" {
+		fmt.Fprintf(&out, "You are running as an external ACP agent (%s) hosted inside %s.\n", backend, host)
+	} else {
+		fmt.Fprintf(&out, "You are running as an external ACP agent hosted inside %s.\n", host)
+	}
+	out.WriteString("Keep using your own native tools and workflows; native pi-go tool names and JSONL persistence do not apply to this session.\n\n")
+	out.WriteString("Host environment & CLI:\n")
+	if options.Executable != "" {
+		fmt.Fprintf(&out, "- PI_EXECUTABLE points to the running pi-go binary (%s).\n", options.Executable)
+	} else {
+		out.WriteString("- PI_EXECUTABLE points to the running pi-go binary.\n")
+	}
+	if options.SessionID != "" {
+		fmt.Fprintf(&out, "- PI_SESSION_ID identifies this hosted session (%s); PI_BACKEND identifies the active ACP backend; PI_SESSION_AGENT_DIR is the pi-go agent data directory.\n", options.SessionID)
+	}
+	if options.DocsPath != "" {
+		out.WriteString("- PI_DOCS_DIR points to the local pi-go docs directory.\n")
+	}
+	out.WriteString("- PI_SESSION_FILE is intentionally unset because this external agent owns its conversation transcript.\n")
+	out.WriteString("- PI_MODEL and PI_REASONING_LEVEL are intentionally omitted from the subprocess environment because they may change mid-session.\n")
+	if options.HasLiveEndpoint {
+		out.WriteString("- Run `\"$PI_EXECUTABLE\" session info` (or with `--json`) in your shell to inspect the live host session state, including the currently selected model and thinking level.\n")
+		out.WriteString("- Run `\"$PI_EXECUTABLE\" session history read|search|windows` to inspect the current session or pass `--id <session-id>` for another saved session.\n")
+	} else {
+		out.WriteString("- Pass `--id <session-id>` to `\"$PI_EXECUTABLE\" session history read|search|windows` to inspect another saved session.\n")
+	}
+	out.WriteString("- Run `\"$PI_EXECUTABLE\" session list` to discover saved native and external pi-go sessions.\n")
+	out.WriteString("- Native `pi-go session context status|new|compact` window-handoff commands apply only to native pi-go sessions, not external ACP sessions.")
+	if options.DocsPath != "" {
+		out.WriteString(formatLocalDocumentationSection(options.ReadmePath, options.DocsPath))
+	}
+	if extra := strings.TrimSpace(options.AppendSystemPrompt); extra != "" {
+		out.WriteString("\n\n")
+		out.WriteString(extra)
+	}
+	if h := options.Handoff; h != nil && strings.TrimSpace(h.SourceSessionID) != "" {
+		out.WriteString("\n\n<pi_handoff>\n")
+		out.WriteString(FormatHandoffReference(h.SourceSessionID, h.SourceBackend, h.CutoffEntryID, h.Note))
+		out.WriteString("\n</pi_handoff>")
+	}
+	return out.String()
+}
+
+// FormatHandoffReference formats the concise source-session reference used for
+// cross-backend handoff forks so the new session can inspect history on demand.
+func FormatHandoffReference(sourceSessionID, sourceBackend, cutoffEntryID, note string) string {
+	var out strings.Builder
+	if sourceBackend != "" {
+		fmt.Fprintf(&out, "This session continues via handoff from pi-go session %s (backend: %s).", sourceSessionID, sourceBackend)
+	} else {
+		fmt.Fprintf(&out, "This session continues via handoff from native pi-go session %s.", sourceSessionID)
+	}
+	if cutoffEntryID != "" {
+		fmt.Fprintf(&out, " Only history up to and including entry %s is in scope.", cutoffEntryID)
+	}
+	cmd := fmt.Sprintf(`"$PI_EXECUTABLE" session --id %s history read --view dialogue`, sourceSessionID)
+	searchCmd := fmt.Sprintf(`"$PI_EXECUTABLE" session --id %s history search '<query>'`, sourceSessionID)
+	if cutoffEntryID != "" {
+		cmd += " --to " + cutoffEntryID
+		searchCmd += " --to " + cutoffEntryID
+	}
+	out.WriteString("\nThe source conversation was left untouched and is not pre-inlined here. When prior context is needed to answer the user, inspect it on demand using your shell:")
+	fmt.Fprintf(&out, "\n- %s\n- %s\n(Add `--view raw` to inspect tool calls, results, or thinking blocks.)", cmd, searchCmd)
+	if trimmed := strings.TrimSpace(note); trimmed != "" {
+		fmt.Fprintf(&out, "\n\nHandoff note from user:\n%s", trimmed)
+	}
+	return out.String()
+}
+
+func formatLocalDocumentationSection(readmePath, docsPath string) string {
+	locations := fmt.Sprintf("- Main documentation: %s\n- Additional docs: %s\n- Resolve docs/... under Additional docs, not the current working directory", readmePath, docsPath)
+	root := filepath.Dir(readmePath)
+	if readmePath == filepath.Join(root, "README.md") && docsPath == filepath.Join(root, "docs") {
+		locations = fmt.Sprintf("- Documentation root: %s\n- Resolve README.md and docs/... under this root, not the current working directory", root)
+	}
+	return fmt.Sprintf(`
+
+Local documentation for the references above and for questions about pi-go itself:
+%s
+- When asked about: usage and sessions (docs/usage.md), configuration and environment variables (docs/configuration.md), providers and authentication (docs/providers.md), models (docs/models.md), tools, skills, and prompt templates (docs/tools.md), interfaces (docs/SURFACES.md, docs/gui.md, docs/mobile.md), building and releasing (docs/RELEASING.md)
+- When working on pi-go topics, read the docs and follow .md cross-references before implementing
+- Always read pi-go .md files completely and follow links to related docs`, locations)
 }
 
 func formatContextFiles(files []Instruction) string {

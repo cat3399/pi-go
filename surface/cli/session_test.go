@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -89,5 +90,63 @@ func TestSessionCLIHelpDoesNotRequireASelectedSession(t *testing.T) {
 		if code := RunSession(context.Background(), args, strings.NewReader(""), &stdout, &stderr); code != 0 {
 			t.Fatalf("%v: %d %s", args, code, stderr.String())
 		}
+	}
+}
+
+type stubExternalTarget struct {
+	state application.State
+}
+
+func (s stubExternalTarget) SessionID() string { return s.state.SessionID }
+func (s stubExternalTarget) Info() application.SessionInfo {
+	return application.SessionInfo{ID: s.state.SessionID, Backend: s.state.Backend.ID, CWD: s.state.CWD}
+}
+func (s stubExternalTarget) LiveState() (application.State, error) { return s.state, nil }
+func (s stubExternalTarget) ReadHistoryView(session.HistoryViewQuery) (session.HistoryView, error) {
+	return session.HistoryView{SessionID: s.state.SessionID}, nil
+}
+func (s stubExternalTarget) Dispatch(context.Context, application.Command) (application.CommandResult, error) {
+	return nil, context.Canceled
+}
+
+func TestSessionCLIInfoReadsExternalLiveState(t *testing.T) {
+	env, closer, err := AttachExternalSession(stubExternalTarget{
+		state: application.State{
+			SessionID:     "acp-TESTSESSIONID12345678901234",
+			CWD:           "/tmp/work",
+			ThinkingLevel: "high",
+			MessageCount:  4,
+			Backend: &application.BackendState{
+				ID:           "antigravity",
+				Model:        "gemini-4-neon",
+				Capabilities: acp.Capabilities{LoadSession: true, Fork: true, SystemPrompt: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	t.Setenv("PI_SESSION_ID", "acp-TESTSESSIONID12345678901234")
+	t.Setenv("PI_SESSION_ENDPOINT", env["PI_SESSION_ENDPOINT"])
+	t.Setenv("PI_SESSION_TOKEN", env["PI_SESSION_TOKEN"])
+
+	var stdout, stderr bytes.Buffer
+	if code := RunSession(context.Background(), []string{"--json", "info"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("info json failed: %d %s", code, stderr.String())
+	}
+	var got sessionLiveInfo
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Backend != "antigravity" || got.Model != "gemini-4-neon" || got.ThinkingLevel != "high" || got.MessageCount != 4 || got.Capabilities == nil || !got.Capabilities.Fork {
+		t.Fatalf("unexpected live info: %+v", got)
+	}
+	stdout.Reset()
+	if code := RunSession(context.Background(), []string{"info"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("info text failed: %d %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "model=antigravity/gemini-4-neon\n") {
+		t.Fatalf("unexpected text output: %s", stdout.String())
 	}
 }

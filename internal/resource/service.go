@@ -431,6 +431,33 @@ func discoverSystemPrompt(ctx context.Context, c Config, trusted bool) (string, 
 	return "", nil
 }
 
+// LoadAppendSystemPrompt reads the effective APPEND_SYSTEM.md for cwd and
+// agentDir while enforcing the workspace trust store. It deliberately ignores
+// SYSTEM.md and project AGENTS.md for external ACP agents that own their base
+// prompt and load workspace instructions themselves.
+func LoadAppendSystemPrompt(ctx context.Context, cwd, agentDir string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	config, err := validateConfig(Config{CWD: cwd, AgentDir: agentDir})
+	if err != nil {
+		return "", err
+	}
+	trust, err := NewTrustStore(config.AgentDir)
+	if err != nil {
+		return "", err
+	}
+	trusted, _, err := trust.Get(ctx, config.CWD)
+	if err != nil {
+		return "", err
+	}
+	parts, err := discoverAppendSystemPrompts(ctx, config, trusted)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(parts, "\n\n"), nil
+}
+
 func discoverAppendSystemPrompts(ctx context.Context, c Config, trusted bool) ([]string, error) {
 	if c.AppendSystemPromptSources != nil {
 		out := make([]string, 0, len(c.AppendSystemPromptSources))

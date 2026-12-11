@@ -9,7 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -51,7 +54,17 @@ type Connection struct {
 	update  func(string, Update) error
 }
 
+type ConnectOptions struct {
+	ClientVersion string
+	Env           []string
+	UnsetEnv      []string
+}
+
 func Connect(ctx context.Context, program Program, cwd string, update func(string, Update) error) (*Connection, Hello, error) {
+	return ConnectWithOptions(ctx, program, cwd, ConnectOptions{}, update)
+}
+
+func ConnectWithOptions(ctx context.Context, program Program, cwd string, opts ConnectOptions, update func(string, Update) error) (*Connection, Hello, error) {
 	var hello Hello
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -60,6 +73,9 @@ func Connect(ctx context.Context, program Program, cwd string, update func(strin
 	}
 	cmd := exec.Command(program.Path, program.Args...)
 	cmd.Dir = cwd
+	if len(opts.Env) > 0 || len(opts.UnsetEnv) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), opts.Env, opts.UnsetEnv)
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, hello, err
@@ -74,7 +90,11 @@ func Connect(ctx context.Context, program Program, cwd string, update func(strin
 	}
 	c := &Connection{cmd: cmd, in: in, out: out, pending: make(map[uint64]chan Response), done: make(chan struct{}), update: update}
 	go c.read()
-	err = c.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "pi-go", "version": "1"}, "clientCapabilities": map[string]any{}}, &hello)
+	version := opts.ClientVersion
+	if version == "" {
+		version = "1"
+	}
+	err = c.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "pi-go", "version": version}, "clientCapabilities": map[string]any{}}, &hello)
 	if err == nil && hello.ProtocolVersion != 1 {
 		err = fmt.Errorf("unsupported ACP protocol version %d", hello.ProtocolVersion)
 	}
@@ -258,4 +278,38 @@ func (c *Connection) Close() {
 		c.Kill()
 		<-c.done
 	}
+}
+
+func envKeyEqual(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func mergeEnv(base, overrides, unset []string) []string {
+	remove := make([]string, 0, len(unset)+len(overrides))
+	remove = append(remove, unset...)
+	for _, entry := range overrides {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			remove = append(remove, key)
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, ok := strings.Cut(entry, "=")
+		drop := false
+		if ok {
+			for _, candidate := range remove {
+				if envKeyEqual(key, candidate) {
+					drop = true
+					break
+				}
+			}
+		}
+		if !drop {
+			out = append(out, entry)
+		}
+	}
+	return append(out, overrides...)
 }

@@ -33,6 +33,16 @@ type ContextStatusResult struct{ Status agent.ContextStatus }
 func (ContextStatusResult) CommandType() CommandType  { return CommandContextStatus }
 func (ContextStatusResult) applicationCommandResult() {}
 
+// SessionControlTarget exposes live read/control access for a native
+// AgentSession or an external ACP session behind the loopback CLI seam.
+type SessionControlTarget interface {
+	SessionID() string
+	Info() SessionInfo
+	LiveState() (State, error)
+	ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error)
+	Dispatch(ctx context.Context, command Command) (CommandResult, error)
+}
+
 // SessionContextAccess is a borrowed typed view of one already-owned session.
 // It does not create a Runtime, hold a second transcript, or control lifecycle.
 // The CLI's local connection uses the same commands as ApplicationSession.
@@ -45,6 +55,9 @@ func BorrowSessionContext(current *agent.AgentSession) SessionContextAccess {
 func (a SessionContextAccess) SessionID() string { return a.current.SessionManager().SessionID() }
 func (a SessionContextAccess) Info() SessionInfo {
 	return discoveredSessionInfo(a.current.SessionManager().Summary(), nil)
+}
+func (a SessionContextAccess) LiveState() (State, error) {
+	return snapshotSession(a.current, false)
 }
 func (a SessionContextAccess) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {
 	return a.current.SessionManager().ReadHistoryView(query)

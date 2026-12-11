@@ -15,5 +15,5 @@ export function backendModels(backend: string, name: string, options: BackendMod
 }
 
 export function externalCommand(name: string) {
-  return ["help", "new", "resume", "model", "thinking", "settings", "abort", "copy", "name"].includes(name);
+  return ["help", "new", "resume", "model", "thinking", "settings", "abort", "clear-queue", "dequeue", "fork", "clone", "copy", "name"].includes(name);
 }

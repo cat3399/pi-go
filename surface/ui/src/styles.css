@@ -1868,6 +1868,74 @@ input:-webkit-autofill:focus {
   overflow-y: auto;
 }
 
+.pi-fork-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--pi-border);
+  background: var(--pi-surface-muted, rgba(127, 127, 127, 0.06));
+  color: var(--pi-text-muted);
+  font-size: 12px;
+}
+
+.pi-fork-banner-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pi-fork-banner-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-fork-banner-toggle,
+.pi-fork-banner-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border: 1px solid var(--pi-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pi-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.pi-fork-banner-close {
+  padding: 3px;
+  border: 0;
+  color: var(--pi-text-muted);
+}
+
+.pi-fork-banner-toggle:hover,
+.pi-fork-banner-close:hover {
+  color: var(--pi-text);
+  background: rgba(127, 127, 127, 0.1);
+}
+
+.pi-fork-banner-note {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--pi-border);
+  border-radius: 8px;
+  background: var(--pi-surface-composer);
+  color: var(--pi-text);
+  font-size: 12px;
+  outline: none;
+}
+
+.pi-fork-banner-note:focus {
+  border-color: var(--pi-accent, var(--pi-text-muted));
+}
+
 .pi-composer {
   --pi-composer-stroke-color: var(--pi-border);
   overflow: hidden;

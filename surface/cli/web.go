@@ -60,7 +60,7 @@ func (c CommandLine) runWeb(ctx context.Context, args []string, stderr io.Writer
 		return 1
 	}
 	service, err := application.NewService(application.ServiceOptions{
-		Context: ctx, Production: config,
+		Context: ctx, Production: config, AttachExternalSession: AttachExternalSession,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "pi-go web:", err)

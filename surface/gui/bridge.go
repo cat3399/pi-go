@@ -13,6 +13,7 @@ import (
 	coreapp "github.com/cat3399/pi-go/internal/app"
 	coreapplication "github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/surfacewire"
+	"github.com/cat3399/pi-go/surface/cli"
 	wails "github.com/wailsapp/wails/v3/pkg/application"
 )
 
@@ -98,7 +99,7 @@ func NewGUIBridge(production coreapp.ProductionConfig, defaultRemote, version st
 // can still connect to a remote core for recovery.
 func (b *GUIBridge) ServiceStartup(ctx context.Context, _ wails.ServiceOptions) error {
 	service, err := coreapplication.NewService(coreapplication.ServiceOptions{
-		Context: ctx, Production: b.production,
+		Context: ctx, Production: b.production, AttachExternalSession: cli.AttachExternalSession,
 	})
 	b.mu.Lock()
 	b.ctx = ctx

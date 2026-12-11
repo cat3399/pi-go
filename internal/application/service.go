@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,12 +29,13 @@ const defaultSessionIdleTimeout = 10 * time.Minute
 type RuntimeOpener func(context.Context, app.ProductionConfig, app.ProductionRuntimeOptions) (*agentruntime.Runtime, error)
 
 type ServiceOptions struct {
-	NativeOnly    bool
-	Context       context.Context
-	Production    app.ProductionConfig
-	IdleTimeout   time.Duration
-	OpenRuntime   RuntimeOpener
-	DisableReaper bool
+	NativeOnly            bool
+	Context               context.Context
+	Production            app.ProductionConfig
+	IdleTimeout           time.Duration
+	OpenRuntime           RuntimeOpener
+	AttachExternalSession func(target SessionControlTarget) (map[string]string, io.Closer, error)
+	DisableReaper         bool
 	// ReadIndexBytes budgets rebuildable inactive-session index payloads.
 	// Zero uses the default; a negative value disables payload retention.
 	ReadIndexBytes  int64
@@ -56,6 +58,7 @@ type NewSessionOptions struct {
 	ToolNames     []string
 	HasToolNames  bool
 	ThinkingLevel *provider.ThinkingLevel
+	Handoff       *SessionHandoff
 }
 
 type managedSession struct {
@@ -142,6 +145,7 @@ type Service struct {
 	paths               app.ProductionPaths
 	idle                time.Duration
 	openRuntime         RuntimeOpener
+	attachExternal      func(target SessionControlTarget) (map[string]string, io.Closer, error)
 	mutationMu          sync.Mutex
 	resourceMu          sync.Mutex
 	modelMu             sync.Mutex
@@ -222,7 +226,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}
 	s := &Service{
 		nativeOnly: options.NativeOnly, ctx: serviceCtx, cancel: cancel, production: cloneProductionConfig(options.Production),
-		paths: paths, idle: idle, openRuntime: opener,
+		paths: paths, idle: idle, openRuntime: opener, attachExternal: options.AttachExternalSession,
 		modelHTTP: modelHTTP, modelCatalogURL: modelCatalogURL,
 		skillHTTP: skillHTTP, skillsAPI: skillsAPI, githubAPI: githubAPI,
 		allowedRoots:   make(map[string]struct{}),
@@ -301,8 +305,15 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	if err != nil {
 		return State{}, err
 	}
+	var handoff *resolvedHandoff
+	if options.Handoff != nil {
+		handoff, err = s.resolveHandoff(ctx, options.Handoff)
+		if err != nil {
+			return State{}, err
+		}
+	}
 	if options.Backend != "" {
-		return s.newExternalSession(ctx, options, cwd)
+		return s.newExternalSession(ctx, options, cwd, handoff)
 	}
 	if (options.Provider == "") != (options.ModelID == "") {
 		return State{}, errors.New("provider and modelId must be provided together")
@@ -338,6 +349,11 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	if options.ThinkingLevel != nil {
 		if _, err := managed.session.Dispatch(ctx, SetThinkingLevelCommand{Level: *options.ThinkingLevel}); err != nil {
 			return State{}, fmt.Errorf("set initial thinking level: %w", err)
+		}
+	}
+	if handoff != nil {
+		if err := s.applyNativeHandoff(ctx, managed.session.Runtime().Session(), handoff); err != nil {
+			return State{}, fmt.Errorf("apply session handoff: %w", err)
 		}
 	}
 	if err := s.activateProject(cwd); err != nil {
@@ -538,11 +554,11 @@ func (s *Service) Dispatch(ctx context.Context, id string, command Command) (Com
 		return nil, err
 	}
 	managed.touch()
-	if managed.external != nil {
-		return managed.runner().Dispatch(ctx, command)
-	}
 	if fork, ok := command.(ForkCommand); ok {
 		return s.forkSession(ctx, managed, fork)
+	}
+	if managed.external != nil {
+		return managed.runner().Dispatch(ctx, command)
 	}
 	result, dispatchErr := managed.session.Dispatch(ctx, command)
 	identityErr := s.reconcileIdentity(managed)
@@ -557,6 +573,9 @@ func (s *Service) Dispatch(ctx context.Context, id string, command Command) (Com
 }
 
 func (s *Service) forkSession(ctx context.Context, source *managedSession, command ForkCommand) (CommandResult, error) {
+	if source.external != nil {
+		return s.forkExternalSession(ctx, source, command)
+	}
 	runtime, result, err := source.session.Runtime().CreateFork(ctx, command.EntryID, agentruntime.ForkOptions{Position: command.Position})
 	if err != nil {
 		return nil, err

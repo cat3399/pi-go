@@ -1,6 +1,6 @@
 # 上下文管理与历史读取
 
-`pi-go session` 提供会话发现、原始历史读取、上下文余量和短交接换窗。
+`pi-go session` 提供会话发现、实时状态查看、原始历史读取、上下文余量和短交接换窗。
 交接使用现有 Agent 工具循环，窗口边界与原始记录由 SessionManager 管理。
 
 ## 入口与会话选择
@@ -8,12 +8,14 @@
 ```sh
 pi-go session --help
 pi-go session list
+pi-go session info
 pi-go session --id <session-id> history --help
 pi-go session --id <session-id> context --help
 ```
 
 所有会话级命令位于 `session` 下。`--id`、`--agent-dir`、`--file`、`--json` 是命令组参数，
-放在 `history`、`context` 或 `list` 前。显式 `--id` 优先，否则使用 `PI_SESSION_ID`。
+放在 `info`、`history`、`context` 或 `list` 前。显式 `--id` 优先，否则使用 `PI_SESSION_ID`。
+外部 ACP 会话通过同一套会话专属 loopback 连接支持 `info`、`list` 与 `history`；`context` 换窗与状态命令仅适用于原生会话。
 
 模型通过已有的 bash 工具调用正在运行的程序：
 

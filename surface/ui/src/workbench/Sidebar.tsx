@@ -1,6 +1,6 @@
 import { KeyboardEvent, MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
-import type { FileList, ProjectInfo, SessionInfo } from "../contracts";
+import type { BackendInfo, FileList, ProjectInfo, SessionInfo } from "../contracts";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { IconAction } from "../primitives/InlineActions";
 import { ContextMenu, useContextMenu } from "../primitives/ContextMenu";
@@ -15,6 +15,7 @@ interface SidebarProps {
   section: "sessions" | "files";
   projects: ProjectInfo[];
   sessions: SessionInfo[];
+  backends?: BackendInfo[];
   directory(project: string, search?: string): DirectoryWindow | undefined;
   watchDirectory(project: string, search?: string): () => void;
   loadDirectory(project: string, search?: string, more?: boolean, force?: boolean): Promise<DirectoryWindow>;
@@ -65,6 +66,7 @@ function SessionRow({
   session,
   active,
   readOnly,
+  remoteDelete,
   onSelect,
   onRename,
   onDelete,
@@ -75,6 +77,7 @@ function SessionRow({
   session: SessionInfo;
   active: boolean;
   readOnly: boolean;
+  remoteDelete: boolean;
   onSelect(): void;
   onRename(name: string): Promise<void>;
   onDelete(): Promise<void>;
@@ -162,11 +165,13 @@ function SessionRow({
     }
   };
 
+  const unbindOnly = Boolean(session.backend) && !remoteDelete;
+
   if (confirmDelete && !readOnly) {
     return (
       <InlineConfirmation
         className="pi-session-item pi-session-confirm"
-        message={error || "删除这个会话？"}
+        message={error || (unbindOnly ? "从 pi-go 移除？（保留外部记录）" : "删除这个会话？")}
         working={working}
         onConfirm={(event) => void remove(event)}
         onCancel={() => {
@@ -219,7 +224,7 @@ function SessionRow({
       <ContextMenu name={sessionTitle(session)} menu={menu} items={[
         { id: "rename", label: "重命名", icon: <Pencil size={15} />, disabled: readOnly },
         { id: "copy-id", label: "复制对话 ID", icon: <Copy size={15} /> },
-        { id: "delete", label: "删除", icon: <Trash2 size={15} />, disabled: readOnly || Boolean(session.backend), danger: true },
+        { id: "delete", label: unbindOnly ? "从 pi-go 移除" : "删除", icon: <Trash2 size={15} />, disabled: readOnly, danger: true },
       ]} />
     </div>
     {error && <div className="pi-sidebar-row-error" role="alert">{error}</div>}
@@ -236,6 +241,7 @@ interface ProjectGroup {
 
 function ProjectSessions(props: {
   project: ProjectGroup;
+  remoteDeleteByBackend: Map<string, boolean>;
   activeSessionId: string | null;
   isSessionReadOnly(id: string): boolean;
   sessionHref?(sessionId: string): string;
@@ -364,6 +370,7 @@ function ProjectSessions(props: {
               session={session}
               active={session.id === props.activeSessionId}
               readOnly={props.isSessionReadOnly(session.id)}
+              remoteDelete={session.backend ? Boolean(props.remoteDeleteByBackend.get(session.backend)) : true}
               href={props.sessionHref?.(session.id)}
               running={props.runningSessionIds.has(session.id)}
               unread={props.unreadSessionIds.has(session.id)}
@@ -413,6 +420,10 @@ export function Sidebar(props: SidebarProps) {
     event.preventDefault();
     selectSection(next, true);
   };
+  const remoteDeleteByBackend = useMemo(
+    () => new Map((props.backends ?? []).map((item) => [item.id, Boolean(item.remoteDelete)])),
+    [props.backends],
+  );
   const projects = useMemo(() => {
     const groups = new Map<string, SessionInfo[]>();
     for (const session of props.sessions) {
@@ -530,6 +541,7 @@ export function Sidebar(props: SidebarProps) {
                   <ProjectSessions
                     key={project.root}
                     project={project}
+                    remoteDeleteByBackend={remoteDeleteByBackend}
                     activeSessionId={props.activeSessionId}
                     isSessionReadOnly={props.isSessionReadOnly}
                     sessionHref={props.sessionHref}

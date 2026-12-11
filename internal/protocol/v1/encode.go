@@ -196,6 +196,7 @@ func stateWire(value application.State) map[string]any {
 		state["statsRevision"] = b.StatsRevision
 		state["stopReason"] = b.StopReason
 		state["imageInput"] = b.Image
+		state["backendCapabilities"] = b.Capabilities
 		if b.Model != "" {
 			state["model"] = map[string]string{"provider": b.ID, "id": b.Model}
 		}

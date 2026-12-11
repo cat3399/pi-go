@@ -23,6 +23,7 @@ type BackendSettings struct {
 
 type BackendInfo struct {
 	ID, Name, Path, LoginCommand, LoginStatus string
+	RemoteDelete                              bool
 	Settings                                  BackendSettings
 }
 
@@ -33,12 +34,13 @@ type BackendModel struct {
 
 type BackendLogin struct{ ID, Name string }
 type BackendProbe struct {
-	LoginStatus string
-	Version     string
-	LoadSession bool
-	Logins      []BackendLogin
-	Models      []BackendModel
-	ModelError  string
+	LoginStatus  string
+	Version      string
+	LoadSession  bool
+	Capabilities acp.Capabilities
+	Logins       []BackendLogin
+	Models       []BackendModel
+	ModelError   string
 }
 
 func adapterFor(id string) (acp.Adapter, error) {
@@ -87,7 +89,7 @@ func (s *Service) ListBackends() ([]BackendInfo, error) {
 			return nil, err
 		}
 		program, _ := a.Resolve(settings.Executable, settings.Arguments)
-		result = append(result, BackendInfo{ID: a.ID, Name: a.Name, Path: program.Path, LoginCommand: a.Login, LoginStatus: s.loginStatus(a.ID), Settings: settings})
+		result = append(result, BackendInfo{ID: a.ID, Name: a.Name, Path: program.Path, LoginCommand: a.Login, LoginStatus: s.loginStatus(a.ID), RemoteDelete: a.RemoteDelete, Settings: settings})
 	}
 	return result, nil
 }
@@ -158,6 +160,7 @@ func (s *Service) ProbeBackend(ctx context.Context, id, login string) (BackendPr
 	defer c.Close()
 	probe.Version = h.AgentInfo.Version
 	probe.LoadSession = h.AgentCapabilities.LoadSession
+	probe.Capabilities = a.Capabilities(h)
 	for _, m := range h.AuthMethods {
 		if (m.Type == "" || m.Type == "agent") && a.ID == "antigravity" && strings.HasPrefix(m.ID, "oauth-") {
 			probe.Logins = append(probe.Logins, BackendLogin{m.ID, m.Name})
@@ -195,12 +198,17 @@ func (s *Service) ProbeBackend(ctx context.Context, id, login string) (BackendPr
 type backendBinding struct {
 	Info                   SessionInfo
 	RemoteID, Model, Level string
+	Handoff                *resolvedHandoff `json:"Handoff,omitempty"`
 	Revision               uint64
 	Renamed                bool
 }
 
 func (s *Service) bindingPath(id string) string {
 	return filepath.Join(s.backendDir(), "sessions", id+".json")
+}
+
+func (s *Service) runtimePromptPath(id string) string {
+	return filepath.Join(s.backendDir(), "runtime", id+".md")
 }
 
 func backendID(id string) bool {

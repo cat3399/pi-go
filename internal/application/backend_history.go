@@ -29,6 +29,7 @@ type backendHistory struct {
 	receipt         backendReceipt
 	projectedAt     time.Time
 	manager         *session.SessionManager
+	remoteIDs       map[string]string
 	provenance      llm.AssistantProvenance
 	user            []llm.UserContentBlock
 	userID          string
@@ -59,7 +60,7 @@ type backendTool struct {
 
 func newBackendHistory(b backendBinding) (*backendHistory, error) {
 	var seq uint64
-	h := &backendHistory{provenance: llm.AssistantProvenance{Provider: b.Info.Backend, API: "acp", Model: "unknown"}, tools: map[string]*backendTool{}}
+	h := &backendHistory{provenance: llm.AssistantProvenance{Provider: b.Info.Backend, API: "acp", Model: "unknown"}, tools: map[string]*backendTool{}, remoteIDs: map[string]string{}}
 	manager, err := session.InMemorySessionManagerWithOptions(b.Info.CWD, session.ManagerOptions{
 		NewSession: session.NewSessionOptions{ID: b.Info.ID}, Now: h.now,
 		NewEntryID: func() (string, error) { seq++; return fmt.Sprintf("m%x", seq), nil },
@@ -71,12 +72,15 @@ func newBackendHistory(b backendBinding) (*backendHistory, error) {
 	return h, nil
 }
 
-func (h *backendHistory) append(m llm.ConversationMessage, err error) error {
+func (h *backendHistory) appendWithRemoteID(m llm.ConversationMessage, err error, remoteID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = h.manager.AppendLLMMessage(context.Background(), m)
+	entry, err := h.manager.AppendLLMMessage(context.Background(), m)
 	if err == nil {
+		if remoteID != "" {
+			h.remoteIDs[entry.ID()] = remoteID
+		}
 		switch m.Role() {
 		case llm.RoleUser:
 			h.counts.UserMessages++
@@ -90,13 +94,18 @@ func (h *backendHistory) append(m llm.ConversationMessage, err error) error {
 	return err
 }
 
+func (h *backendHistory) append(m llm.ConversationMessage, err error) error {
+	return h.appendWithRemoteID(m, err, "")
+}
+
 func (h *backendHistory) flushUser() error {
 	if len(h.user) == 0 {
 		return nil
 	}
 	h.matchReplay()
 	h.projectedAt = h.receipt.Started
-	err := h.append(llm.NewUserContentMessage(h.user, h.now()))
+	msg, msgErr := llm.NewUserContentMessage(h.user, h.now())
+	err := h.appendWithRemoteID(msg, msgErr, h.userID)
 	h.projectedAt = h.receipt.Ended
 	h.user = nil
 	h.userID = ""
@@ -127,9 +136,11 @@ func (h *backendHistory) flushAssistant(tool *llm.ToolCallBlock, usage llm.Usage
 		return err
 	}
 	if tool != nil {
-		err = h.append(llm.NewAssistantToolUseMessage(append(blocks, *tool), usage, h.now(), h.provenance))
+		msg, msgErr := llm.NewAssistantToolUseMessage(append(blocks, *tool), usage, h.now(), h.provenance)
+		err = h.appendWithRemoteID(msg, msgErr, h.messageID)
 	} else if len(blocks) > 0 {
-		err = h.append(llm.NewAssistantRichMessage(blocks, llm.FinishStop, usage, h.now(), h.provenance))
+		msg, msgErr := llm.NewAssistantRichMessage(blocks, llm.FinishStop, usage, h.now(), h.provenance)
+		err = h.appendWithRemoteID(msg, msgErr, h.messageID)
 		var text strings.Builder
 		for _, p := range h.parts {
 			if !p.thought {
