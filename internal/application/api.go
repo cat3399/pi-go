@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/cat3399/pi-go/internal/session"
+	"github.com/cat3399/pi-go/internal/translation"
 )
 
 // API is the process-local boundary consumed by GUI, TUI, WebUI, and CLI
@@ -30,6 +31,10 @@ type API interface {
 	ListBackends() ([]BackendInfo, error)
 	SaveBackend(string, BackendSettings) error
 	ProbeBackend(context.Context, string, string) (BackendProbe, error)
+	GetTranslationSettings() (translation.SettingsView, error)
+	SaveTranslationSettings(translation.SettingsUpdate) (translation.SettingsView, error)
+	TranslateThinking(context.Context, translation.TranslateRequest) (translation.TranslateResult, error)
+	TestTranslation(context.Context, translation.SettingsUpdate, string) (translation.TestResult, error)
 	NewSession(context.Context, NewSessionOptions) (State, error)
 	Dispatch(context.Context, string, Command) (CommandResult, error)
 	LiveState(string) (State, bool, error)

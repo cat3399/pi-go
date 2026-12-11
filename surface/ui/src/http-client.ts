@@ -6,6 +6,7 @@ import type {
   ApplicationSnapshot,
   AuthState,
   BackendInfo, BackendSettings, BackendProbe,
+  TranslationSettingsView, TranslationSettingsUpdate, TranslationTranslateRequest, TranslationTranslateResult, TranslationTestResult,
   CreateSessionRequest,
   CreateSessionResult,
   DirectoryView,
@@ -38,6 +39,7 @@ type ErrorBody = {
 export interface RemoteRequestInit {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: string;
+  signal?: AbortSignal;
 }
 
 export interface RemoteTransportResponse {
@@ -255,6 +257,22 @@ export class RemoteApplicationClient implements ApplicationClient {
 
   probeBackend(id: string, login?: string): Promise<BackendProbe> {
     return this.request(`/api/v1/backends/${encodeURIComponent(id)}/probe`, { method: "POST", body: JSON.stringify({ login }) });
+  }
+
+  translationSettings(): Promise<TranslationSettingsView> {
+    return this.request("/api/v1/translation/settings");
+  }
+
+  saveTranslationSettings(settings: TranslationSettingsUpdate): Promise<TranslationSettingsView> {
+    return this.request("/api/v1/translation/settings", { method: "PUT", body: JSON.stringify(settings) });
+  }
+
+  translateThinking(request: TranslationTranslateRequest, signal?: AbortSignal): Promise<TranslationTranslateResult> {
+    return this.request("/api/v1/translation/translate", { method: "POST", body: JSON.stringify(request), signal });
+  }
+
+  testTranslation(settings: TranslationSettingsUpdate, sample?: string): Promise<TranslationTestResult> {
+    return this.request("/api/v1/translation/test", { method: "POST", body: JSON.stringify({ settings, sample }) });
   }
 
   models(cwd: string): Promise<ModelsView> {
@@ -557,7 +575,12 @@ export class BrowserRemoteTransport implements RemoteApplicationTransport {
     token: string,
     init: RemoteRequestInit = {},
   ): Promise<RemoteTransportResponse> {
+    if (init.signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    init.signal?.addEventListener("abort", onAbort, { once: true });
     this.requests.add(controller);
     const headers = new Headers({ Accept: "application/json" });
     if (init.body !== undefined) headers.set("Content-Type", "application/json");
@@ -578,6 +601,7 @@ export class BrowserRemoteTransport implements RemoteApplicationTransport {
         retryAfterMs: Number.isFinite(retryAfterSeconds) ? retryAfterSeconds * 1000 : undefined,
       };
     } finally {
+      init.signal?.removeEventListener("abort", onAbort);
       this.requests.delete(controller);
     }
   }

@@ -13,6 +13,7 @@ import (
 	coreapp "github.com/cat3399/pi-go/internal/app"
 	coreapplication "github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/surfacewire"
+	"github.com/cat3399/pi-go/internal/translation"
 	"github.com/cat3399/pi-go/surface/cli"
 	wails "github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -74,8 +75,11 @@ type GUIBridge struct {
 	localError error
 	nextStream uint64
 	streams    map[uint64]*guiEventStream
-	downloadMu sync.Mutex
-	downloads  map[string]*pendingDownload
+	downloadMu           sync.Mutex
+	downloads            map[string]*pendingDownload
+	translationMu        sync.Mutex
+	translationCancels   map[string]context.CancelFunc
+	translationCancelled map[string]struct{}
 }
 
 type guiEventStream struct {
@@ -111,6 +115,7 @@ func (b *GUIBridge) ServiceStartup(ctx context.Context, _ wails.ServiceOptions) 
 }
 
 func (b *GUIBridge) ServiceShutdown() error {
+	b.cancelTranslations()
 	b.discardDownloads()
 	b.mu.Lock()
 	streams := make([]*guiEventStream, 0, len(b.streams))
@@ -662,4 +667,119 @@ func (b *GUIBridge) ProbeBackend(id, login string) (map[string]any, error) {
 		return nil, err
 	}
 	return surfacewire.ProbeBackend(b.context(), api, id, login)
+}
+
+func (b *GUIBridge) beginTranslation(requestID string) (context.Context, func(), error) {
+	ctx, cancel := context.WithCancel(b.context())
+	if requestID == "" {
+		return ctx, cancel, nil
+	}
+	b.translationMu.Lock()
+	if b.translationCancels == nil {
+		b.translationCancels = make(map[string]context.CancelFunc)
+	}
+	if b.translationCancelled == nil {
+		b.translationCancelled = make(map[string]struct{})
+	}
+	if _, already := b.translationCancelled[requestID]; already {
+		delete(b.translationCancelled, requestID)
+		b.translationMu.Unlock()
+		cancel()
+		return nil, nil, context.Canceled
+	}
+	b.translationCancels[requestID] = cancel
+	b.translationMu.Unlock()
+	finish := func() {
+		b.translationMu.Lock()
+		delete(b.translationCancels, requestID)
+		delete(b.translationCancelled, requestID)
+		b.translationMu.Unlock()
+		cancel()
+	}
+	return ctx, finish, nil
+}
+
+func (b *GUIBridge) CancelTranslation(requestID string) {
+	if requestID == "" {
+		return
+	}
+	b.translationMu.Lock()
+	cancel := b.translationCancels[requestID]
+	delete(b.translationCancels, requestID)
+	if cancel == nil {
+		if b.translationCancelled == nil {
+			b.translationCancelled = make(map[string]struct{})
+		}
+		b.translationCancelled[requestID] = struct{}{}
+	}
+	b.translationMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (b *GUIBridge) cancelTranslations() {
+	b.translationMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(b.translationCancels))
+	for _, cancel := range b.translationCancels {
+		cancels = append(cancels, cancel)
+	}
+	b.translationCancels = nil
+	b.translationCancelled = nil
+	b.translationMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func (b *GUIBridge) TranslationSettings() (translation.SettingsView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return translation.SettingsView{}, err
+	}
+	return api.GetTranslationSettings()
+}
+
+func (b *GUIBridge) SaveTranslationSettings(updateJSON string) (translation.SettingsView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return translation.SettingsView{}, err
+	}
+	var update translation.SettingsUpdate
+	if err := json.Unmarshal([]byte(updateJSON), &update); err != nil {
+		return translation.SettingsView{}, errors.New("翻译配置 JSON 无效")
+	}
+	return api.SaveTranslationSettings(update)
+}
+
+func (b *GUIBridge) TranslateThinkingWithID(requestID, reqJSON string) (translation.TranslateResult, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return translation.TranslateResult{}, err
+	}
+	var req translation.TranslateRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return translation.TranslateResult{}, errors.New("翻译请求 JSON 无效")
+	}
+	ctx, finish, err := b.beginTranslation(requestID)
+	if err != nil {
+		return translation.TranslateResult{}, err
+	}
+	defer finish()
+	return api.TranslateThinking(ctx, req)
+}
+
+func (b *GUIBridge) TestTranslation(payloadJSON string) (translation.TestResult, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return translation.TestResult{}, err
+	}
+	var payload struct {
+		Settings translation.SettingsUpdate `json:"settings"`
+		Sample   string                     `json:"sample,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return translation.TestResult{}, errors.New("测试请求 JSON 无效")
+	}
+	return api.TestTranslation(b.context(), payload.Settings, payload.Sample)
 }

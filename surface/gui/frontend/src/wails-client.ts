@@ -7,6 +7,7 @@ import type {
   ApplicationSnapshot,
   AuthState,
   BackendInfo, BackendSettings, BackendProbe,
+  TranslationSettingsView, TranslationSettingsUpdate, TranslationTranslateRequest, TranslationTranslateResult, TranslationTestResult,
   CreateSessionRequest,
   CreateSessionResult,
   DirectoryView,
@@ -106,6 +107,8 @@ export class WailsApplicationClient implements ApplicationClient {
   readonly endpoint = "local://embedded";
 
   private readonly subscriptions = new Set<() => void>();
+  private readonly translationPrefix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  private translationSeq = 0;
 
   authStatus(): Promise<AuthState> {
     return Promise.resolve({ authRequired: false, authenticated: true });
@@ -145,6 +148,37 @@ export class WailsApplicationClient implements ApplicationClient {
 
   probeBackend(id: string, login?: string): Promise<BackendProbe> {
     return call("ProbeBackend", id, login || "");
+  }
+
+  translationSettings(): Promise<TranslationSettingsView> {
+    return call("TranslationSettings");
+  }
+
+  saveTranslationSettings(settings: TranslationSettingsUpdate): Promise<TranslationSettingsView> {
+    return call("SaveTranslationSettings", JSON.stringify(settings));
+  }
+
+  async translateThinking(request: TranslationTranslateRequest, signal?: AbortSignal): Promise<TranslationTranslateResult> {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    const requestId = `${this.translationPrefix}-${++this.translationSeq}`;
+    const onAbort = () => { void call("CancelTranslation", requestId); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await call("TranslateThinkingWithID", requestId, JSON.stringify(request));
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  testTranslation(settings: TranslationSettingsUpdate, sample?: string): Promise<TranslationTestResult> {
+    return call("TestTranslation", JSON.stringify({ settings, sample }));
   }
 
   models(cwd: string): Promise<ModelsView> {

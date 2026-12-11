@@ -50,6 +50,10 @@ URL 编解码属于 Web 宿主，共享 Workbench 只接收导航适配。
 | `GET /api/v1/model-providers/{provider}/models` | 渠道模型元数据，含未启用的渠道 |
 | `PATCH /api/v1/model-providers/{provider}` | 内置渠道启用、禁用或仅启用此渠道 |
 | `PUT / DELETE /api/v1/model-providers/{provider}/config` | 修改或移除单个自定义渠道配置 |
+| `GET /api/v1/translation/settings` | 读取思考翻译配置（密钥脱敏）与目标语言列表 |
+| `PUT /api/v1/translation/settings` | 保存思考翻译配置（未提交 API Key 时保留原值） |
+| `POST /api/v1/translation/translate` | 按需翻译单段思考文本（带服务端展示缓存，支持请求取消） |
+| `POST /api/v1/translation/test` | 使用当前表单草稿执行一次测试翻译 |
 | `GET /api/v1/events` | 全局 SSE |
 
 SSE 的资源订阅使用 `cursor=<epoch>:<sequence>`，重连时 `Last-Event-ID` 优先于查询参数；
