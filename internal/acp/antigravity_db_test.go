@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -277,5 +278,130 @@ func TestAntigravityCompactionsRealConversationReadOnly(t *testing.T) {
 		if r.TokensBefore == 0 {
 			t.Errorf("checkpoint[%d] (%s) has zero tokensBefore", i, r.ID)
 		}
+	}
+}
+
+func TestAntigravityModelVariantAndCancelledAndImageAndCheckpoint(t *testing.T) {
+	db := agyDB{id: "test"}
+	var p agyProto
+	scope := p.s(4, db.id)
+	md := p.b(1, p.n(1, 1).n(2, 20000000)).b(20, scope)
+
+	// 1. Model name with reasoning/variant suffix (-high, -xhigh, -r) matches base model;
+	// unrelated variants (-2, other model) still fail.
+	for _, model := range []string{"team/a-high", "team/a-xhigh", "team/a-r"} {
+		chat := p.b(4, p.n(2, 100).n(3, 40).n(5, 200)).b(12, p.n(2, 500_000_000)).s(19, model).
+			b(20, p.s(1, "last_step_index").s(2, "0")).b(20, p.s(1, "cascade_id").s(2, db.id))
+		g := p.b(1, chat)
+		u := p.n(1, 14).n(4, 3).b(5, md).b(19, p.s(2, "ask"))
+		rows := fmt.Sprintf("u|0|%x\np|1|3\ng|0|%x", u, g)
+		if m := db.measureRows(rows, testTurn(), 40); m.Generation != time.Second/2 || len(m.Requests) != 1 {
+			t.Fatalf("model variant %q rejected: %+v", model, m)
+		}
+	}
+	for _, bad := range []string{"team/a-2", "team/b-high", ""} {
+		chat := p.b(4, p.n(2, 100).n(3, 40).n(5, 200)).b(12, p.n(2, 500_000_000)).s(19, bad).
+			b(20, p.s(1, "last_step_index").s(2, "0")).b(20, p.s(1, "cascade_id").s(2, db.id))
+		u := p.n(1, 14).n(4, 3).b(5, md).b(19, p.s(2, "ask"))
+		rows := fmt.Sprintf("u|0|%x\np|1|3\ng|0|%x", u, p.b(1, chat))
+		if m := db.measureRows(rows, testTurn(), 40); m.Generation != 0 {
+			t.Fatalf("unrelated model %q accepted: %+v", bad, m)
+		}
+	}
+
+	// 2. Cancelled PLANNER_RESPONSE (status=6) with gen_metadata and without gen_metadata.
+	u, _, g1, g2 := agyFixture(db.id)
+	rowsCancelWithMeta := fmt.Sprintf("u|0|%x\np|1|3\np|3|6\ng|1|%x\ng|0|%x", u, g2, g1)
+	if m := db.measureRows(rowsCancelWithMeta, testTurn(), 40); m.Generation != time.Second/2 || len(m.Requests) != 2 {
+		t.Fatalf("cancelled step with metadata rejected: %+v", m)
+	}
+	rowsCancelNoMeta := fmt.Sprintf("u|0|%x\np|1|3\np|3|6\ng|0|%x", u, g1)
+	if m := db.measureRows(rowsCancelNoMeta, testTurn(), 16); m.Generation != 95340125 || len(m.Requests) != 1 {
+		t.Fatalf("cancelled step without metadata rejected: %+v", m)
+	}
+
+	// 3. Image-bearing USER_INPUT (field 19.9 media entries) matches receipt inputHash.
+	imgBytes := []byte("fake-jpeg-bytes")
+	media := p.s(1, "image/jpeg").b(2, imgBytes)
+	userWithImg := p.n(1, 14).n(4, 3).b(5, md).b(19, p.s(2, "describe").b(9, media))
+	h := sha256.New()
+	h.Write([]byte("describe"))
+	h.Write([]byte{0})
+	h.Write([]byte("image/jpeg"))
+	h.Write(imgBytes)
+	imgTurn := testTurn()
+	imgTurn.InputHash = hex.EncodeToString(h.Sum(nil))
+	rowsImg := fmt.Sprintf("u|0|%x\np|1|3\np|3|3\ng|1|%x\ng|0|%x", userWithImg, g2, g1)
+	if m := db.measureRows(rowsImg, imgTurn, 40); m.Generation != time.Second/2 || len(m.Requests) != 2 {
+		t.Fatalf("image user input rejected: %+v", m)
+	}
+	wrongImgTurn := imgTurn
+	wrongImgTurn.InputHash = hex.EncodeToString(sha256.New().Sum(nil))
+	if m := db.measureRows(rowsImg, wrongImgTurn, 40); m.Generation != 0 {
+		t.Fatalf("mismatched image hash accepted: %+v", m)
+	}
+	// Resized/re-encoded image turn matches via TurnRef.TextHash even when DB image bytes differ.
+	resizedTurn := wrongImgTurn
+	textSum := sha256.Sum256([]byte("describe"))
+	resizedTurn.TextHash = hex.EncodeToString(textSum[:])
+	if m := db.measureRows(rowsImg, resizedTurn, 40); m.Generation != time.Second/2 || len(m.Requests) != 2 {
+		t.Fatalf("resized image turn via TextHash rejected: %+v", m)
+	}
+
+	// 4. Compaction CHECKPOINT (step_type=23): both standalone /compact and mid-turn auto-compaction.
+	cpMD := p.b(1, p.n(1, 1).n(2, 100_000_000)).
+		b(8, p.n(1, 1).n(2, 300_000_000)).
+		b(9, p.n(2, 500).n(3, 10).n(5, 4000)).
+		b(20, scope)
+	cpDone := p.n(1, 23).n(4, 3).b(5, cpMD)
+	cpRunning := p.n(1, 23).n(4, 2).b(5, cpMD)
+	rowsCompact := fmt.Sprintf("u|0|%x\nc|1|%x", u, cpDone)
+	if m := db.measureRows(rowsCompact, testTurn(), 10); m.Generation != 200*time.Millisecond || len(m.Requests) != 1 || m.Requests[0].Usage == nil || m.Requests[0].Usage.CacheRead() != 4000 {
+		t.Fatalf("standalone checkpoint rejected: %+v", m)
+	}
+	// Auto-compaction mid-turn: planner(1) -> checkpoint(2) -> planner(3); last request must remain planner(3).
+	rowsAutoCompact := fmt.Sprintf("u|0|%x\np|1|3\np|3|3\nc|2|%x\ng|1|%x\ng|0|%x", u, cpDone, g2, g1)
+	if m := db.measureRows(rowsAutoCompact, testTurn(), 50); m.Generation != 700*time.Millisecond || len(m.Requests) != 3 || m.Requests[1].Output != 10 || m.Requests[2].Output != 24 {
+		t.Fatalf("auto-compaction turn rejected: %+v", m)
+	}
+	rowsRunningCP := fmt.Sprintf("u|0|%x\nc|1|%x", u, cpRunning)
+	if m := db.measureRows(rowsRunningCP, testTurn(), 10); m.Generation != 0 {
+		t.Fatalf("unfinished checkpoint accepted: %+v", m)
+	}
+}
+
+func TestAntigravityMeasureFallsBackToSettledTurnWhileNewTurnRuns(t *testing.T) {
+	cli, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("SQLite CLI unavailable")
+	}
+	db := agyDB{id: "test", path: filepath.Join(t.TempDir(), "active.db")}
+	u1, tool, g1, g2 := agyFixture(db.id)
+
+	var p agyProto
+	scope := p.s(4, db.id)
+	// Newer in-progress turn started at t=10s (after testTurn ended at t=2s).
+	md2 := p.b(1, p.n(1, 10).n(2, 0)).b(20, scope)
+	u2 := p.n(1, 14).n(4, 3).b(5, md2).b(19, p.s(2, "next turn"))
+	g3 := p.b(1, p.b(4, p.n(2, 50).n(3, 9).n(5, 100)).b(12, p.n(2, 100_000_000)).s(19, "team/a").
+		b(20, p.s(1, "last_step_index").s(2, "4")).b(20, p.s(1, "cascade_id").s(2, db.id)))
+
+	stmt := fmt.Sprintf(`CREATE TABLE steps(idx,step_type,status,metadata,step_payload);
+INSERT INTO steps VALUES
+ (0,14,3,null,x'%x'),
+ (1,15,3,null,null),
+ (2,132,3,x'%x',x'%x'),
+ (3,15,3,null,null),
+ (4,14,3,null,x'%x'),
+ (5,15,2,null,null);
+CREATE TABLE gen_metadata(idx,data);
+INSERT INTO gen_metadata VALUES(0,x'%x'),(1,x'%x'),(2,x'%x');`,
+		u1, parseAGY(tool).bytes(5), tool, u2, g1, g2, g3)
+	if err = exec.Command(cli, "-init", os.DevNull, db.path, stmt).Run(); err != nil {
+		t.Fatal(err)
+	}
+	m := db.measure(t.Context(), testTurn(), 40)
+	if m.Generation != time.Second/2 || len(m.Requests) != 2 || m.Requests[0].Output != 16 || m.Requests[1].Output != 24 {
+		t.Fatalf("failed to measure previous settled turn while newer turn is running: %+v", m)
 	}
 }

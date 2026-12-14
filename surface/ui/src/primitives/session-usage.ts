@@ -21,3 +21,10 @@ export function formatCost(value: number | null, currency = "USD"): string {
   if (value === null || !Number.isFinite(value) || value < 0) return "—";
   return currency === "USD" ? `$${value.toFixed(4)}` : `${value.toFixed(4)} ${currency}`;
 }
+
+export function needsExternalMeasurementRetry(stats: SessionStatsInfo | null): boolean {
+  const turn = stats?.latestTurn;
+  if (!turn) return false;
+  const output = turn.usage?.output ?? 0;
+  return output > 0 && !(turn.requests && turn.requests.length > 0);
+}

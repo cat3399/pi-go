@@ -16,6 +16,7 @@ import (
 // Keep only this locally observed metadata. Never replay a task from a receipt.
 type backendReceipt struct {
 	InputHash, Model, StopReason string
+	TextHash                     string `json:",omitempty"`
 	Started, Ended               time.Time
 	Usage                        llm.UsageSpec
 	UsageReported                *bool               `json:",omitempty"`
@@ -34,6 +35,23 @@ func inputHash(blocks []llm.UserContentBlock) string {
 			h.Write([]byte(v.MediaType()))
 			h.Write(v.Data())
 		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func textHash(blocks []llm.UserContentBlock) string {
+	h := sha256.New()
+	hasImage := false
+	for _, b := range blocks {
+		switch v := b.(type) {
+		case llm.TextBlock:
+			h.Write([]byte(v.Text()))
+		case llm.ImageBlock:
+			hasImage = true
+		}
+	}
+	if !hasImage {
+		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

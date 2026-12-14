@@ -28,6 +28,7 @@ import { backendModels, externalCommand } from "./backend-models";
 import { assistantResponseKey, assistantUsage, type LatestAssistantUsageInfo } from "./message";
 import { isThinkingLevel, modelThinkingChoices, sessionDraftThinking } from "./model-thinking";
 import { SessionImageCache } from "./session-images";
+import { needsExternalMeasurementRetry } from "../primitives/session-usage";
 import { RefreshScheduler } from "./refresh-scheduler";
 import { applicationDataFor, type ApplicationDataStore, type DirectoryWindow, type HistoryWindow } from "./application-data";
 
@@ -289,12 +290,13 @@ export function useApplicationController(client: ApplicationClient): Application
   const loadSessionStats = useCallback(async (
     sessionId: string,
     generation = generationRef.current,
+    force = false,
   ) => {
     const cached = data.session(sessionId);
     const revision = cached?.live.state?.statsRevision;
     if (cached?.metadata.info.backend && revision === undefined) return null;
     const scope = revision === undefined ? "stats" : `stats:${cached?.window.version.generation}:${revision}`;
-    const value = await data.cached(scope, sessionId, () => client.dispatch<SessionStatsInfo>(sessionId, { type: "get_session_stats" }));
+    const value = await data.cached(scope, sessionId, () => client.dispatch<SessionStatsInfo>(sessionId, { type: "get_session_stats" }), force);
     if (generation !== generationRef.current || activeSessionRef.current !== sessionId ||
         revision !== data.session(sessionId)?.live.state?.statsRevision) return null;
     setSessionStats(value);
@@ -302,11 +304,32 @@ export function useApplicationController(client: ApplicationClient): Application
   }, [client, data]);
 
   // A versioned read projection can settle without a native turn_end event.
+  // Also load settled stats while a turn is running (e.g. after switching back
+  // to a busy external session) and briefly retry if a local DB writer has not
+  // committed per-request timings yet.
   useEffect(() => {
-    if (!activeSessionId || runtimeState?.statsRevision === undefined || busy) return;
-    void loadSessionStats(activeSessionId).catch((error) => {
-      if (activeSessionRef.current === activeSessionId) setError(errorMessage(error));
+    if (!activeSessionId || runtimeState?.statsRevision === undefined) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const generation = generationRef.current;
+    const retryDelays = [400, 1200];
+    const load = async (attempt: number) => {
+      const value = await loadSessionStats(activeSessionId, generation, attempt > 0);
+      if (cancelled || busy || !value || attempt >= retryDelays.length || !needsExternalMeasurementRetry(value)) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void load(attempt + 1).catch((error) => {
+          if (!cancelled && activeSessionRef.current === activeSessionId) setError(errorMessage(error));
+        });
+      }, retryDelays[attempt]);
+    };
+    void load(0).catch((error) => {
+      if (!cancelled && activeSessionRef.current === activeSessionId) setError(errorMessage(error));
     });
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [activeSessionId, runtimeState?.statsRevision, historyWindow?.version.generation, busy, loadSessionStats]);
 
   const loadSessionCapabilities = useCallback(async (id: string, retryReadOnly = false) => {
@@ -726,7 +749,7 @@ export function useApplicationController(client: ApplicationClient): Application
         setSessionStats(null);
         sessionStatsOpenRef.current = true;
         setSessionStatsOpen(true);
-        await loadSessionStats(sessionId);
+        await loadSessionStats(sessionId, generationRef.current, true);
         return true;
       case "copy": {
         const result = await client.dispatch<{ text?: string | null }>(sessionId, {
@@ -1202,7 +1225,7 @@ export function useApplicationController(client: ApplicationClient): Application
     sessionStatsOpenRef.current = true;
     setSessionStatsOpen(true);
     try {
-      await loadSessionStats(sessionID);
+      await loadSessionStats(sessionID, generationRef.current, true);
     } catch (statsError) {
       setError(errorMessage(statsError));
       throw statsError;

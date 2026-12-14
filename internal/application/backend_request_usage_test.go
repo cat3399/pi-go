@@ -109,3 +109,56 @@ func TestRequestUsageReconciliation(t *testing.T) {
 		t.Fatal("accepted absent or inconsistent usage")
 	}
 }
+
+func TestExternalStatsExcludeInFlightPromptFromSettledTurns(t *testing.T) {
+	s, _ := fixtureBackend(t)
+	ctx := t.Context()
+	st, err := s.NewSession(ctx, NewSessionOptions{Backend: "opencode", CWD: s.DefaultCWD()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.open(ctx, st.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := llm.NewUsage(llm.UsageSpec{Input: 5, CacheRead: 15, Output: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := m.external
+	yes := true
+	x.mu.Lock()
+	x.view.history.counts.UserMessages = 2 // 1 settled turn + 1 in-flight prompt
+	x.view.history.receipts = []backendReceipt{{
+		Started:       time.Unix(1, 0),
+		Ended:         time.Unix(4, 0),
+		Usage:         llm.UsageSpec{Input: 5, CacheRead: 15, Output: 3},
+		UsageReported: &yes,
+	}}
+	x.view.measurement = nil
+	x.view.history.local.Measure = func(_ context.Context, _ acp.TurnRef, output uint64) acp.Measurement {
+		return acp.Measurement{
+			Generation: time.Second / 2,
+			Requests:   []acp.RequestTiming{{Output: output, Generation: time.Second / 2, Usage: &u}},
+		}
+	}
+	x.active = &externalRun{
+		view:    x.view,
+		prompts: []*externalPromptCall{{committed: true}},
+	}
+	x.mu.Unlock()
+
+	result, err := x.stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Stats.UserMessages != 2 {
+		t.Fatalf("expected raw UserMessages=2, got %d", result.Stats.UserMessages)
+	}
+	if result.Accounting == nil || result.Accounting.Reported != 1 || result.Accounting.Turns != 1 {
+		t.Fatalf("in-flight prompt inflated settled turns: %+v", result.Accounting)
+	}
+	if len(result.Accounting.Requests) != 1 || result.Accounting.Requests[0].TokensPerSecond == nil || *result.Accounting.Requests[0].TokensPerSecond != 6 {
+		t.Fatalf("missing last settled request timing while active: %+v", result.Accounting)
+	}
+}

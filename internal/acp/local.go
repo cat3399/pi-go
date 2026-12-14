@@ -15,8 +15,8 @@ import (
 // TurnRef identifies a locally observed turn. Supplementary data is optional:
 // a missing or ambiguous match cannot change the ACP conversation.
 type TurnRef struct {
-	InputHash, Model string
-	Started, Ended   time.Time
+	InputHash, TextHash, Model string
+	Started, Ended             time.Time
 }
 
 func (t TurnRef) matches(text string, start time.Time, precision time.Duration) bool {
@@ -25,7 +25,8 @@ func (t TurnRef) matches(text string, start time.Time, precision time.Duration) 
 		return false
 	}
 	hash := sha256.Sum256([]byte(text))
-	return t.InputHash == hex.EncodeToString(hash[:])
+	got := hex.EncodeToString(hash[:])
+	return t.InputHash == got || (t.TextHash != "" && t.TextHash == got)
 }
 
 type SearchRef struct {
