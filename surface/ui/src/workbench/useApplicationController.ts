@@ -102,10 +102,6 @@ export interface ApplicationController {
   copyLastAssistant(): Promise<void>;
   fork(entryId: string): Promise<void>;
   forkBefore(entryId: string): Promise<void>;
-  pendingFork: PendingFork | null;
-  setPendingForkMode(mode: "branch" | "handoff"): void;
-  setPendingForkNote(note: string): void;
-  cancelPendingFork(): void;
   editAndResend(entryId: string, text: string): Promise<void>;
   clone(): Promise<void>;
   navigateTree(entryId: string): Promise<void>;
@@ -115,19 +111,6 @@ export interface ApplicationController {
   deleteSession(sessionId: string): Promise<void>;
   cancelConnection(): void;
   retry(): Promise<void>;
-}
-
-export interface PendingFork {
-  mode: "branch" | "handoff";
-  explicitHandoff: boolean;
-  branchSupported: boolean;
-  sourceSessionId: string;
-  sourceTitle: string;
-  sourceBackend: string;
-  sourceCwd: string;
-  sourceEntryId: string;
-  position: "at" | "before";
-  note: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -218,15 +201,6 @@ export function useApplicationController(client: ApplicationClient): Application
   const [streamingMessage, setStreamingMessage] = useState<AgentMessage | null>(null);
   const [latestGenerationSpeed, setLatestGenerationSpeed] = useState<AssistantGenerationSpeed | null>(null);
   const [busy, setBusy] = useState(false);
-  const [pendingFork, setPendingForkState] = useState<PendingFork | null>(null);
-  const pendingForkRef = useRef<PendingFork | null>(null);
-  const updatePendingFork = useCallback((next: PendingFork | null | ((current: PendingFork | null) => PendingFork | null)) => {
-    setPendingForkState((current) => {
-      const value = typeof next === "function" ? next(current) : next;
-      pendingForkRef.current = value;
-      return value;
-    });
-  }, []);
 
   const activeSessionRef = useRef<string | null>(null);
   const selectionRef = useRef(0);
@@ -245,20 +219,8 @@ export function useApplicationController(client: ApplicationClient): Application
     setModelOverride(null);
     setThinkingOverride("");
     if (id !== draftBackend) setSuggestions([]);
-    const currentFork = pendingForkRef.current;
-    if (currentFork && id === currentFork.sourceBackend) {
-      setNewSessionCwd(currentFork.sourceCwd);
-    }
-    updatePendingFork((current) => {
-      if (!current) return null;
-      const sameBackend = id === current.sourceBackend;
-      return {
-        ...current,
-        mode: sameBackend && current.branchSupported && !current.explicitHandoff ? "branch" : "handoff",
-      };
-    });
     setError("");
-  }, [draftBackend, updatePendingFork]);
+  }, [draftBackend]);
 
   const configRevision = data.configurationVersion;
   useEffect(() => {
@@ -513,7 +475,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionStatsOpen(false);
     setMessages([]);
     setStreamingMessage(null);
-    updatePendingFork(null);
     activeGenerationTimingRef.current = null;
     setLatestGenerationSpeed(null);
     setBusy(false);
@@ -576,7 +537,6 @@ export function useApplicationController(client: ApplicationClient): Application
     selectionRef.current += 1;
     const refreshing = activeSessionRef.current === sessionId;
     activeSessionRef.current = sessionId;
-    updatePendingFork(null);
     data.select(scopeOwner, sessionId);
     setActiveSessionId(sessionId);
     const cached = applyCachedSession(sessionId);
@@ -639,7 +599,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setModelOverride(null);
     setThinkingOverride("");
     setToolPresetState("default");
-    updatePendingFork(null);
     setMessages([]);
     setStreamingMessage(null);
     activeGenerationTimingRef.current = null;
@@ -691,11 +650,13 @@ export function useApplicationController(client: ApplicationClient): Application
         await runCompact(sessionId, argument);
         return true;
       case "abort": {
-        const type = runtimeState?.isBashRunning
-          ? "abort_bash"
-          : runtimeState?.isCompacting
-            ? "abort_compaction"
-            : "abort";
+        const type = backend
+          ? "abort"
+          : runtimeState?.isBashRunning
+            ? "abort_bash"
+            : runtimeState?.isCompacting
+              ? "abort_compaction"
+              : "abort";
         await client.dispatch(sessionId, { type });
         return true;
       }
@@ -759,7 +720,7 @@ export function useApplicationController(client: ApplicationClient): Application
       default:
         return false;
     }
-  }, [client, loadSession, loadSessionStats, models, refreshSnapshot, reloadSessionResources, runCompact, runtimeState?.isBashRunning, runtimeState?.isCompacting]);
+  }, [backend, client, loadSession, loadSessionStats, models, refreshSnapshot, reloadSessionResources, runCompact, runtimeState?.isBashRunning, runtimeState?.isCompacting]);
 
   const send = useCallback(async (
     rawText: string,
@@ -776,8 +737,6 @@ export function useApplicationController(client: ApplicationClient): Application
     const generation = generationRef.current;
     const selected = () => generation === generationRef.current && activeSessionRef.current === sessionID;
     let createdSession = false;
-    let pendingCleanupId: string | null = null;
-    const forkDraft = !sessionID ? pendingForkRef.current : null;
     try {
       const dispatchInput = async (id: string, command: Record<string, unknown>) => {
         const finishActivity = data.beginLocalActivity(id);
@@ -790,112 +749,12 @@ export function useApplicationController(client: ApplicationClient): Application
         } finally { finishActivity(); }
       };
 
-      const activateCreatedSession = async (
-        id: string,
-        nextState: { thinkingLevel: string; model: SelectedModel | null; running?: boolean },
-      ) => {
-        updatePendingFork(null);
-        onSessionCreated?.(id);
-        createdSession = true;
-        if (selection === selectionRef.current && generation === generationRef.current) {
-          activeSessionRef.current = id;
-          data.select(scopeOwner, id);
-          setActiveSessionId(id);
-          const cached = nextState.running ? applyCachedSession(id) : null;
-          if (nextState.running) setBusy(true);
-          if (!cached) {
-            setRuntimeState({
-              sessionId: id,
-              backend: backend || undefined,
-              thinkingLevel: nextState.thinkingLevel,
-              model: nextState.model ? {
-                id: nextState.model.modelId,
-                provider: nextState.model.provider,
-              } : undefined,
-              ...(nextState.running ? { isPromptRunning: true } : {}),
-              queuedMessages: emptyQueue,
-            });
-          }
-        }
-        await refreshSnapshot();
-      };
-
       const imagePayload = images.length
         ? { images: images.map((image) => ({ type: "image", data: image.data, mimeType: image.mimeType })) }
         : {};
 
       if (!sessionID) {
         if (behavior !== "prompt") throw new Error("请先打开会话");
-        if (forkDraft) {
-          const isBranch = forkDraft.mode === "branch" && forkDraft.branchSupported && backend === forkDraft.sourceBackend;
-          let targetID = "";
-          let initialModel: SelectedModel | null = newSessionModel;
-          let initialThinking = draftThinking.requested ?? "";
-          if (isBranch) {
-            const forked = await client.dispatch<{ cancelled?: boolean; newSessionId?: string }>(forkDraft.sourceSessionId, {
-              type: "fork",
-              entryId: forkDraft.sourceEntryId,
-              position: forkDraft.position,
-            });
-            if (forked?.cancelled || !forked?.newSessionId) {
-              throw new Error("未能创建分支会话");
-            }
-            targetID = forked.newSessionId;
-            pendingCleanupId = targetID;
-            if (modelOverride) {
-              await client.dispatch(targetID, {
-                type: "set_model",
-                provider: modelOverride.provider,
-                modelId: modelOverride.modelId,
-              });
-              initialModel = modelOverride;
-            }
-            if (thinkingOverride) {
-              await client.dispatch(targetID, backend
-                ? { type: "set_backend_effort", level: thinkingOverride }
-                : { type: "set_thinking_level", level: thinkingOverride });
-              initialThinking = thinkingOverride;
-            }
-            if (!backend && toolPreset !== "default") {
-              await client.dispatch(targetID, {
-                type: "set_tools",
-                toolNames: getToolNamesForPreset(toolPreset),
-              });
-            }
-          } else {
-            const created = await client.createSession({
-              cwd: newSessionCwd || forkDraft.sourceCwd || snapshot.defaultCwd,
-              ...(newSessionModel ? {
-                provider: newSessionModel.provider,
-                modelId: newSessionModel.modelId,
-              } : {}),
-              thinkingLevel: draftThinking.requested,
-              ...(backend ? { backend } : { toolNames: getToolNamesForPreset(toolPreset) }),
-              handoff: {
-                sourceSessionId: forkDraft.sourceSessionId,
-                sourceEntryId: forkDraft.sourceEntryId,
-                position: forkDraft.position,
-                ...(forkDraft.note.trim() ? { note: forkDraft.note.trim() } : {}),
-              },
-            });
-            targetID = created.sessionId;
-            pendingCleanupId = targetID;
-            initialModel = created.model;
-            initialThinking = created.thinkingLevel;
-          }
-          await dispatchInput(targetID, {
-            type: "prompt",
-            message: text,
-            ...imagePayload,
-          });
-          pendingCleanupId = null;
-          sessionID = targetID;
-          await activateCreatedSession(sessionID, { thinkingLevel: initialThinking, model: initialModel, running: true });
-          void loadSlashCommands(sessionID).catch(() => {
-            if (activeSessionRef.current === sessionID) setSlashCommands([]);
-          });
-          return;
-        }
         const created = await client.createSession({
           cwd: newSessionCwd || snapshot.defaultCwd,
           ...(newSessionModel ? {
@@ -906,15 +765,33 @@ export function useApplicationController(client: ApplicationClient): Application
           ...(backend ? { backend } : { toolNames: getToolNamesForPreset(toolPreset) }),
         });
         sessionID = created.sessionId;
-        await activateCreatedSession(sessionID, { thinkingLevel: created.thinkingLevel, model: created.model });
+        onSessionCreated?.(sessionID);
+        createdSession = true;
+        if (selection === selectionRef.current && generation === generationRef.current) {
+          activeSessionRef.current = sessionID;
+          data.select(scopeOwner, sessionID);
+          setActiveSessionId(sessionID);
+          setRuntimeState({
+            sessionId: sessionID,
+            backend: backend || undefined,
+            thinkingLevel: created.thinkingLevel,
+            model: created.model ? {
+              id: created.model.modelId,
+              provider: created.model.provider,
+            } : undefined,
+            queuedMessages: emptyQueue,
+          });
+        }
+        await refreshSnapshot();
       }
 
+      const canSteer = !backend || Boolean(runtimeState?.backendCapabilities?.steer);
       if (behavior === "steer" || behavior === "follow_up") {
         await dispatchInput(sessionID, {
           // The server may have finished since the UI observed it running.
           // Prompt owns the atomic queue-or-start boundary, as in pi's TUI.
           type: "prompt", message: text,
-          streamingBehavior: behavior === "follow_up" || backend ? "followUp" : "steer",
+          streamingBehavior: behavior === "follow_up" || !canSteer ? "followUp" : "steer",
           ...imagePayload,
         });
         return;
@@ -949,7 +826,7 @@ export function useApplicationController(client: ApplicationClient): Application
         await dispatchInput(sessionID, {
           type: "prompt",
           message: text,
-          streamingBehavior: backend ? "followUp" : "steer",
+          streamingBehavior: canSteer ? "steer" : "followUp",
         });
         return;
       }
@@ -969,9 +846,6 @@ export function useApplicationController(client: ApplicationClient): Application
         });
       }
     } catch (sendError) {
-      if (pendingCleanupId) {
-        void client.deleteSession(pendingCleanupId).catch(() => undefined);
-      }
       const locked = sessionID && data.noteWriterConflict(sessionID, sendError);
       if (selected() || (!sessionID && generation === generationRef.current)) {
         if (!busy) setBusy(false);
@@ -985,9 +859,8 @@ export function useApplicationController(client: ApplicationClient): Application
     selection,
     client,
     newSessionModel,
-    modelOverride,
-    thinkingOverride,
     backend,
+    runtimeState?.backendCapabilities?.steer,
     newSessionCwd,
     draftThinking.requested,
     handleBuiltinSlashCommand,
@@ -998,8 +871,6 @@ export function useApplicationController(client: ApplicationClient): Application
     toolPreset,
     data,
     scopeOwner,
-    applyCachedSession,
-    updatePendingFork,
   ]);
 
   const abort = useCallback(async () => {
@@ -1007,17 +878,19 @@ export function useApplicationController(client: ApplicationClient): Application
     if (!sessionID) return;
     setError("");
     try {
-      const type = runtimeState?.isBashRunning
-        ? "abort_bash"
-        : runtimeState?.isCompacting
-          ? "abort_compaction"
-          : "abort";
+      const type = backend
+        ? "abort"
+        : runtimeState?.isBashRunning
+          ? "abort_bash"
+          : runtimeState?.isCompacting
+            ? "abort_compaction"
+            : "abort";
       await client.dispatch(sessionID, { type });
     } catch (abortError) {
       setError(errorMessage(abortError));
       throw abortError;
     }
-  }, [client, runtimeState?.isBashRunning, runtimeState?.isCompacting]);
+  }, [backend, client, runtimeState?.isBashRunning, runtimeState?.isCompacting]);
 
   const clearQueue = useCallback(async () => {
     const sessionID = activeSessionRef.current;
@@ -1193,96 +1066,26 @@ export function useApplicationController(client: ApplicationClient): Application
   }, [client, data]);
 
   const forkAt = useCallback(async (entryId: string, position: "at" | "before") => {
-    const sourceSessionId = activeSessionRef.current;
-    if (!sourceSessionId || !entryId) return;
-    const entryIds = sessionView?.context.entryIds ?? [];
-    const index = entryIds.lastIndexOf(entryId);
-    if (position === "before" && index === 0) {
-      setError("该消息之前没有可分支的历史");
-      return;
-    }
-    const previewMessages = index >= 0 ? messages.slice(0, position === "before" ? index : index + 1) : [];
-    const sourceBackend = runtimeState?.backend ?? sessionView?.info.backend ?? "";
-    const sourceCwd = sessionView?.info.cwd || runtimeState?.cwd || newSessionCwd || snapshot?.defaultCwd || "";
-    const rawTitle = sessionView?.info.name?.trim() || sessionView?.info.firstMessage?.trim() || "";
-    const sourceTitle = rawTitle && rawTitle !== "(no messages)" ? rawTitle : sourceSessionId;
-    const lastEntryId = sessionView?.leafId || entryIds[entryIds.length - 1] || "";
-    const branchSupported = !sourceBackend
-      || (Boolean(runtimeState?.backendCapabilities?.fork) && position === "at" && Boolean(lastEntryId) && entryId === lastEntryId);
-    const initialModel = runtimeState?.model
-      ? { provider: runtimeState.model.provider, modelId: runtimeState.model.id }
-      : sessionView?.context.model ?? null;
-    const initialThinking = runtimeState?.thinkingLevel ?? sessionView?.context.thinkingLevel ?? "";
-    const initialBackendModels = sourceBackend && runtimeState?.backendModels ? runtimeState.backendModels : [];
-
-    selectionRef.current += 1;
-    activeSessionRef.current = null;
-    data.select(scopeOwner, null);
-    setActiveSessionId(null);
-    setHistoryWindow(null);
-    setSessionLoading(false);
-    setSessionRefreshing(false);
-    setSessionView(null);
-    setRuntimeState(null);
-    setSlashCommands([]);
-    setSlashCommandsLoading(false);
-    setSessionStats(null);
-    sessionStatsOpenRef.current = false;
-    setSessionStatsOpen(false);
-    setDraftBackend(sourceBackend);
-    setSuggestions(initialBackendModels);
-    setNewSessionCwd(sourceCwd);
-    setModelOverride(initialModel);
-    setThinkingOverride(initialThinking && initialThinking !== "off" ? initialThinking : "");
-    setMessages(previewMessages);
-    setStreamingMessage(null);
-    setToolProgress([]);
-    activeGenerationTimingRef.current = null;
-    setLatestGenerationSpeed(null);
-    setBusy(false);
+    const sessionID = activeSessionRef.current;
+    if (!sessionID || !entryId) return;
     setError("");
-    updatePendingFork({
-      mode: branchSupported ? "branch" : "handoff",
-      explicitHandoff: false,
-      branchSupported,
-      sourceSessionId,
-      sourceTitle,
-      sourceBackend,
-      sourceCwd,
-      sourceEntryId: entryId,
-      position,
-      note: "",
-    });
-    if (sourceCwd) {
-      void loadModels(sourceCwd).catch(() => undefined);
+    try {
+      const result = await client.dispatch<{
+        cancelled?: boolean;
+        newSessionId?: string;
+      }>(sessionID, {
+        type: "fork",
+        entryId,
+        position,
+      });
+      if (!result?.newSessionId || result.cancelled) return;
+      await refreshSnapshot();
+      await selectSession(result.newSessionId);
+    } catch (forkError) {
+      setError(errorMessage(forkError));
+      throw forkError;
     }
-  }, [data, loadModels, messages, newSessionCwd, runtimeState, scopeOwner, sessionView, snapshot?.defaultCwd, updatePendingFork]);
-
-  const setPendingForkMode = useCallback((mode: "branch" | "handoff") => {
-    const currentFork = pendingForkRef.current;
-    if (!currentFork) return;
-    if (mode === "branch") {
-      if (!currentFork.branchSupported || draftBackend !== currentFork.sourceBackend) return;
-      setNewSessionCwd(currentFork.sourceCwd);
-      updatePendingFork({ ...currentFork, mode: "branch", explicitHandoff: false });
-      return;
-    }
-    updatePendingFork({ ...currentFork, mode: "handoff", explicitHandoff: true });
-  }, [draftBackend, updatePendingFork]);
-
-  const setPendingForkNote = useCallback((note: string) => {
-    updatePendingFork((current) => (current ? { ...current, note } : null));
-  }, [updatePendingFork]);
-
-  const cancelPendingFork = useCallback(() => {
-    const sourceSessionId = pendingForkRef.current?.sourceSessionId;
-    updatePendingFork(null);
-    if (sourceSessionId) {
-      void selectSession(sourceSessionId);
-      return;
-    }
-    beginNewSession();
-  }, [beginNewSession, selectSession, updatePendingFork]);
+  }, [client, refreshSnapshot, selectSession]);
 
   const fork = useCallback((entryId: string) => forkAt(entryId, "at"), [forkAt]);
   const forkBefore = useCallback((entryId: string) => forkAt(entryId, "before"), [forkAt]);
@@ -1480,10 +1283,6 @@ export function useApplicationController(client: ApplicationClient): Application
     copyLastAssistant,
     fork,
     forkBefore,
-    pendingFork,
-    setPendingForkMode,
-    setPendingForkNote,
-    cancelPendingFork,
     editAndResend,
     clone,
     navigateTree,

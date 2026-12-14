@@ -280,15 +280,6 @@ Guidelines:
 	return prompt + "\nCurrent working directory: " + promptCWD
 }
 
-// ExternalHandoffPrompt describes the source session slice passed into a newly
-// created external ACP session created through handoff fork.
-type ExternalHandoffPrompt struct {
-	SourceSessionID string
-	SourceBackend   string
-	CutoffEntryID   string
-	Note            string
-}
-
 // BuildExternalSystemPromptOptions describes host awareness appended to an
 // external ACP agent without assuming native pi-go tools or JSONL persistence.
 type BuildExternalSystemPromptOptions struct {
@@ -301,7 +292,6 @@ type BuildExternalSystemPromptOptions struct {
 	DocsPath           string
 	AppendSystemPrompt string
 	HasLiveEndpoint    bool
-	Handoff            *ExternalHandoffPrompt
 }
 
 // BuildExternalSystemPrompt constructs concise append-only instructions so an
@@ -347,37 +337,6 @@ func BuildExternalSystemPrompt(options BuildExternalSystemPromptOptions) string 
 	if extra := strings.TrimSpace(options.AppendSystemPrompt); extra != "" {
 		out.WriteString("\n\n")
 		out.WriteString(extra)
-	}
-	if h := options.Handoff; h != nil && strings.TrimSpace(h.SourceSessionID) != "" {
-		out.WriteString("\n\n<pi_handoff>\n")
-		out.WriteString(FormatHandoffReference(h.SourceSessionID, h.SourceBackend, h.CutoffEntryID, h.Note))
-		out.WriteString("\n</pi_handoff>")
-	}
-	return out.String()
-}
-
-// FormatHandoffReference formats the concise source-session reference used for
-// cross-backend handoff forks so the new session can inspect history on demand.
-func FormatHandoffReference(sourceSessionID, sourceBackend, cutoffEntryID, note string) string {
-	var out strings.Builder
-	if sourceBackend != "" {
-		fmt.Fprintf(&out, "This session continues via handoff from pi-go session %s (backend: %s).", sourceSessionID, sourceBackend)
-	} else {
-		fmt.Fprintf(&out, "This session continues via handoff from native pi-go session %s.", sourceSessionID)
-	}
-	if cutoffEntryID != "" {
-		fmt.Fprintf(&out, " Only history up to and including entry %s is in scope.", cutoffEntryID)
-	}
-	cmd := fmt.Sprintf(`"$PI_EXECUTABLE" session --id %s history read --view dialogue`, sourceSessionID)
-	searchCmd := fmt.Sprintf(`"$PI_EXECUTABLE" session --id %s history search '<query>'`, sourceSessionID)
-	if cutoffEntryID != "" {
-		cmd += " --to " + cutoffEntryID
-		searchCmd += " --to " + cutoffEntryID
-	}
-	out.WriteString("\nThe source conversation was left untouched and is not pre-inlined here. When prior context is needed to answer the user, inspect it on demand using your shell:")
-	fmt.Fprintf(&out, "\n- %s\n- %s\n(Add `--view raw` to inspect tool calls, results, or thinking blocks.)", cmd, searchCmd)
-	if trimmed := strings.TrimSpace(note); trimmed != "" {
-		fmt.Fprintf(&out, "\n\nHandoff note from user:\n%s", trimmed)
 	}
 	return out.String()
 }

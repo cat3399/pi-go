@@ -40,6 +40,11 @@ type Response struct {
 	Err    error
 }
 
+type pendingRequest struct {
+	ch   chan Response
+	hook func(Response)
+}
+
 type Connection struct {
 	cmd     *exec.Cmd
 	in      io.WriteCloser
@@ -47,7 +52,7 @@ type Connection struct {
 	writeMu sync.Mutex
 	mu      sync.Mutex
 	next    uint64
-	pending map[uint64]chan Response
+	pending map[uint64]pendingRequest
 	err     error
 	done    chan struct{}
 	stop    sync.Once
@@ -88,13 +93,21 @@ func ConnectWithOptions(ctx context.Context, program Program, cwd string, opts C
 	if err = cmd.Start(); err != nil {
 		return nil, hello, err
 	}
-	c := &Connection{cmd: cmd, in: in, out: out, pending: make(map[uint64]chan Response), done: make(chan struct{}), update: update}
+	c := &Connection{cmd: cmd, in: in, out: out, pending: make(map[uint64]pendingRequest), done: make(chan struct{}), update: update}
 	go c.read()
 	version := opts.ClientVersion
 	if version == "" {
 		version = "1"
 	}
-	err = c.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "pi-go", "version": version}, "clientCapabilities": map[string]any{}}, &hello)
+	err = c.Call(ctx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientInfo":      map[string]string{"name": "pi-go", "version": version},
+		"clientCapabilities": map[string]any{
+			"session": map[string]any{
+				"compaction": map[string]any{},
+			},
+		},
+	}, &hello)
 	if err == nil && hello.ProtocolVersion != 1 {
 		err = fmt.Errorf("unsupported ACP protocol version %d", hello.ProtocolVersion)
 	}
@@ -115,6 +128,10 @@ func (c *Connection) write(value any) error {
 }
 
 func (c *Connection) Request(method string, params any) (<-chan Response, error) {
+	return c.requestWithHook(method, params, nil)
+}
+
+func (c *Connection) requestWithHook(method string, params any, hook func(Response)) (<-chan Response, error) {
 	c.mu.Lock()
 	if c.err != nil {
 		err := c.err
@@ -124,7 +141,7 @@ func (c *Connection) Request(method string, params any) (<-chan Response, error)
 	c.next++
 	id := c.next
 	ch := make(chan Response, 1)
-	c.pending[id] = ch
+	c.pending[id] = pendingRequest{ch: ch, hook: hook}
 	c.mu.Unlock()
 	if err := c.write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params, "id": id}); err != nil {
 		c.Kill()
@@ -156,6 +173,55 @@ func (c *Connection) Call(ctx context.Context, method string, params, result any
 	}
 }
 
+type SteerResult struct {
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason"`
+}
+
+// Steer sends the ACP _session/steering extension request without killing the
+// underlying connection if ctx is canceled, because an active turn is in flight.
+// If onResponse is non-nil, it runs synchronously on the reader loop in strict
+// wire order before any subsequent session/update notifications or responses.
+func (c *Connection) Steer(ctx context.Context, sessionID string, prompt []any, onResponse func(SteerResult, error)) (SteerResult, error) {
+	var res SteerResult
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
+	parse := func(r Response) (SteerResult, error) {
+		var parsed SteerResult
+		if r.Err != nil {
+			return parsed, r.Err
+		}
+		if err := json.Unmarshal(r.Result, &parsed); err != nil {
+			return parsed, err
+		}
+		return parsed, nil
+	}
+	var hook func(Response)
+	if onResponse != nil {
+		hook = func(r Response) {
+			parsed, err := parse(r)
+			onResponse(parsed, err)
+		}
+	}
+	ch, err := c.requestWithHook("_session/steering", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    prompt,
+		"_meta": map[string]any{
+			"steering": map[string]any{"idleBehavior": "promptRequired"},
+		},
+	}, hook)
+	if err != nil {
+		return res, err
+	}
+	select {
+	case r := <-ch:
+		return parse(r)
+	case <-ctx.Done():
+		return res, context.Cause(ctx)
+	}
+}
+
 func (c *Connection) Cancel(id string) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]string{"sessionId": id}})
 }
@@ -177,11 +243,16 @@ func (c *Connection) read() {
 	}
 	c.mu.Lock()
 	c.err = fmt.Errorf("外部 Agent 连接中断: %w", err)
-	for id, wait := range c.pending {
-		wait <- Response{Err: c.err}
-		delete(c.pending, id)
-	}
+	pending := c.pending
+	c.pending = make(map[uint64]pendingRequest)
 	c.mu.Unlock()
+	for _, req := range pending {
+		r := Response{Err: c.err}
+		if req.hook != nil {
+			req.hook(r)
+		}
+		req.ch <- r
+	}
 	c.Kill()
 	_ = c.cmd.Wait()
 	close(c.done)
@@ -246,16 +317,22 @@ func (c *Connection) receive(line []byte) error {
 		return err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ch, ok := c.pending[id]; ok {
+	req, ok := c.pending[id]
+	if ok {
+		delete(c.pending, id)
+	}
+	c.mu.Unlock()
+	if ok {
 		r := Response{Result: m.Result}
 		if m.Error != nil {
 			r.Err = m.Error
 		} else if m.Result == nil {
 			r.Err = errors.New("missing ACP result")
 		}
-		ch <- r
-		delete(c.pending, id)
+		if req.hook != nil {
+			req.hook(r)
+		}
+		req.ch <- r
 	}
 	return nil
 }

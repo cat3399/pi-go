@@ -198,7 +198,6 @@ func (s *Service) ProbeBackend(ctx context.Context, id, login string) (BackendPr
 type backendBinding struct {
 	Info                   SessionInfo
 	RemoteID, Model, Level string
-	Handoff                *resolvedHandoff `json:"Handoff,omitempty"`
 	Revision               uint64
 	Renamed                bool
 }

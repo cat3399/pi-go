@@ -94,3 +94,132 @@ func TestCapabilitiesSystemPromptAndEnv(t *testing.T) {
 		t.Fatalf("unexpected merged env: %v", env)
 	}
 }
+
+func TestSteerModeAndCapabilities(t *testing.T) {
+	oc := Adapter{ID: "opencode"}
+	ag := Adapter{ID: "antigravity"}
+
+	var ocSteer Hello
+	if err := json.Unmarshal([]byte(`{
+		"protocolVersion": 1,
+		"agentInfo": {"name": "OpenCode", "version": "2.4.2"},
+		"agentCapabilities": {"loadSession": true},
+		"_meta": {"steering": {"supported": true}}
+	}`), &ocSteer); err != nil {
+		t.Fatal(err)
+	}
+	if mode := oc.SteerMode(ocSteer); mode != SteerMethod {
+		t.Fatalf("opencode steer mode = %q, want %q", mode, SteerMethod)
+	}
+	if !oc.Capabilities(ocSteer).Steer {
+		t.Fatal("expected opencode Steer capability true")
+	}
+
+	var capMetaSteer Hello
+	if err := json.Unmarshal([]byte(`{
+		"protocolVersion": 1,
+		"agentCapabilities": {"loadSession": true, "_meta": {"steering": {"supported": true}}}
+	}`), &capMetaSteer); err != nil {
+		t.Fatal(err)
+	}
+	if mode := oc.SteerMode(capMetaSteer); mode != SteerMethod {
+		t.Fatalf("agentCapabilities._meta steer mode = %q, want %q", mode, SteerMethod)
+	}
+
+	var ocNoSteer Hello
+	if err := json.Unmarshal([]byte(`{
+		"protocolVersion": 1,
+		"agentInfo": {"name": "OpenCode", "version": "2.0.0"},
+		"agentCapabilities": {"loadSession": true}
+	}`), &ocNoSteer); err != nil {
+		t.Fatal(err)
+	}
+	if mode := oc.SteerMode(ocNoSteer); mode != SteerNone || oc.Capabilities(ocNoSteer).Steer {
+		t.Fatalf("expected no steer without _meta, got mode=%q caps=%+v", mode, oc.Capabilities(ocNoSteer))
+	}
+
+	for _, tc := range []struct {
+		version string
+		want    SteerMode
+	}{
+		{"1.5.29", SteerPrompt},
+		{"1.5.0", SteerPrompt},
+		{"v1.6.0-beta.1", SteerPrompt},
+		{"2.0.0", SteerPrompt},
+		{"1.4.9", SteerNone},
+		{"0.9.0", SteerNone},
+		{"", SteerNone},
+		{"dev", SteerNone},
+	} {
+		var h Hello
+		h.ProtocolVersion = 1
+		h.AgentInfo.Version = tc.version
+		if got := ag.SteerMode(h); got != tc.want {
+			t.Fatalf("antigravity version %q: SteerMode = %q, want %q", tc.version, got, tc.want)
+		}
+		if got := ag.Capabilities(h).Steer; got != (tc.want != SteerNone) {
+			t.Fatalf("antigravity version %q: Capabilities.Steer = %v, want %v", tc.version, got, tc.want != SteerNone)
+		}
+	}
+
+	// Protocol _session/steering takes precedence over prompt-based steer if advertised.
+	var agMetaSteer Hello
+	if err := json.Unmarshal([]byte(`{
+		"protocolVersion": 1,
+		"agentInfo": {"name": "antigravity", "version": "1.5.29"},
+		"_meta": {"steering": {"supported": true}}
+	}`), &agMetaSteer); err != nil {
+		t.Fatal(err)
+	}
+	if got := ag.SteerMode(agMetaSteer); got != SteerMethod {
+		t.Fatalf("antigravity with _meta.steering: got %q, want %q", got, SteerMethod)
+	}
+}
+
+func TestOpenCodeCompactionMetaDecoding(t *testing.T) {
+	var u Update
+	if err := json.Unmarshal([]byte(`{
+		"sessionUpdate": "session_info_update",
+		"_meta": {
+			"opencode/compaction": {
+				"status": "completed",
+				"messageId": "msg_123",
+				"reason": "manual",
+				"tokensBefore": 128000
+			}
+		}
+	}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	meta, ok := u.OpenCodeCompaction()
+	if !ok || meta.Status != "completed" || meta.MessageID != "msg_123" || meta.Reason != "manual" || meta.TokensBefore != 128000 {
+		t.Fatalf("unexpected OpenCodeCompaction: %+v ok=%v", meta, ok)
+	}
+
+	var plain Update
+	if err := json.Unmarshal([]byte(`{"sessionUpdate": "session_info_update", "title": "Hello"}`), &plain); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plain.OpenCodeCompaction(); ok {
+		t.Fatal("expected false without opencode/compaction meta")
+	}
+
+	var stdCompaction Update
+	if err := json.Unmarshal([]byte(`{
+		"sessionUpdate": "compaction_update",
+		"compactionId": "msg_cmp_1",
+		"status": "completed",
+		"summary": [{"type": "text", "text": "## Objective\nDone."}]
+	}`), &stdCompaction); err != nil {
+		t.Fatal(err)
+	}
+	if got := DecodeTextContent(stdCompaction.Summary); got != "## Objective\nDone." {
+		t.Fatalf("DecodeTextContent array = %q", got)
+	}
+	if got := DecodeTextContent(json.RawMessage(`"plain text"`)); got != "plain text" {
+		t.Fatalf("DecodeTextContent string = %q", got)
+	}
+	if got := DecodeTextContent(json.RawMessage(`{"type":"text","text":"single block"}`)); got != "single block" {
+		t.Fatalf("DecodeTextContent single = %q", got)
+	}
+}

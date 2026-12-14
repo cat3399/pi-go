@@ -1,5 +1,5 @@
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Folder, GitBranch, LoaderCircle, PanelLeft, Settings, SquareTerminal, X } from "lucide-react";
+import { Folder, LoaderCircle, PanelLeft, Settings, SquareTerminal } from "lucide-react";
 import type { ApplicationClient, ImageAttachment, TranslationSettingsView, TranslationTranslateRequest } from "../contracts";
 import { HTTPApplicationClient, normalizeRemoteEndpoint } from "../http-client";
 import { readRemoteConnections, writeRemoteConnections, type RemoteConnection, type RemoteConnections } from "../remote-connections";
@@ -9,7 +9,6 @@ import {
   type StreamingInputBehavior,
 } from "../streaming-input-behavior";
 import { AuthGate } from "./AuthGate";
-import { BackendIcon } from "../primitives/BackendIcon";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { DirectoryPicker } from "./DirectoryPicker";
@@ -166,9 +165,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     if (navigation && controller.status === "ready" && !navigationApplying.current) navigation.write(controller.activeSessionId, client.endpoint);
   }, [client, navigation, navigationRevision, controller.activeSessionId, controller.status]);
   const drafts = useMemo(() => composerDraftsFor(client, controller.snapshot?.agentDir ?? ""), [client, controller.snapshot?.agentDir]);
-  const draftKey = controller.pendingFork
-    ? `fork:${controller.pendingFork.sourceSessionId}:${controller.pendingFork.sourceEntryId}:${controller.pendingFork.position}`
-    : composerDraftKey(controller.activeSessionId, controller.workingDirectory || controller.snapshot?.defaultCwd || "");
+  const draftKey = composerDraftKey(controller.activeSessionId, controller.workingDirectory || controller.snapshot?.defaultCwd || "");
   const draft = useMemo(() => drafts.open(draftKey), [drafts, draftKey]);
   useBackNavigation(mobile && sidebarOpen, () => setSidebarOpen(false), 10);
   const sidebar = useResizableSidebar();
@@ -206,10 +203,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
 
   const sessions = controller.snapshot?.sessions ?? [];
   const title = useMemo(
-    () => (controller.pendingFork
-      ? (controller.pendingFork.mode === "branch" ? "新分支" : "交接新会话")
-      : activeTitle(controller.activeSessionId, sessions)),
-    [controller.activeSessionId, controller.pendingFork, sessions],
+    () => activeTitle(controller.activeSessionId, sessions),
+    [controller.activeSessionId, sessions],
   );
   const latestUsageInfo = controller.latestUsageInfo;
   const latestUsage = latestUsageInfo?.usage ?? null;
@@ -217,7 +212,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     && latestUsageInfo.responseKey === controller.latestGenerationSpeed?.responseKey
     ? controller.latestGenerationSpeed.tokensPerSecond
     : null;
-  const empty = controller.messages.length === 0 && !controller.streamingMessage && !controller.pendingFork;
+  const empty = controller.messages.length === 0 && !controller.streamingMessage;
+  const externalForkLeaf = controller.backend
+    ? (controller.runtimeState?.backendCapabilities?.fork ? (controller.sessionView?.leafId ?? null) : null)
+    : undefined;
   const mobileGesturesAvailable = mobile
     && controller.status === "ready"
     && !settingsOpen
@@ -376,9 +374,11 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         await controller.abort();
         return;
       case "clear-queue":
-      case "dequeue":
-        await controller.clearQueue();
+      case "dequeue": {
+        const recalled = await controller.clearQueue();
+        if (recalled.length > 0) composerRef.current?.setDraft(recalled.join("\n\n"));
         return;
+      }
       case "stats":
       case "session":
         await controller.openSessionStats();
@@ -591,27 +591,28 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               <LoaderCircle size={20} />
               <span>正在加载会话…</span>
             </div>
-          ) : !empty && (controller.activeSessionId || controller.pendingFork) ? (
+          ) : !empty && controller.activeSessionId ? (
             <MessageList
               cwd={controller.workingDirectory}
               onPreviewFile={openFile}
               imageCache={controller.imageCache}
               data={controller.data}
-              historyWindow={controller.activeSessionId ? controller.historyWindow : null}
-              toolProgress={controller.activeSessionId ? controller.toolProgress : []}
+              historyWindow={controller.historyWindow}
+              toolProgress={controller.toolProgress}
               onLoadHistory={controller.loadHistory}
-              sessionId={controller.activeSessionId ?? controller.pendingFork!.sourceSessionId}
+              sessionId={controller.activeSessionId}
               messages={controller.messages}
               pendingMessages={controller.pendingMessages}
-              entryIds={controller.activeSessionId ? (controller.sessionView?.context.entryIds ?? []) : []}
+              entryIds={controller.sessionView?.context.entryIds ?? []}
               streamingMessage={controller.streamingMessage}
               busy={controller.busy && controller.historyWindow?.following !== false}
               compacting={Boolean(controller.runtimeState?.isCompacting)}
               mobile={mobile}
               anchorsEnabled={!mobile || anchorGesturesEnabled}
-              onFork={readOnly || !controller.activeSessionId ? undefined : controller.fork}
-              onEdit={readOnly || !controller.activeSessionId || controller.backend ? undefined : controller.editAndResend}
-              onOpenTerminal={readOnly || !controller.activeSessionId || controller.backend ? undefined : openTerminal}
+              onFork={readOnly || (Boolean(controller.backend) && !externalForkLeaf) ? undefined : controller.fork}
+              forkableEntryId={externalForkLeaf}
+              onEdit={readOnly || controller.backend ? undefined : controller.editAndResend}
+              onOpenTerminal={readOnly || controller.backend ? undefined : openTerminal}
               translationSettings={translationSettings}
               onTranslateThinking={translateThinking}
             />
@@ -639,53 +640,11 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               latestTokensPerSecond={controller.backend ? null : latestTokensPerSecond}
               sessionStats={controller.sessionStats}
               busy={controller.busy}
+              canSteer={!controller.backend || Boolean(controller.runtimeState?.backendCapabilities?.steer)}
               streamingInputBehavior={streamingInputBehavior}
               sessions={sessions}
               projects={controller.snapshot?.projects ?? []}
               workingDirectory={controller.workingDirectory}
-              projectDisabled={Boolean(controller.pendingFork && controller.pendingFork.mode === "branch" && controller.backend === controller.pendingFork.sourceBackend)}
-              banner={controller.pendingFork ? (
-                <div className="pi-fork-banner" role="status">
-                  <div className="pi-fork-banner-row">
-                    <GitBranch size={13} aria-hidden="true" />
-                    {controller.pendingFork.sourceBackend && (
-                      <BackendIcon backend={controller.pendingFork.sourceBackend} size={12} className="pi-fork-backend-icon" />
-                    )}
-                    <span className="pi-fork-banner-text">
-                      {controller.pendingFork.mode === "branch"
-                        ? `从「${controller.pendingFork.sourceTitle}」分支继续 · 发送首条消息后创建`
-                        : `交接「${controller.pendingFork.sourceTitle}」上文 · 发送首条消息后创建（按需读取历史，不改动原对话）`}
-                    </span>
-                    {controller.pendingFork.branchSupported && controller.backend === controller.pendingFork.sourceBackend && (
-                      <button
-                        type="button"
-                        className="pi-fork-banner-toggle"
-                        onClick={() => controller.setPendingForkMode(controller.pendingFork?.mode === "branch" ? "handoff" : "branch")}
-                      >
-                        {controller.pendingFork.mode === "branch" ? "改为交接" : "改回分支"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="pi-fork-banner-close"
-                      aria-label="取消分支"
-                      onClick={controller.cancelPendingFork}
-                    >
-                      <X size={13} />
-                    </button>
-                  </div>
-                  {controller.pendingFork.mode === "handoff" && (
-                    <input
-                      type="text"
-                      className="pi-fork-banner-note"
-                      value={controller.pendingFork.note}
-                      placeholder="交接备注（可选）"
-                      aria-label="交接备注"
-                      onChange={(event) => controller.setPendingForkNote(event.target.value)}
-                    />
-                  )}
-                </div>
-              ) : undefined}
               toolPreset={controller.toolPreset}
               slashCommands={controller.slashCommands}
               onSend={(text, behavior, images) => send(text, behavior, images, (sessionId) => drafts.move(draftKey, composerDraftKey(sessionId, "")))}

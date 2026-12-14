@@ -13,16 +13,17 @@ import (
 // algorithms. Bodies remain in the authoritative JSONL. This is never attached
 // to a mutable Session/Runtime or returned across the public Entry boundary.
 type readEntryRecord struct {
-	source   *ReadIndex
-	offset   int64
-	length   int
-	preview  string
-	token    string
-	visible  bool
-	finished bool
-	finish   llm.FinishReason
-	process  bool
-	usage    *AssistantUsage
+	source     *ReadIndex
+	offset     int64
+	length     int
+	preview    string
+	token      string
+	visible    bool
+	compaction bool
+	finished   bool
+	finish     llm.FinishReason
+	process    bool
+	usage      *AssistantUsage
 }
 
 func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
@@ -31,8 +32,8 @@ func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
 	record := &readEntryRecord{
 		source: r, offset: offset, length: len(entry.raw),
 		preview: entryPreview(entry), token: entryContentToken(entry),
-		visible: visibleRunEntry(entry), process: assistantProcessPrefix(entry),
-		usage: entryAssistantUsage(entry),
+		visible: visibleRunEntry(entry), compaction: isCompactionResultEntry(entry),
+		process: assistantProcessPrefix(entry), usage: entryAssistantUsage(entry),
 	}
 	if message, ok := entry.message.(interface{ FinishReason() llm.FinishReason }); ok {
 		record.finished, record.finish = true, message.FinishReason()

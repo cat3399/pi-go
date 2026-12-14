@@ -125,3 +125,157 @@ INSERT INTO gen_metadata VALUES(0,x'%x'),(1,x'%x');`, u, parseAGY(tool).bytes(5)
 		t.Fatal("DB was writable")
 	}
 }
+
+func TestAntigravityCompactionsDBAndTranscript(t *testing.T) {
+	cli, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("SQLite CLI unavailable")
+	}
+	id := "11111111-2222-3333-4444-555555555555"
+	gemini := t.TempDir()
+	appDir := filepath.Join(gemini, "antigravity-test")
+	if err := os.MkdirAll(filepath.Join(appDir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logDir := filepath.Join(appDir, "brain", id, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var p agyProto
+	makeUser := func(status uint64, sec uint64, text string) agyProto {
+		md := p.b(1, p.n(1, sec).n(2, 0)).b(20, p.s(4, id))
+		msg := p.n(1, 14).n(4, status).b(5, md)
+		if text != "" {
+			msg = msg.b(19, p.s(2, text))
+		}
+		return msg
+	}
+	makeCheckpoint := func(status, createdSec, completedSec, inputTok, cacheReadTok uint64, summary string) agyProto {
+		md := p.b(1, p.n(1, createdSec).n(2, 0)).
+			b(8, p.n(1, completedSec).n(2, 0)).
+			b(9, p.n(2, inputTok).n(3, 500).n(5, cacheReadTok)).
+			b(20, p.s(4, id))
+		msg := p.n(1, 23).n(4, status).b(5, md)
+		if summary != "" {
+			msg = msg.b(30, p.s(5, summary))
+		}
+		return msg
+	}
+
+	// Step 0: cleared user; Step 1: cleared manual /compact; Step 2: cleared checkpoint;
+	// Step 5: active auto user; Step 6: active auto checkpoint;
+	// Step 10: active manual "/compact "; Step 11: active manual checkpoint.
+	u0 := makeUser(5, 1700000000, "")
+	u1 := makeUser(5, 1700000100, "")
+	cp2 := makeCheckpoint(5, 1700000101, 1700000120, 2000, 500000, "")
+	u5 := makeUser(3, 1700000200, "build the feature")
+	cp6 := makeCheckpoint(3, 1700000250, 1700000270, 5000, 510000, "<summary>\n## Auto Summary\nKept active work.\n</summary>")
+	u10 := makeUser(3, 1700000300, "/compact ")
+	cp11 := makeCheckpoint(3, 1700000301, 1700000315, 8000, 300000, "<summary>\n## Manual Summary\nCompacted on demand.\n</summary>")
+
+	dbPath := filepath.Join(appDir, "conversations", id+".db")
+	stmt := fmt.Sprintf(`CREATE TABLE steps(idx,step_type,status,metadata,step_payload);
+INSERT INTO steps VALUES
+ (0,14,5,null,x'%x'),
+ (1,14,5,null,x'%x'),
+ (2,23,5,null,x'%x'),
+ (5,14,3,null,x'%x'),
+ (6,23,3,null,x'%x'),
+ (10,14,3,null,x'%x'),
+ (11,23,3,null,x'%x');`, u0, u1, cp2, u5, cp6, u10, cp11)
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath, stmt).Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	transcript := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T05:00:00Z","content":"<USER_REQUEST>\ninitial prompt\n</USER_REQUEST>"}`,
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T05:01:40Z","content":"<USER_REQUEST>\n/compact \n</USER_REQUEST>"}`,
+		`{"step_index":2,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T05:01:41Z","input_tokens":2000,"cache_read_tokens":500000,"content":"# Resuming from a compaction\n\n<summary>\n## Cleared Manual Summary\nRecovered from transcript.\n</summary>\n\n# Conversation Logs"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-12-11T05:02:00Z","content":"ignored noise"}`,
+		`{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T05:03:20Z","content":"<USER_REQUEST>\nbuild the feature\n</USER_REQUEST>"}`,
+		`{"step_index":6,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T05:04:10Z","input_tokens":5000,"cache_read_tokens":510000,"content":"<summary>\n## Auto Summary\nKept active work.\n</summary>"}`,
+		`{"step_index":10,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T05:05:00Z","content":"<USER_REQUEST>\n/compact \n</USER_REQUEST>"}`,
+		`{"step_index":11,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T05:05:01Z","input_tokens":8000,"cache_read_tokens":300000,"content":"<summary>\n## Manual Summary\nCompacted on demand.\n</summary>"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript_full.jsonl"), []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ls := Adapter{ID: "antigravity"}.LocalSession(Program{Args: []string{"acp", "--gemini-dir", gemini, "--app-data-dir", appDir}}, "", id)
+	recs := ls.Compactions(t.Context())
+	if len(recs) != 3 {
+		t.Fatalf("compactions len = %d, want 3: %+v", len(recs), recs)
+	}
+	// Cleared checkpoint 2: enriched with transcript summary, manual flag, and anchors while preserving DB CompletedAt.
+	if recs[0].ID != "step-2" || !recs[0].Manual || recs[0].TokensBefore != 502000 ||
+		recs[0].Summary != "## Cleared Manual Summary\nRecovered from transcript." ||
+		recs[0].CompletedAt.Unix() != 1700000120 ||
+		recs[0].AnchorUserHash != HashNormalizedUserText("/compact") ||
+		recs[0].NextUserHash != HashNormalizedUserText("build the feature") {
+		t.Fatalf("unexpected cleared checkpoint[0]: %+v", recs[0])
+	}
+	// Active auto checkpoint 6.
+	if recs[1].ID != "step-6" || recs[1].Manual || recs[1].TokensBefore != 515000 ||
+		recs[1].Summary != "## Auto Summary\nKept active work." ||
+		recs[1].AnchorUserHash != HashNormalizedUserText("build the feature") ||
+		recs[1].NextUserHash != HashNormalizedUserText("/compact") {
+		t.Fatalf("unexpected auto checkpoint[1]: %+v", recs[1])
+	}
+	// Active trailing manual checkpoint 11.
+	if recs[2].ID != "step-11" || !recs[2].Manual || recs[2].TokensBefore != 308000 ||
+		recs[2].Summary != "## Manual Summary\nCompacted on demand." ||
+		recs[2].NextUserStep != -1 {
+		t.Fatalf("unexpected manual checkpoint[2]: %+v", recs[2])
+	}
+
+	// Transcript-only fallback when DB does not exist.
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	fallback := ls.Compactions(t.Context())
+	if len(fallback) != 3 || fallback[0].Summary != recs[0].Summary || fallback[2].TokensBefore != 308000 {
+		t.Fatalf("unexpected transcript fallback: %+v", fallback)
+	}
+}
+
+// Optional read-only smoke test against a real local Antigravity conversation.
+// Set PI_TEST_AGY_CONVERSATION_ID (and optionally PI_TEST_AGY_APP_DATA_DIR).
+func TestAntigravityCompactionsRealConversationReadOnly(t *testing.T) {
+	id := os.Getenv("PI_TEST_AGY_CONVERSATION_ID")
+	if id == "" {
+		t.Skip("set PI_TEST_AGY_CONVERSATION_ID to run read-only check against a local conversation")
+	}
+	args := []string{"acp"}
+	if appDir := os.Getenv("PI_TEST_AGY_APP_DATA_DIR"); appDir != "" {
+		args = append(args, "--app-data-dir", appDir)
+	}
+	ls := Adapter{ID: "antigravity"}.LocalSession(Program{Args: args}, "", id)
+	if ls.Compactions == nil {
+		t.Fatalf("LocalSession.Compactions is nil for %q", id)
+	}
+	start := time.Now()
+	recs := ls.Compactions(t.Context())
+	elapsed := time.Since(start)
+	t.Logf("read %d compaction checkpoints from %s in %v", len(recs), id, elapsed)
+	if len(recs) == 0 {
+		t.Fatalf("expected at least 1 compaction checkpoint in %s", id)
+	}
+	for i, r := range recs {
+		head := r.Summary
+		if len(head) > 80 {
+			head = head[:80]
+		}
+		t.Logf("[%d] id=%s step=%d manual=%v tokensBefore=%d created=%s completed=%s anchorStep=%d anchorHash=%.8s nextStep=%d nextHash=%.8s summaryLen=%d head=%q",
+			i, r.ID, r.StepIndex, r.Manual, r.TokensBefore,
+			r.CreatedAt.Format(time.RFC3339), r.CompletedAt.Format(time.RFC3339),
+			r.AnchorUserStep, r.AnchorUserHash, r.NextUserStep, r.NextUserHash,
+			len(r.Summary), head)
+		if r.Summary == "" {
+			t.Errorf("checkpoint[%d] (%s) has empty summary", i, r.ID)
+		}
+		if r.TokensBefore == 0 {
+			t.Errorf("checkpoint[%d] (%s) has zero tokensBefore", i, r.ID)
+		}
+	}
+}

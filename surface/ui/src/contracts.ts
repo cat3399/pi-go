@@ -22,6 +22,7 @@ export interface BackendCapabilities {
   list: boolean;
   resume: boolean;
   systemPrompt: boolean;
+  steer: boolean;
 }
 
 export interface BackendInfo {
@@ -516,13 +517,6 @@ export interface SessionResources {
   image: { sessionId: string; generation: string; entryId: string; mimeType: string; data: string };
 }
 
-export interface SessionHandoffRequest {
-  sourceSessionId: string;
-  sourceEntryId?: string;
-  position?: "at" | "before";
-  note?: string;
-}
-
 export interface CreateSessionRequest {
   backend?: string;
   cwd: string;
@@ -530,7 +524,6 @@ export interface CreateSessionRequest {
   modelId?: string;
   toolNames?: string[];
   thinkingLevel?: string;
-  handoff?: SessionHandoffRequest;
 }
 
 export interface CreateSessionResult {

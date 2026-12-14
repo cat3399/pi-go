@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -189,20 +190,98 @@ func (db agyDB) measureRows(rows string, t TurnRef, output uint64) Measurement {
 	return result
 }
 
+// Query USER_INPUT (14) and CHECKPOINT (23) rows only when at least one
+// checkpoint exists, keeping the common non-compacted path nearly zero-cost.
+// Status 3 is DONE; status 5 is archived/cleared (metadata & tokens remain
+// in SQLite while summary text is enriched from transcript_full.jsonl).
+const compactionsAGY = `SELECT idx,step_type,status,hex(step_payload)
+FROM steps
+WHERE step_type IN (14,23) AND status IN (3,5)
+  AND EXISTS (SELECT 1 FROM steps WHERE step_type=23 AND status IN (3,5))
+ORDER BY idx`
+
+func (db agyDB) compactions(ctx context.Context) ([]CompactionRecord, bool) {
+	rows, ok := db.query(ctx, compactionsAGY)
+	if !ok {
+		return nil, false
+	}
+	if rows == "" {
+		return nil, true
+	}
+	return db.compactionRows(rows)
+}
+
+func (db agyDB) compactionRows(rows string) ([]CompactionRecord, bool) {
+	collector := newAGYCompactionCollector()
+	for row := range strings.SplitSeq(rows, "\n") {
+		row = strings.TrimSpace(row)
+		if row == "" {
+			continue
+		}
+		fields := strings.SplitN(row, "|", 4)
+		if len(fields) != 4 {
+			return nil, false
+		}
+		idx, err := strconv.Atoi(fields[0])
+		if err != nil || idx < 0 {
+			return nil, false
+		}
+		stepType, err := strconv.Atoi(fields[1])
+		if err != nil || (stepType != 14 && stepType != 23) {
+			return nil, false
+		}
+		status, err := strconv.Atoi(fields[2])
+		if err != nil || (status != 3 && status != 5) {
+			return nil, false
+		}
+		data, err := hex.DecodeString(fields[3])
+		if err != nil {
+			return nil, false
+		}
+		m := parseAGY(data)
+		if m == nil {
+			return nil, false
+		}
+		md := m.msg(5)
+		if m.number(1) != uint64(stepType) || md.msg(20).text(4) != db.id {
+			return nil, false
+		}
+		switch stepType {
+		case 14:
+			collector.addUser(idx, m.msg(19).text(2))
+		case 23:
+			var created, completed time.Time
+			if ts := md.msg(1); ts != nil && ts.validTime() && ts.number(1) > 0 {
+				created = time.Unix(int64(ts.number(1)), int64(ts.number(2))).UTC()
+			}
+			if ts := md.msg(8); ts != nil && ts.validTime() && ts.number(1) > 0 {
+				completed = time.Unix(int64(ts.number(1)), int64(ts.number(2))).UTC()
+			}
+			collector.addCheckpoint(idx, created, completed, agyCheckpointTokens(md.msg(9)), m.msg(30).text(5))
+		}
+	}
+	return collector.records, true
+}
+
+func agyCheckpointTokens(m agyMessage) uint64 {
+	if !m.validVarints(2, 5) {
+		return 0
+	}
+	in, cache := m.number(2), m.number(5)
+	if in > math.MaxUint64-cache {
+		return 0
+	}
+	return in + cache
+}
+
 // Generation metadata stores non-cached input (2), output including thinking
 // (3), and cache reads (5). These are the same per-request counts exported in
 // transcript_full.jsonl. Protobuf omits zero scalars. Unknown or malformed
 // breakdowns must not become a fabricated usage value; the application also
 // reconciles all requests against the ACP turn receipt before exposing them.
 func agyRequestUsage(m agyMessage) *llm.Usage {
-	if len(m[3]) != 1 {
+	if len(m[3]) != 1 || !m.validVarints(2, 3, 5) {
 		return nil
-	}
-	for _, n := range []protowire.Number{2, 3, 5} {
-		fields := m[n]
-		if len(fields) > 1 || len(fields) == 1 && fields[0].kind != protowire.VarintType {
-			return nil
-		}
 	}
 	u, err := llm.NewUsage(llm.UsageSpec{Input: m.number(2), Output: m.number(3), CacheRead: m.number(5)})
 	if err != nil {
@@ -262,14 +341,21 @@ func (m agyMessage) number(n protowire.Number) uint64 {
 	}
 	return m[n][0].n
 }
-func (m agyMessage) validTime() bool {
-	for _, n := range []protowire.Number{1, 2} {
+func (m agyMessage) validVarints(nums ...protowire.Number) bool {
+	if m == nil {
+		return false
+	}
+	for _, n := range nums {
 		fields := m[n]
 		if len(fields) > 1 || len(fields) == 1 && fields[0].kind != protowire.VarintType {
 			return false
 		}
 	}
-	return m.number(1) <= 253402300799 && m.number(2) < 1e9
+	return true
+}
+
+func (m agyMessage) validTime() bool {
+	return m.validVarints(1, 2) && m.number(1) <= 253402300799 && m.number(2) < 1e9
 }
 
 func (m agyMessage) key(k string) string {

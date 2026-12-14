@@ -60,7 +60,6 @@ type NewSessionOptions struct {
 	ToolNames     []string
 	HasToolNames  bool
 	ThinkingLevel *provider.ThinkingLevel
-	Handoff       *SessionHandoff
 }
 
 type managedSession struct {
@@ -315,15 +314,8 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	if err != nil {
 		return State{}, err
 	}
-	var handoff *resolvedHandoff
-	if options.Handoff != nil {
-		handoff, err = s.resolveHandoff(ctx, options.Handoff)
-		if err != nil {
-			return State{}, err
-		}
-	}
 	if options.Backend != "" {
-		return s.newExternalSession(ctx, options, cwd, handoff)
+		return s.newExternalSession(ctx, options, cwd)
 	}
 	if (options.Provider == "") != (options.ModelID == "") {
 		return State{}, errors.New("provider and modelId must be provided together")
@@ -359,11 +351,6 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	if options.ThinkingLevel != nil {
 		if _, err := managed.session.Dispatch(ctx, SetThinkingLevelCommand{Level: *options.ThinkingLevel}); err != nil {
 			return State{}, fmt.Errorf("set initial thinking level: %w", err)
-		}
-	}
-	if handoff != nil {
-		if err := s.applyNativeHandoff(ctx, managed.session.Runtime().Session(), handoff); err != nil {
-			return State{}, fmt.Errorf("apply session handoff: %w", err)
 		}
 	}
 	if err := s.activateProject(cwd); err != nil {

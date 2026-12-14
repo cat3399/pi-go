@@ -91,11 +91,27 @@ func visibleRunEntry(entry Entry) bool {
 	return entry.typeName == "message" && entry.messageRole != ""
 }
 
+func isCompactionResultEntry(entry Entry) bool {
+	if entry.readRecord != nil {
+		return entry.readRecord.compaction
+	}
+	if entry.typeName == "custom_message" {
+		if value, ok := entry.payload.(CustomMessagePayload); ok {
+			return value.Message.Display() && value.Message.CustomType() == "compaction"
+		}
+	}
+	return false
+}
+
 func (s *Session) historyRunsLocked(path []int) []historyRunSpan {
 	runs := make([]historyRunSpan, 0, len(path)/4+1)
 	for position, index := range path {
 		entry := s.entries[index]
-		if entry.messageRole == "user" || len(runs) == 0 && visibleRunEntry(entry) {
+		startRun := entry.messageRole == "user" || len(runs) == 0 && visibleRunEntry(entry)
+		if !startRun && len(runs) > 0 && isCompactionResultEntry(entry) && s.entries[path[runs[len(runs)-1].start]].messageRole != "user" {
+			startRun = true
+		}
+		if startRun {
 			if len(runs) > 0 {
 				runs[len(runs)-1].end = position
 			}
@@ -125,6 +141,24 @@ func (s *Session) historyRunsLocked(path []int) []historyRunSpan {
 	for index := range runs {
 		if runs[index].result >= 0 && !runs[index].resultHasProcess {
 			runs[index].process--
+			continue
+		}
+		// A standalone compaction turn (e.g., external ACP /compact with no
+		// assistant reply) promotes its sole compaction record to Result so
+		// the card renders directly below the command instead of collapsing.
+		if runs[index].result < 0 && runs[index].process == 1 {
+			for position := runs[index].start + 1; position < runs[index].end; position++ {
+				entry := s.entries[path[position]]
+				if !visibleRunEntry(entry) {
+					continue
+				}
+				if isCompactionResultEntry(entry) {
+					runs[index].result = position
+					runs[index].resultHasProcess = false
+					runs[index].process = 0
+				}
+				break
+			}
 		}
 	}
 	return runs

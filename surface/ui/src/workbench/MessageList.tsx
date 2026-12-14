@@ -72,6 +72,7 @@ interface MessageListProps {
   onPreviewFile?(path: string): void;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
+  forkableEntryId?: string | null;
   onEdit?(entryId: string, text: string): Promise<void>;
   translationSettings?: TranslationSettingsView | null;
   onTranslateThinking?: TranslateThinkingFn;
@@ -837,6 +838,7 @@ function Message({
   toolResults,
   entryId,
   onFork,
+  forkableEntryId,
   onOpenTerminal,
   editing = false,
   editAvailable = false,
@@ -852,6 +854,7 @@ function Message({
   entryId?: string;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
+  forkableEntryId?: string | null;
   editing?: boolean;
   editAvailable?: boolean;
   editEnabled?: boolean;
@@ -1130,14 +1133,14 @@ function Message({
           )}
         </div>
       )}
-      {message.role === "assistant" && !process && !streaming && (text || entryId || messageTimestamp(message) !== null) && (
+      {message.role === "assistant" && !process && !streaming && (text || (entryId && onFork && (forkableEntryId === undefined || entryId === forkableEntryId)) || messageTimestamp(message) !== null) && (
         <div className="pi-message-actions">
           {text && (
             <button type="button" aria-label={copied ? "已复制" : "复制"} title={copied ? "已复制" : "复制"} onClick={() => void copy()}>
               {copied ? <Check size={14} /> : <Copy size={14} />}
             </button>
           )}
-          {entryId && onFork && (
+          {entryId && onFork && (forkableEntryId === undefined || entryId === forkableEntryId) && (
             <button type="button" aria-label="从此处分支" title="从此处分支" onClick={() => void onFork(entryId)}>
               <GitFork size={14} />
             </button>
@@ -1303,6 +1306,7 @@ function Turn(props: {
   onExpand(runId: string): void;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
+  forkableEntryId?: string | null;
   editingEntryId: string | null;
   editAvailable: boolean;
   editEnabled: boolean;
@@ -1375,7 +1379,7 @@ function Turn(props: {
     });
     return () => cancelAnimationFrame(frame);
   }, [expanded, loading, error, detail?.start, detail?.end]);
-  const messageProps = { toolResults: props.toolResults, onFork: props.onFork, onOpenTerminal: props.onOpenTerminal,
+  const messageProps = { toolResults: props.toolResults, onFork: props.onFork, forkableEntryId: props.forkableEntryId, onOpenTerminal: props.onOpenTerminal,
     editAvailable: props.editAvailable, editEnabled: props.editEnabled, onEditStart: props.onEditStart,
     onEditCancel: props.onEditCancel, onEdit: props.onEdit };
   return (
@@ -1451,6 +1455,7 @@ function MessageListContent({
   mobile,
   anchorsEnabled,
   onFork,
+  forkableEntryId,
   onOpenTerminal,
   onEdit,
   translationSettings,
@@ -1869,6 +1874,7 @@ function MessageListContent({
                 toolResults={toolResults}
                 entryId={entryId}
                 onFork={onFork}
+                forkableEntryId={forkableEntryId}
                 onOpenTerminal={onOpenTerminal}
                 editing={Boolean(onEdit) && editingEntryId === entryId}
                 editAvailable={!busy && editingEntryId === null}
@@ -1896,6 +1902,7 @@ function MessageListContent({
                   onLoadProcess={loadProcess}
                   onExpand={prepareExpansion}
                   onFork={onFork}
+                  forkableEntryId={forkableEntryId}
                   onOpenTerminal={onOpenTerminal}
                   editingEntryId={onEdit ? editingEntryId : null}
                   editAvailable={!busy && editingEntryId === null}

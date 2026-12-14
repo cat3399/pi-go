@@ -47,6 +47,93 @@ type queuedExternalPrompt struct {
 	operationID uint64
 	message     string
 	images      []llm.ImageBlock
+	emitEvent   bool
+}
+
+type preparedExternalPrompt struct {
+	message     string
+	images      []llm.ImageBlock
+	blocks      []llm.UserContentBlock
+	userMessage llm.ConversationMessage
+	body        []any
+	started     time.Time
+	model       string
+}
+
+type externalPromptCall struct {
+	operationID        uint64
+	message            string
+	images             []llm.ImageBlock
+	blocks             []llm.UserContentBlock
+	userMessage        llm.ConversationMessage
+	started            time.Time
+	ended              time.Time
+	model              string
+	isSteer            bool
+	isCompact          bool
+	tokensBefore       uint64
+	recordedCompaction bool
+	injectedByMethod   bool
+	committed          bool
+	emitEvent          bool
+	settled            bool
+	stopReason         string
+	usage              llm.UsageSpec
+	reported           bool
+	err                error
+	firstErr           error
+}
+
+type externalPromptReply struct {
+	call *externalPromptCall
+	resp acp.Response
+}
+
+type externalRun struct {
+	view       *externalView
+	unlock     func()
+	done       chan struct{}
+	turnDone   chan struct{}
+	turn       uint64
+	replies    chan externalPromptReply
+	inFlight   int
+	prompts    []*externalPromptCall
+	cancelling bool
+	settling   bool
+}
+
+func (r *externalRun) pendingSteeringMessages() []string {
+	if r == nil {
+		return nil
+	}
+	var pending []string
+	for _, call := range r.prompts {
+		if call.isSteer && !call.committed && call.err == nil && call.stopReason != "cancelled" {
+			pending = append(pending, call.message)
+		}
+	}
+	return pending
+}
+
+func (r *externalRun) hasPendingSteers() bool {
+	if r == nil {
+		return false
+	}
+	for _, call := range r.prompts {
+		if call.isSteer && !call.committed && call.err == nil && call.stopReason != "cancelled" {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *externalRun) removePrompt(target *externalPromptCall) {
+	for i, call := range r.prompts {
+		if call == target {
+			r.prompts = append(r.prompts[:i], r.prompts[i+1:]...)
+			return
+		}
+	}
 }
 
 type externalSession struct {
@@ -56,7 +143,7 @@ type externalSession struct {
 	mu        sync.Mutex
 	view      *externalView
 	queue     []queuedExternalPrompt
-	done      chan struct{}
+	active    *externalRun
 	operation uint64
 	closed    bool
 }
@@ -67,9 +154,9 @@ type externalView struct {
 	client                *acp.Connection
 	control               io.Closer
 	promptFile            string
-	appendApplied         bool
 	hello                 acp.Hello
 	capabilities          acp.Capabilities
+	steerMode             acp.SteerMode
 	config                acp.Config
 	commands              []SlashCommandInfo
 	usage                 *agent.ContextUsage
@@ -77,6 +164,55 @@ type externalView struct {
 	measurement           *turnMeasurement
 	version               uint64
 	stopReason, errorText string
+	compacting            bool
+	compactingID          string
+	compactingManual      bool
+	compactingTokens      uint64
+	compactingSummary     strings.Builder
+}
+
+func (v *externalView) resetCompaction() {
+	v.compacting = false
+	v.compactingID = ""
+	v.compactingManual = false
+	v.compactingTokens = 0
+	v.compactingSummary.Reset()
+}
+
+func currentContextTokens(u *agent.ContextUsage) uint64 {
+	if u == nil || u.Tokens == nil {
+		return 0
+	}
+	return *u.Tokens
+}
+
+func isCompactCommandText(message string) bool {
+	fields := strings.Fields(message)
+	return len(fields) > 0 && strings.EqualFold(fields[0], "/compact")
+}
+
+func supportsCompactCommand(v *externalView) bool {
+	if v == nil {
+		return false
+	}
+	if v.binding.Info.Backend == "antigravity" || v.binding.Info.Backend == "opencode" {
+		return true
+	}
+	for _, cmd := range v.commands {
+		if strings.EqualFold(cmd.Name, "compact") {
+			return true
+		}
+	}
+	return false
+}
+
+func markRunCompactionRecorded(run *externalRun) {
+	if run == nil {
+		return
+	}
+	for _, call := range run.prompts {
+		call.recordedCompaction = true
+	}
 }
 
 type externalControlAccess struct{ session *externalSession }
@@ -146,7 +282,7 @@ type BackendState struct {
 	Capabilities          acp.Capabilities
 }
 
-func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, cwd string, handoff *resolvedHandoff) (State, error) {
+func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, cwd string) (State, error) {
 	if s.nativeOnly {
 		return State{}, errors.New("external Agents unavailable")
 	}
@@ -170,10 +306,7 @@ func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, c
 	}
 	now := time.Now()
 	info := SessionInfo{Backend: o.Backend, ID: "acp-" + rand.Text(), CWD: cwd, Created: now, Modified: now}
-	if handoff != nil {
-		info.ParentSessionID = handoff.SourceSessionID
-	}
-	b := backendBinding{Info: info, Model: model, Level: level, Handoff: handoff}
+	b := backendBinding{Info: info, Model: model, Level: level}
 	m, err := s.openExternal(ctx, b)
 	if err != nil {
 		return State{}, err
@@ -263,7 +396,6 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 		DocsPath:           docs.DocsPath,
 		AppendSystemPrompt: appendExtra,
 		HasLiveEndpoint:    control != nil,
-		Handoff:            b.Handoff.promptData(),
 	})
 	env := []string{
 		"PI_BACKEND=" + a.ID,
@@ -340,12 +472,18 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	}
 	v.client, v.control, v.promptFile, v.hello = c, control, promptFile, h
 	v.capabilities = a.Capabilities(h)
+	v.steerMode = a.SteerMode(h)
 	params := map[string]any{"cwd": b.Info.CWD, "mcpServers": []any{}}
-	v.appendApplied = a.ApplySystemPrompt(h, params, appendPrompt) || promptFile != ""
+	_ = a.ApplySystemPrompt(h, params, appendPrompt)
 	method := "session/new"
 	if b.RemoteID != "" {
 		method = "session/load"
 		params["sessionId"] = b.RemoteID
+		if history.local.Compactions != nil {
+			readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+			history.setReplayCompactions(history.local.Compactions(readCtx))
+			readCancel()
+		}
 	}
 	var cfg acp.Config
 	if err = c.Call(ctx, method, params, &cfg); err != nil {
@@ -365,6 +503,9 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	}
 	v.config = cfg
 	err = history.finish(llm.Usage{})
+	if err == nil {
+		err = history.finishReplayCompactions()
+	}
 	// After a partial replay, an identical prompt may refer to another
 	// occurrence. Only an exact tool call ID can identify its result.
 	if history.matchedReceipts != len(history.receipts) || uint64(history.matchedReceipts) != history.counts.UserMessages {
@@ -483,6 +624,7 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 	if v.binding.RemoteID != "" && id != v.binding.RemoteID {
 		return nil
 	}
+	replay := x.view != v
 	switch u.SessionUpdate {
 	case "config_option_update":
 		old := v.config.Option("model").Current()
@@ -499,6 +641,21 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 		if u.Title != "" && !v.binding.Renamed {
 			v.binding.Info.Name = u.Title
 		}
+		if meta, ok := u.OpenCodeCompaction(); ok {
+			if err := x.applyCompactionUpdateLocked(v, replay, "opencode", meta.MessageID, meta.Status, meta.Reason, acp.DecodeTextContent(meta.Summary), meta.TokensBefore); err != nil {
+				return err
+			}
+		}
+	case "compaction_update":
+		if err := x.applyCompactionUpdateLocked(v, replay, "acp", u.CompactionID, u.Status, u.Reason, acp.DecodeTextContent(u.Summary), u.TokensBefore); err != nil {
+			return err
+		}
+	case "compaction_summary_chunk":
+		if text := acp.DecodeTextContent(u.Content); text != "" {
+			v.compactingSummary.WriteString(text)
+		} else if text := acp.DecodeTextContent(u.Summary); text != "" {
+			v.compactingSummary.WriteString(text)
+		}
 	case "usage_update":
 		if cost := reportedCost(u.Cost); cost != nil {
 			v.cost = cost
@@ -508,7 +665,12 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 			v.usage = &agent.ContextUsage{Tokens: &u.Used, ContextWindow: u.Size, Percent: &percent}
 		}
 	default:
-		if err := v.history.update(u, x.view != v); err != nil {
+		if !replay && x.shouldCommitPendingSteersLocked(v, u) {
+			if err := x.commitPendingSteersLocked(v, llm.Usage{}); err != nil {
+				return err
+			}
+		}
+		if err := v.history.update(u, replay); err != nil {
 			return err
 		}
 	}
@@ -516,6 +678,65 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 		x.changedLocked()
 	}
 	return nil
+}
+
+func (x *externalSession) shouldCommitPendingSteersLocked(v *externalView, u acp.Update) bool {
+	if x.active == nil || x.active.view != v || !x.active.hasPendingSteers() {
+		return false
+	}
+	if v.history.hasRunningTools() {
+		return false
+	}
+	switch u.SessionUpdate {
+	case "user_message_chunk":
+		return true
+	case "tool_call":
+		_, exists := v.history.tools[u.ToolCallID]
+		return !exists
+	case "agent_thought_chunk":
+		if len(v.history.parts) == 0 {
+			return true
+		}
+		if !v.history.parts[len(v.history.parts)-1].thought {
+			return true
+		}
+		return u.MessageID != "" && v.history.messageID != "" && u.MessageID != v.history.messageID
+	case "agent_message_chunk":
+		if len(v.history.parts) == 0 {
+			return true
+		}
+		return u.MessageID != "" && v.history.messageID != "" && u.MessageID != v.history.messageID
+	default:
+		return false
+	}
+}
+
+func (x *externalSession) commitPendingSteersLocked(v *externalView, flushUsage llm.Usage) error {
+	run := x.active
+	if run == nil || run.view != v || !run.hasPendingSteers() {
+		return nil
+	}
+	if err := v.history.flushAssistant(nil, flushUsage); err != nil {
+		return err
+	}
+	var commitErr error
+	for _, call := range run.prompts {
+		if !call.isSteer || call.committed || call.err != nil || call.stopReason == "cancelled" {
+			continue
+		}
+		call.committed = true
+		if call.model != "" {
+			v.history.provenance.Model = call.model
+		}
+		v.history.receipt = backendReceipt{Started: call.started, InputHash: inputHash(call.blocks), Model: call.model}
+		err := v.history.append(call.userMessage, nil)
+		if err == nil {
+			err = x.saveLocked()
+		}
+		call.firstErr = errors.Join(call.firstErr, err)
+		commitErr = errors.Join(commitErr, err)
+	}
+	return commitErr
 }
 
 // Invalidate a versioned read projection, without manufacturing native Agent
@@ -540,22 +761,79 @@ func (x *externalSession) stateLocked() State {
 		}
 		backend.Models = append(backend.Models, m)
 	}
+	steering := x.active.pendingSteeringMessages()
 	followUp := make([]string, 0, len(x.queue))
 	for _, item := range x.queue {
 		followUp = append(followUp, item.message)
 	}
 	state := State{SessionID: x.id, CWD: b.Info.CWD, Backend: backend, Phase: agent.PhaseIdle,
 		ThinkingLevel: provider.ThinkingLevel(thought.Current()), MessageCount: v.history.manager.Summary().MessageCount,
-		PendingMessageCount: len(followUp), QueuedMessages: agent.QueueState{FollowUp: followUp}, ContextUsage: v.usage}
+		PendingMessageCount: len(steering) + len(followUp), QueuedMessages: agent.QueueState{Steering: steering, FollowUp: followUp}, ContextUsage: v.usage}
 	if b.Info.Name != "" {
 		state.SessionName = &b.Info.Name
 	}
-	if x.done != nil {
+	if x.active != nil {
 		state.Phase = agent.PhaseProvider
 		state.IsStreaming = true
 		state.IsPromptRunning = true
 	}
+	if v.compacting {
+		state.IsCompacting = true
+		state.Phase = agent.PhaseCompacting
+	}
 	return state
+}
+
+func (x *externalSession) applyCompactionUpdateLocked(v *externalView, replay bool, source, id, status, reason, summary string, tokensBefore uint64) error {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "started", "in_progress", "running":
+		if !replay {
+			v.compacting = true
+			v.compactingID = id
+			v.compactingManual = strings.EqualFold(strings.TrimSpace(reason), "manual") || v.compactingManual
+			if tokensBefore > 0 {
+				v.compactingTokens = tokensBefore
+			} else if v.compactingTokens == 0 {
+				v.compactingTokens = currentContextTokens(v.usage)
+			}
+			v.compactingSummary.Reset()
+		}
+	case "completed":
+		tokens := tokensBefore
+		if tokens == 0 && !replay {
+			tokens = v.compactingTokens
+			if tokens == 0 {
+				tokens = currentContextTokens(v.usage)
+			}
+		}
+		manual := strings.EqualFold(strings.TrimSpace(reason), "manual") || (!replay && v.compactingManual)
+		text := strings.TrimSpace(summary)
+		if text == "" && v.compactingSummary.Len() > 0 {
+			text = strings.TrimSpace(v.compactingSummary.String())
+		}
+		v.resetCompaction()
+		if err := v.history.flushUser(); err != nil {
+			return err
+		}
+		if !v.history.hasRunningTools() {
+			if err := v.history.flushAssistant(nil, llm.Usage{}); err != nil {
+				return err
+			}
+		}
+		key := ""
+		if id != "" {
+			key = source + ":" + id
+		}
+		if _, err := v.history.appendCompaction(key, text, tokens, manual, time.Time{}); err != nil {
+			return err
+		}
+		if !replay && x.active != nil && x.active.view == v {
+			markRunCompactionRecorded(x.active)
+		}
+	case "failed", "cancelled", "canceled":
+		v.resetCompaction()
+	}
+	return nil
 }
 
 func (x *externalSession) State() (State, error) {
@@ -590,20 +868,21 @@ func (x *externalSession) live() (LiveSnapshot, bool, error) {
 func (x *externalSession) busy() (bool, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.done != nil, nil
+	return x.active != nil, nil
 }
 
 // CLI and GUI can reopen the same binding. Rebuild on a revision change and
 // take a short-lived cross-process writer lock for the duration of each turn.
 func (x *externalSession) refresh(ctx context.Context, write bool) error {
-	if x.closed {
-		return ErrClosed
-	}
 	x.mu.Lock()
-	running := x.done != nil
+	closed := x.closed
+	running := x.active != nil
 	rev := x.view.binding.Revision
 	alive := x.view.client.Alive()
 	x.mu.Unlock()
+	if closed {
+		return ErrClosed
+	}
 	if running {
 		return nil
 	}
@@ -623,37 +902,63 @@ func (x *externalSession) syncRead(ctx context.Context) error {
 	return x.refresh(ctx, false)
 }
 
+func (x *externalSession) abort() (CommandResult, error) {
+	x.mu.Lock()
+	if x.closed || x.service.ctx.Err() != nil {
+		x.mu.Unlock()
+		return nil, ErrClosed
+	}
+	run := x.active
+	var turnDone chan struct{}
+	var turn uint64
+	var client *acp.Connection
+	var id string
+	if run != nil {
+		run.cancelling = true
+		turnDone = run.turnDone
+		turn = run.turn
+		client = run.view.client
+		id = run.view.binding.RemoteID
+	}
+	x.mu.Unlock()
+	if turnDone != nil {
+		if err := client.Cancel(id); err != nil {
+			return nil, err
+		}
+		go func() {
+			select {
+			case <-turnDone:
+			case <-time.After(15 * time.Second):
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				if x.active == run && run.turn == turn {
+					client.Kill()
+				}
+			}
+		}()
+	}
+	return AbortResult{}, nil
+}
+
 func (x *externalSession) Dispatch(ctx context.Context, command Command) (CommandResult, error) {
 	if _, ok := command.(GetSessionStatsCommand); ok {
 		return x.stats(ctx)
 	}
+	if _, ok := command.(AbortCommand); ok {
+		return x.abort()
+	}
+	if _, ok := command.(AbortCompactionCommand); ok {
+		return x.abort()
+	}
 	x.gate.Lock()
 	defer x.gate.Unlock()
-	if x.closed || x.service.ctx.Err() != nil {
+	x.mu.Lock()
+	closed := x.closed
+	x.mu.Unlock()
+	if closed || x.service.ctx.Err() != nil {
 		return nil, ErrClosed
 	}
 	switch c := command.(type) {
-	case AbortCommand:
-		x.mu.Lock()
-		done, client, id := x.done, x.view.client, x.view.binding.RemoteID
-		x.mu.Unlock()
-		if done != nil {
-			if err := client.Cancel(id); err != nil {
-				return nil, err
-			}
-			go func() {
-				select {
-				case <-done:
-				case <-time.After(15 * time.Second):
-					x.mu.Lock()
-					defer x.mu.Unlock()
-					if x.done == done {
-						client.Kill()
-					}
-				}
-			}()
-		}
-		return AbortResult{}, nil
 	case GetStateCommand:
 		state, err := x.State()
 		return GetStateResult{State: state}, err
@@ -678,32 +983,37 @@ func (x *externalSession) Dispatch(ctx context.Context, command Command) (Comman
 		x.changedLocked()
 		x.mu.Unlock()
 		return ClearQueueResult{Queue: agent.QueueState{FollowUp: followUp}}, nil
-	case PromptCommand:
+	case FollowUpCommand:
 		x.mu.Lock()
-		if x.done != nil {
-			defer x.mu.Unlock()
-			switch c.StreamingBehavior {
-			case agent.StreamingFollowUp:
-			case agent.StreamingSteer:
-				return nil, errors.New("外部 Agent 暂不支持运行中直接插入，请改为稍后发送或先停止任务")
-			default:
-				return nil, errors.New("请等待当前任务结束或先停止任务")
-			}
-			if strings.TrimSpace(c.Message) == "" && len(c.Images) == 0 {
-				return nil, errors.New("消息内容不能为空")
-			}
-			for _, image := range c.Images {
-				if !x.view.capabilities.Image || image.Source() != llm.ImageSourceData {
-					return nil, errors.New("Agent 不支持这种图片")
-				}
-			}
-			x.operation++
-			opID := x.operation
-			x.queue = append(x.queue, queuedExternalPrompt{operationID: opID, message: c.Message, images: append([]llm.ImageBlock(nil), c.Images...)})
-			x.changedLocked()
-			return PromptStartedResult{OperationID: opID}, nil
+		defer x.mu.Unlock()
+		if _, err := prepareExternalPrompt(x.view, c.Message, c.Images); err != nil {
+			return nil, err
 		}
-		x.mu.Unlock()
+		x.queue = append(x.queue, queuedExternalPrompt{
+			message:   c.Message,
+			images:    append([]llm.ImageBlock(nil), c.Images...),
+			emitEvent: false,
+		})
+		x.changedLocked()
+		return FollowUpResult{}, nil
+	case SteerCommand:
+		x.mu.Lock()
+		res, handled, err := x.dispatchSteerLocked(ctx, c.Message, c.Images, false)
+		if err != nil {
+			return nil, err
+		}
+		if !handled {
+			return nil, errors.New("当前没有运行中的任务，请直接发送消息")
+		}
+		return res, nil
+	case PromptCommand:
+		res, handled, err := x.dispatchPromptWhileBusy(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
+			return res, nil
+		}
 	case SetModelCommand:
 		state, _ := x.State()
 		if c.Provider != state.Backend.ID {
@@ -766,53 +1076,352 @@ func (x *externalSession) Dispatch(ctx context.Context, command Command) (Comman
 	return result, err
 }
 
+func prepareExternalPrompt(v *externalView, message string, images []llm.ImageBlock) (preparedExternalPrompt, error) {
+	if strings.TrimSpace(message) == "" && len(images) == 0 {
+		return preparedExternalPrompt{}, errors.New("消息内容不能为空")
+	}
+	blocks, err := promptContent(message, images)
+	if err != nil {
+		return preparedExternalPrompt{}, err
+	}
+	started := time.Now()
+	input, err := llm.NewUserContentMessage(blocks, started)
+	if err != nil {
+		return preparedExternalPrompt{}, err
+	}
+	body := []any{map[string]string{"type": "text", "text": message}}
+	for _, image := range images {
+		if !v.capabilities.Image || image.Source() != llm.ImageSourceData {
+			return preparedExternalPrompt{}, errors.New("Agent 不支持这种图片")
+		}
+		body = append(body, map[string]any{"type": "image", "mimeType": image.MediaType(), "data": image.Data()})
+	}
+	model := v.history.provenance.Model
+	if v.binding.Model != "" {
+		model = v.binding.Model
+	}
+	return preparedExternalPrompt{
+		message:     message,
+		images:      append([]llm.ImageBlock(nil), images...),
+		blocks:      blocks,
+		userMessage: input,
+		body:        body,
+		started:     started,
+		model:       model,
+	}, nil
+}
+
+func (x *externalSession) dispatchPromptWhileBusy(ctx context.Context, c PromptCommand) (CommandResult, bool, error) {
+	x.mu.Lock()
+	if x.active == nil {
+		x.mu.Unlock()
+		return nil, false, nil
+	}
+	switch c.StreamingBehavior {
+	case agent.StreamingFollowUp:
+		defer x.mu.Unlock()
+		if _, err := prepareExternalPrompt(x.view, c.Message, c.Images); err != nil {
+			return nil, true, err
+		}
+		x.operation++
+		opID := x.operation
+		x.queue = append(x.queue, queuedExternalPrompt{
+			operationID: opID,
+			message:     c.Message,
+			images:      append([]llm.ImageBlock(nil), c.Images...),
+			emitEvent:   true,
+		})
+		x.changedLocked()
+		return PromptStartedResult{OperationID: opID}, true, nil
+	case agent.StreamingSteer:
+		return x.dispatchSteerLocked(ctx, c.Message, c.Images, true)
+	default:
+		x.mu.Unlock()
+		return nil, true, errors.New("请等待当前任务结束或先停止任务")
+	}
+}
+
+// dispatchSteerLocked expects x.mu to be locked on entry and always unlocks x.mu
+// before returning.
+func (x *externalSession) dispatchSteerLocked(ctx context.Context, message string, images []llm.ImageBlock, isPromptCmd bool) (CommandResult, bool, error) {
+	run := x.active
+	v := x.view
+	if run == nil {
+		x.mu.Unlock()
+		return nil, false, nil
+	}
+	if run.cancelling {
+		x.mu.Unlock()
+		return nil, true, errors.New("当前任务正在停止，请稍后再发送")
+	}
+	if run.settling {
+		if _, err := prepareExternalPrompt(v, message, images); err != nil {
+			x.mu.Unlock()
+			return nil, true, err
+		}
+		var opID uint64
+		if isPromptCmd {
+			x.operation++
+			opID = x.operation
+		}
+		item := queuedExternalPrompt{
+			operationID: opID,
+			message:     message,
+			images:      append([]llm.ImageBlock(nil), images...),
+			emitEvent:   isPromptCmd,
+		}
+		x.queue = append([]queuedExternalPrompt{item}, x.queue...)
+		x.changedLocked()
+		x.mu.Unlock()
+		if isPromptCmd {
+			return PromptStartedResult{OperationID: opID}, true, nil
+		}
+		return SteerResult{}, true, nil
+	}
+	if v.steerMode == acp.SteerNone {
+		x.mu.Unlock()
+		return nil, true, errors.New("当前外部 Agent 不支持运行中直接插入，请改为排到下一轮或先停止任务")
+	}
+	prep, err := prepareExternalPrompt(v, message, images)
+	if err != nil {
+		x.mu.Unlock()
+		return nil, true, err
+	}
+	if !v.client.Alive() {
+		x.mu.Unlock()
+		return nil, true, errors.New("外部 Agent 连接已断开")
+	}
+
+	if v.steerMode == acp.SteerPrompt {
+		if err := x.saveLocked(); err != nil {
+			x.mu.Unlock()
+			return nil, true, err
+		}
+		ch, err := v.client.Request("session/prompt", map[string]any{"sessionId": v.binding.RemoteID, "prompt": prep.body})
+		if err != nil {
+			x.mu.Unlock()
+			return nil, true, err
+		}
+		var opID uint64
+		if isPromptCmd {
+			x.operation++
+			opID = x.operation
+		}
+		call := &externalPromptCall{
+			operationID: opID,
+			message:     prep.message,
+			images:      prep.images,
+			blocks:      prep.blocks,
+			userMessage: prep.userMessage,
+			started:     prep.started,
+			model:       prep.model,
+			isSteer:     true,
+			committed:   false,
+			emitEvent:   isPromptCmd,
+		}
+		run.prompts = append(run.prompts, call)
+		run.inFlight++
+		go func() { run.replies <- externalPromptReply{call: call, resp: <-ch} }()
+		x.changedLocked()
+		x.mu.Unlock()
+		if isPromptCmd {
+			return PromptStartedResult{OperationID: opID}, true, nil
+		}
+		return SteerResult{}, true, nil
+	}
+
+	client := v.client
+	remoteID := v.binding.RemoteID
+	backend := v.binding.Info.Backend
+	x.mu.Unlock()
+
+	type steerOutcome struct {
+		result  CommandResult
+		handled bool
+		err     error
+	}
+	outcomeCh := make(chan steerOutcome, 1)
+
+	// Apply the steering decision synchronously on the ACP reader loop before
+	// subsequent post-steer updates or the primary turn's completion arrive.
+	onSteerResponse := func(res acp.SteerResult, err error) {
+		if err != nil {
+			x.service.observeLogin(backend, err)
+			var rpcErr *acp.RPCError
+			if errors.As(err, &rpcErr) && rpcErr.Code == -32601 {
+				x.mu.Lock()
+				if x.view == v {
+					v.steerMode = acp.SteerNone
+					v.capabilities.Steer = false
+					x.changedLocked()
+				}
+				x.mu.Unlock()
+				outcomeCh <- steerOutcome{handled: true, err: errors.New("当前外部 Agent 不支持运行中直接插入，请改为排到下一轮或先停止任务")}
+				return
+			}
+			outcomeCh <- steerOutcome{handled: true, err: err}
+			return
+		}
+
+		switch res.Outcome {
+		case "injected", "startedNewTurn":
+			x.mu.Lock()
+			var opID uint64
+			if isPromptCmd {
+				x.operation++
+				opID = x.operation
+			}
+			if x.view == v {
+				deferCommit := x.active == run && v.history.hasRunningTools()
+				var appendErr error
+				if !deferCommit {
+					flushErr := v.history.flushAssistant(nil, llm.Usage{})
+					if prep.model != "" {
+						v.history.provenance.Model = prep.model
+					}
+					v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), Model: prep.model}
+					appendErr = errors.Join(flushErr, v.history.append(prep.userMessage, nil))
+					if appendErr == nil {
+						appendErr = x.saveLocked()
+					}
+				}
+				call := &externalPromptCall{
+					operationID:      opID,
+					message:          prep.message,
+					images:           prep.images,
+					blocks:           prep.blocks,
+					userMessage:      prep.userMessage,
+					started:          prep.started,
+					ended:            time.Now(),
+					model:            prep.model,
+					isSteer:          true,
+					injectedByMethod: true,
+					committed:        !deferCommit,
+					settled:          true,
+					firstErr:         appendErr,
+				}
+				if x.active == run {
+					run.prompts = append(run.prompts, call)
+				} else {
+					rep := false
+					rec := backendReceipt{
+						Started:       prep.started,
+						Ended:         call.ended,
+						InputHash:     inputHash(prep.blocks),
+						Model:         prep.model,
+						StopReason:    v.stopReason,
+						UsageReported: &rep,
+					}
+					v.history.receipts = append(v.history.receipts, rec)
+					_ = saveBackendJSON(x.service.bindingPath(x.id)+".receipts", v.history.receipts)
+				}
+				x.changedLocked()
+				x.service.events.publish(Event{SessionID: x.id, Value: SessionCatalogEvent{Change: SessionUpdated}})
+				if isPromptCmd {
+					ev := OperationEvent{OperationID: opID, Command: CommandPrompt, Status: OperationCompleted}
+					if appendErr != nil {
+						ev.Status = OperationFailed
+						ev.Error = appendErr.Error()
+					}
+					x.service.events.publish(Event{SessionID: x.id, Value: ev})
+				}
+			}
+			x.mu.Unlock()
+			if isPromptCmd {
+				outcomeCh <- steerOutcome{result: PromptStartedResult{OperationID: opID}, handled: true}
+			} else {
+				outcomeCh <- steerOutcome{result: SteerResult{}, handled: true}
+			}
+		case "promptRequired":
+			x.mu.Lock()
+			if x.active != nil {
+				var opID uint64
+				if isPromptCmd {
+					x.operation++
+					opID = x.operation
+				}
+				item := queuedExternalPrompt{
+					operationID: opID,
+					message:     prep.message,
+					images:      prep.images,
+					emitEvent:   isPromptCmd,
+				}
+				x.queue = append([]queuedExternalPrompt{item}, x.queue...)
+				x.changedLocked()
+				x.mu.Unlock()
+				if isPromptCmd {
+					outcomeCh <- steerOutcome{result: PromptStartedResult{OperationID: opID}, handled: true}
+				} else {
+					outcomeCh <- steerOutcome{result: SteerResult{}, handled: true}
+				}
+				return
+			}
+			x.mu.Unlock()
+			outcomeCh <- steerOutcome{handled: false}
+		default:
+			reason := strings.TrimSpace(res.Reason)
+			if reason == "" {
+				reason = "外部 Agent 未能插入当前运行"
+			}
+			outcomeCh <- steerOutcome{handled: true, err: errors.New(reason)}
+		}
+	}
+
+	steerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err = client.Steer(steerCtx, remoteID, prep.body, onSteerResponse)
+	select {
+	case outcome := <-outcomeCh:
+		return outcome.result, outcome.handled, outcome.err
+	default:
+		return nil, true, err
+	}
+}
+
+func isSteerBusyRPCError(err error) bool {
+	var rpc *acp.RPCError
+	return errors.As(err, &rpc) && rpc.Code == -32603
+}
+
 func (x *externalSession) prompt(cmd PromptCommand, unlock func()) (CommandResult, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.operation++
 	opID := x.operation
-	ch, firstErr, err := x.dispatchPromptLocked(cmd.Message, cmd.Images)
+	call, ch, err := x.dispatchPromptLocked(cmd.Message, cmd.Images, opID, true)
 	if err != nil {
 		return nil, err
 	}
-	x.done = make(chan struct{})
+	run := &externalRun{
+		view:     x.view,
+		unlock:   unlock,
+		done:     make(chan struct{}),
+		turnDone: make(chan struct{}),
+		turn:     1,
+		replies:  make(chan externalPromptReply, 8),
+		inFlight: 1,
+		prompts:  []*externalPromptCall{call},
+	}
+	x.active = run
+	go func() { run.replies <- externalPromptReply{call: call, resp: <-ch} }()
 	x.changedLocked()
 	x.service.events.publish(Event{SessionID: x.id, Value: SessionCatalogEvent{Change: SessionUpdated}})
-	go x.settle(ch, unlock, firstErr)
+	go x.settleRun(run)
 	return PromptStartedResult{OperationID: opID}, nil
 }
 
-func (x *externalSession) dispatchPromptLocked(message string, images []llm.ImageBlock) (<-chan acp.Response, error, error) {
+func (x *externalSession) dispatchPromptLocked(message string, images []llm.ImageBlock, opID uint64, emitEvent bool) (*externalPromptCall, <-chan acp.Response, error) {
 	v := x.view
-	if strings.TrimSpace(message) == "" && len(images) == 0 {
-		return nil, nil, errors.New("消息内容不能为空")
-	}
-	if v.binding.Handoff != nil && !v.appendApplied && v.history.counts.UserMessages == 0 {
-		ref := resource.FormatHandoffReference(v.binding.Handoff.SourceSessionID, v.binding.Handoff.SourceBackend, v.binding.Handoff.CutoffEntryID, v.binding.Handoff.Note)
-		message = "<pi_handoff>\n" + ref + "\n</pi_handoff>\n\n" + message
-	}
-	blocks, err := promptContent(message, images)
+	prep, err := prepareExternalPrompt(v, message, images)
 	if err != nil {
 		return nil, nil, err
-	}
-	started := time.Now()
-	input, err := llm.NewUserContentMessage(blocks, started)
-	if err != nil {
-		return nil, nil, err
-	}
-	body := []any{map[string]string{"type": "text", "text": message}}
-	for _, image := range images {
-		if !v.capabilities.Image || image.Source() != llm.ImageSourceData {
-			return nil, nil, errors.New("Agent 不支持这种图片")
-		}
-		body = append(body, map[string]any{"type": "image", "mimeType": image.MediaType(), "data": image.Data()})
 	}
 	// Mark a write boundary before dispatch so another process can detect an
 	// interrupted writer even if this host exits before receiving the response.
 	if err = x.saveLocked(); err != nil {
 		return nil, nil, err
 	}
-	ch, err := v.client.Request("session/prompt", map[string]any{"sessionId": v.binding.RemoteID, "prompt": body})
+	ch, err := v.client.Request("session/prompt", map[string]any{"sessionId": v.binding.RemoteID, "prompt": prep.body})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -820,22 +1429,53 @@ func (x *externalSession) dispatchPromptLocked(message string, images []llm.Imag
 	v.history.lastText = ""
 	v.errorText = ""
 	v.stopReason = ""
-	if v.binding.Model != "" {
-		v.history.provenance.Model = v.binding.Model
+	isCompact := len(images) == 0 && isCompactCommandText(message) && supportsCompactCommand(v)
+	var tokensBefore uint64
+	if isCompact {
+		tokensBefore = currentContextTokens(v.usage)
+		v.compacting = true
+		v.compactingID = ""
+		v.compactingManual = true
+		v.compactingTokens = tokensBefore
+		v.compactingSummary.Reset()
+	} else {
+		v.resetCompaction()
 	}
-	v.history.receipt = backendReceipt{Started: started, InputHash: inputHash(blocks), Model: v.history.provenance.Model}
-	firstErr := v.history.append(input, nil)
+	if prep.model != "" {
+		v.history.provenance.Model = prep.model
+	}
+	v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), Model: prep.model}
+	firstErr := v.history.append(prep.userMessage, nil)
 	if firstErr == nil {
 		firstErr = x.saveLocked()
 	}
-	return ch, firstErr, nil
+	call := &externalPromptCall{
+		operationID:  opID,
+		message:      prep.message,
+		images:       prep.images,
+		blocks:       prep.blocks,
+		userMessage:  prep.userMessage,
+		started:      prep.started,
+		model:        prep.model,
+		isCompact:    isCompact,
+		tokensBefore: tokensBefore,
+		committed:    true,
+		emitEvent:    emitEvent,
+		firstErr:     firstErr,
+	}
+	return call, ch, nil
 }
 
-func (x *externalSession) settle(ch <-chan acp.Response, unlock func(), firstError error) {
+func (x *externalSession) settleRun(run *externalRun) {
 	for {
-		r := <-ch
+		reply := <-run.replies
 		x.mu.Lock()
-		v := x.view
+		v := run.view
+		call := reply.call
+		run.inFlight--
+		call.settled = true
+		call.ended = time.Now()
+
 		var result struct {
 			StopReason string
 			Usage      struct {
@@ -844,16 +1484,15 @@ func (x *externalSession) settle(ch <-chan acp.Response, unlock func(), firstErr
 				ThoughtTokens                       *uint64
 			}
 		}
-		err := r.Err
+		err := reply.resp.Err
 		if err == nil {
-			err = json.Unmarshal(r.Result, &result)
+			err = json.Unmarshal(reply.resp.Result, &result)
 		}
 		if err == nil && result.StopReason == "" {
 			err = errors.New("missing ACP stopReason")
 		}
-		v.stopReason = result.StopReason
 		x.service.observeLogin(v.binding.Info.Backend, err)
-		if err == nil && v.stopReason == "end_turn" {
+		if err == nil && result.StopReason == "end_turn" {
 			x.service.backendStatus.Store(v.binding.Info.Backend, "used")
 		}
 		u := result.Usage
@@ -866,50 +1505,288 @@ func (x *externalSession) settle(ch <-chan acp.Response, unlock func(), firstErr
 			spec.Output = *u.OutputTokens
 		}
 		usage, usageErr := llm.NewUsage(spec)
-		if err == nil && usageErr == nil {
-			receipt := v.history.receipt
-			receipt.Ended = time.Now()
-			receipt.StopReason = v.stopReason
-			receipt.Usage = spec
-			receipt.UsageReported = &reported
-			receipt.Context = v.usage
-			receipt.SessionCost = v.cost
-			v.measurement = nil
-			v.history.receipt = receipt
-			v.history.receipts = append(v.history.receipts, receipt)
-			err = saveBackendJSON(x.service.bindingPath(x.id)+".receipts", v.history.receipts)
+		call.stopReason = result.StopReason
+		call.usage = spec
+		call.reported = reported
+		call.err = errors.Join(err, usageErr)
+
+		// Non-fatal steer failure while another prompt is still in flight:
+		// never disturb the active primary turn.
+		if call.isSteer && call.err != nil && run.inFlight > 0 && v.client.Alive() {
+			run.removePrompt(call)
+			if !call.committed && isSteerBusyRPCError(reply.resp.Err) {
+				item := queuedExternalPrompt{
+					operationID: call.operationID,
+					message:     call.message,
+					images:      call.images,
+					emitEvent:   call.emitEvent,
+				}
+				x.queue = append([]queuedExternalPrompt{item}, x.queue...)
+				x.changedLocked()
+				x.mu.Unlock()
+				continue
+			}
+			x.changedLocked()
+			if call.emitEvent {
+				x.service.events.publish(Event{
+					SessionID: x.id,
+					Value: OperationEvent{
+						OperationID: call.operationID,
+						Command:     CommandPrompt,
+						Status:      OperationFailed,
+						Error:       call.err.Error(),
+					},
+				})
+			}
+			x.mu.Unlock()
+			continue
 		}
-		err = errors.Join(firstError, err, usageErr, v.history.finish(usage), x.saveLocked())
-		event := OperationEvent{OperationID: x.operation, Command: CommandPrompt, Status: OperationCompleted, StopReason: v.stopReason}
-		if err != nil {
+
+		if run.inFlight > 0 {
+			// Another overlapping prompt is still streaming. Commit any
+			// pending steers at this turn boundary (once running tools finish)
+			// and keep the run active.
+			if call.err == nil && call.stopReason != "cancelled" && !v.history.hasRunningTools() {
+				flushUsage := llm.Usage{}
+				if call.reported {
+					flushUsage = usage
+				}
+				if commitErr := x.commitPendingSteersLocked(v, flushUsage); commitErr != nil {
+					call.err = errors.Join(call.err, commitErr)
+				}
+			}
+			x.changedLocked()
+			// An uncommitted steer cancelled before taking effect may be rescued
+			// onto x.queue when the turn settles; defer its OperationEvent until then.
+			deferRescuableEvent := call.isSteer && !call.committed && call.err == nil && call.stopReason == "cancelled"
+			if call.emitEvent && !deferRescuableEvent {
+				ev := OperationEvent{
+					OperationID: call.operationID,
+					Command:     CommandPrompt,
+					Status:      OperationCompleted,
+					StopReason:  call.stopReason,
+				}
+				if callErr := errors.Join(call.firstErr, call.err); callErr != nil {
+					ev.Status = OperationFailed
+					ev.Error = callErr.Error()
+				}
+				x.service.events.publish(Event{SessionID: x.id, Value: ev})
+				call.emitEvent = false
+			}
+			x.mu.Unlock()
+			continue
+		}
+
+		// All overlapping prompts for this turn have settled.
+		finalStopReason := call.stopReason
+		if finalStopReason == "" {
+			for i := len(run.prompts) - 1; i >= 0; i-- {
+				if run.prompts[i].stopReason != "" {
+					finalStopReason = run.prompts[i].stopReason
+					break
+				}
+			}
+		}
+		v.stopReason = finalStopReason
+
+		var commitErr error
+		if call.err == nil && finalStopReason != "cancelled" {
+			commitErr = x.commitPendingSteersLocked(v, llm.Usage{})
+		}
+
+		runErr := errors.Join(call.firstErr, call.err, commitErr)
+		for _, p := range run.prompts {
+			if p != call && p.firstErr != nil {
+				runErr = errors.Join(runErr, p.firstErr)
+			}
+		}
+
+		finalUsage := usage
+		if runErr == nil {
+			committed := make([]*externalPromptCall, 0, len(run.prompts))
+			for _, p := range run.prompts {
+				if p.committed && p.err == nil {
+					committed = append(committed, p)
+				}
+			}
+			if len(committed) > 0 {
+				last := committed[len(committed)-1]
+				if !last.reported {
+					for i := len(committed) - 2; i >= 0; i-- {
+						if committed[i].reported {
+							last.usage = committed[i].usage
+							last.reported = true
+							committed[i].usage = llm.UsageSpec{}
+							committed[i].reported = false
+							break
+						}
+					}
+				}
+				var receiptErr error
+				if u, uErr := llm.NewUsage(last.usage); uErr == nil {
+					finalUsage = u
+				} else {
+					receiptErr = uErr
+				}
+				for i, p := range committed {
+					ended := p.ended
+					if ended.IsZero() {
+						ended = time.Now()
+					}
+					stop := p.stopReason
+					if stop == "" {
+						stop = finalStopReason
+					}
+					rep := p.reported
+					rec := backendReceipt{
+						Started:       p.started,
+						Ended:         ended,
+						InputHash:     inputHash(p.blocks),
+						Model:         p.model,
+						StopReason:    stop,
+						Usage:         p.usage,
+						UsageReported: &rep,
+					}
+					if i == len(committed)-1 {
+						if call.ended.After(ended) {
+							ended = call.ended
+						}
+						rec.Ended = ended
+						rec.Context = v.usage
+						rec.SessionCost = v.cost
+						v.history.receipt = rec
+					}
+					v.history.receipts = append(v.history.receipts, rec)
+				}
+				v.measurement = nil
+				receiptErr = errors.Join(receiptErr, saveBackendJSON(x.service.bindingPath(x.id)+".receipts", v.history.receipts))
+				runErr = errors.Join(runErr, receiptErr)
+			}
+		}
+
+		var compactCall *externalPromptCall
+		for _, p := range run.prompts {
+			if p.isCompact {
+				compactCall = p
+			}
+		}
+		if runErr == nil && finalStopReason != "cancelled" && v.history.local.Compactions != nil && !x.closed && x.service.ctx.Err() == nil {
+			readCompactions := v.history.local.Compactions
+			run.settling = true
+			x.mu.Unlock()
+			syncCtx, syncCancel := context.WithTimeout(x.service.ctx, 3*time.Second)
+			records := readCompactions(syncCtx)
+			syncCancel()
+			x.mu.Lock()
+			run.settling = false
+			if x.view == v {
+				for _, cp := range records {
+					if _, seen := v.history.seenCompactions[cp.ID]; seen {
+						continue
+					}
+					tokens := cp.TokensBefore
+					if tokens == 0 && compactCall != nil {
+						tokens = compactCall.tokensBefore
+					}
+					manual := cp.Manual || (compactCall != nil && len(v.history.parts) == 0 && v.history.lastText == "")
+					at := cp.CompletedAt
+					if at.IsZero() {
+						at = cp.CreatedAt
+					}
+					added, addErr := v.history.appendCompaction(cp.ID, cp.Summary, tokens, manual, at)
+					runErr = errors.Join(runErr, addErr)
+					if added {
+						markRunCompactionRecorded(run)
+					}
+				}
+			}
+		}
+		v.resetCompaction()
+		if runErr == nil && finalStopReason != "cancelled" && compactCall != nil && !compactCall.recordedCompaction && len(v.history.parts) == 0 && v.history.lastText == "" {
+			_, addErr := v.history.appendCompaction("", "", compactCall.tokensBefore, true, call.ended)
+			runErr = errors.Join(runErr, addErr)
+		}
+
+		runErr = errors.Join(runErr, v.history.finish(finalUsage), x.saveLocked())
+		// Match native AgentSession.Abort: cancelling the active turn must not
+		// drop unconsumed steering or queued follow-up messages. Rescue any
+		// uncommitted steers to the front of x.queue ahead of follow-ups.
+		canContinue := !x.closed && runErr == nil && x.service.ctx.Err() == nil && v.client.Alive()
+		if canContinue && v.stopReason == "cancelled" {
+			var rescued []queuedExternalPrompt
+			for _, p := range run.prompts {
+				if !p.isSteer || p.committed || p.err != nil {
+					continue
+				}
+				emitRescued := p.emitEvent && !p.injectedByMethod
+				opID := p.operationID
+				if p.injectedByMethod {
+					opID = 0
+				}
+				rescued = append(rescued, queuedExternalPrompt{
+					operationID: opID,
+					message:     p.message,
+					images:      p.images,
+					emitEvent:   emitRescued,
+				})
+				p.emitEvent = false
+			}
+			if len(rescued) > 0 {
+				x.queue = append(rescued, x.queue...)
+			}
+		}
+
+		event := OperationEvent{OperationID: call.operationID, Command: CommandPrompt, Status: OperationCompleted, StopReason: v.stopReason}
+		if runErr != nil {
 			event.Status = OperationFailed
-			event.Error = err.Error()
+			event.Error = runErr.Error()
 			v.errorText = event.Error
 		}
-		if !x.closed && err == nil && v.stopReason != "cancelled" && len(x.queue) > 0 && x.service.ctx.Err() == nil && v.client.Alive() {
+		if canContinue && len(x.queue) > 0 {
 			next := x.queue[0]
 			x.queue = x.queue[1:]
+			close(run.turnDone)
+			run.turnDone = make(chan struct{})
+			run.turn++
 			x.service.events.publish(Event{SessionID: x.id, Value: SessionCatalogEvent{Change: SessionUpdated}})
-			x.service.events.publish(Event{SessionID: x.id, Value: event})
-			x.operation = next.operationID
-			nextCh, nextFirstErr, dispatchErr := x.dispatchPromptLocked(next.message, next.images)
+			if call.emitEvent {
+				x.service.events.publish(Event{SessionID: x.id, Value: event})
+			}
+			nextCall, nextCh, dispatchErr := x.dispatchPromptLocked(next.message, next.images, next.operationID, next.emitEvent)
 			if dispatchErr == nil {
+				run.prompts = []*externalPromptCall{nextCall}
+				run.inFlight = 1
+				run.cancelling = false
+				go func() { run.replies <- externalPromptReply{call: nextCall, resp: <-nextCh} }()
 				x.changedLocked()
 				x.service.events.publish(Event{SessionID: x.id, Value: SessionCatalogEvent{Change: SessionUpdated}})
 				x.mu.Unlock()
-				ch, firstError = nextCh, nextFirstErr
 				continue
 			}
 			v.errorText = dispatchErr.Error()
 			event = OperationEvent{OperationID: next.operationID, Command: CommandPrompt, Status: OperationFailed, Error: dispatchErr.Error()}
+			call = &externalPromptCall{operationID: next.operationID, emitEvent: next.emitEvent}
 		}
 		x.queue = nil
-		unlock()
-		close(x.done)
-		x.done = nil
+		run.unlock()
+		close(run.turnDone)
+		close(run.done)
+		x.active = nil
 		x.changedLocked()
 		x.service.events.publish(Event{SessionID: x.id, Value: SessionCatalogEvent{Change: SessionUpdated}})
-		x.service.events.publish(Event{SessionID: x.id, Value: event})
+		for _, p := range run.prompts {
+			if p != call && p.emitEvent {
+				ev := OperationEvent{OperationID: p.operationID, Command: CommandPrompt, Status: OperationCompleted, StopReason: p.stopReason}
+				if pErr := errors.Join(p.firstErr, p.err); pErr != nil {
+					ev.Status = OperationFailed
+					ev.Error = pErr.Error()
+				}
+				x.service.events.publish(Event{SessionID: x.id, Value: ev})
+			}
+		}
+		if call.emitEvent {
+			x.service.events.publish(Event{SessionID: x.id, Value: event})
+		}
 		x.mu.Unlock()
 		return
 	}
@@ -922,12 +1799,18 @@ func (x *externalSession) Dispose(ctx context.Context) error {
 func (x *externalSession) closeSession(ctx context.Context, deleteRemote bool) error {
 	x.gate.Lock()
 	defer x.gate.Unlock()
+	x.mu.Lock()
 	if x.closed {
+		x.mu.Unlock()
 		return nil
 	}
 	x.closed = true
-	x.mu.Lock()
-	done, v := x.done, x.view
+	run, v := x.active, x.view
+	var done chan struct{}
+	if run != nil {
+		run.cancelling = true
+		done = run.done
+	}
 	x.queue = nil
 	id := v.binding.RemoteID
 	x.mu.Unlock()
@@ -1038,7 +1921,10 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 		position = agent.ForkAt
 	}
 	x.gate.Lock()
-	if x.closed || s.ctx.Err() != nil {
+	x.mu.Lock()
+	closed := x.closed
+	x.mu.Unlock()
+	if closed || s.ctx.Err() != nil {
 		x.gate.Unlock()
 		return nil, ErrClosed
 	}
@@ -1063,7 +1949,7 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 	}
 	if !canFork {
 		x.gate.Unlock()
-		return nil, errors.New("当前外部 Agent 不支持直接分支，请使用交接派生")
+		return nil, errors.New("当前外部 Agent 不支持分支会话")
 	}
 	leafID := ""
 	if snap.LeafID != nil {
@@ -1071,7 +1957,7 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 	}
 	if leafID == "" || position != agent.ForkAt || command.EntryID != leafID {
 		x.gate.Unlock()
-		return nil, errors.New("当前外部 Agent 仅支持从对话末尾直接分支，历史消息请使用交接派生")
+		return nil, errors.New("当前外部 Agent 仅支持从对话末尾分支")
 	}
 	forkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	var cfg acp.Config
@@ -1111,7 +1997,6 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 		RemoteID: cfg.SessionID,
 		Model:    binding.Model,
 		Level:    binding.Level,
-		Handoff:  binding.Handoff,
 		Revision: 1,
 	}
 	if err := saveBackendJSON(s.bindingPath(newID), forked); err != nil {

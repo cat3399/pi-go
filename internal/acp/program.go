@@ -118,6 +118,14 @@ func (c Config) Option(category string) Option {
 	return Option{}
 }
 
+type SteerMode string
+
+const (
+	SteerNone   SteerMode = ""
+	SteerMethod SteerMode = "method" // ACP _session/steering extension
+	SteerPrompt SteerMode = "prompt" // Overlapping session/prompt (Antigravity >= 1.5.0)
+)
+
 type Capabilities struct {
 	LoadSession     bool `json:"loadSession"`
 	Image           bool `json:"image"`
@@ -128,6 +136,7 @@ type Capabilities struct {
 	List            bool `json:"list"`
 	Resume          bool `json:"resume"`
 	SystemPrompt    bool `json:"systemPrompt"`
+	Steer           bool `json:"steer"`
 }
 
 type Hello struct {
@@ -157,9 +166,64 @@ type Hello struct {
 					Append bool
 				}
 			} `json:"antigravity"`
+			Steering struct {
+				Supported bool
+			} `json:"steering"`
 		} `json:"_meta"`
 	}
 	AuthMethods []struct{ ID, Name, Type string }
+	Meta        struct {
+		Steering struct {
+			Supported bool
+		} `json:"steering"`
+	} `json:"_meta"`
+}
+
+func (a Adapter) SteerMode(h Hello) SteerMode {
+	if h.Meta.Steering.Supported || h.AgentCapabilities.Meta.Steering.Supported {
+		return SteerMethod
+	}
+	if a.ID == "antigravity" && versionAtLeast(h.AgentInfo.Version, 1, 5, 0) {
+		return SteerPrompt
+	}
+	return SteerNone
+}
+
+func versionAtLeast(raw string, major, minor, patch int) bool {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" {
+		return false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	nums := [3]int{}
+	for i := 0; i < len(parts) && i < 3; i++ {
+		if parts[i] == "" {
+			return false
+		}
+		val := 0
+		for j := 0; j < len(parts[i]); j++ {
+			ch := parts[i][j]
+			if ch < '0' || ch > '9' {
+				return false
+			}
+			val = val*10 + int(ch-'0')
+		}
+		nums[i] = val
+	}
+	if nums[0] != major {
+		return nums[0] > major
+	}
+	if nums[1] != minor {
+		return nums[1] > minor
+	}
+	return nums[2] >= patch
 }
 
 func (a Adapter) Capabilities(h Hello) Capabilities {
@@ -175,6 +239,7 @@ func (a Adapter) Capabilities(h Hello) Capabilities {
 		List:            sc.List != nil,
 		Resume:          sc.Resume != nil,
 		SystemPrompt:    a.supportsProtocolSystemPrompt(h) || a.ID == "opencode",
+		Steer:           a.SteerMode(h) != SteerNone,
 	}
 }
 
@@ -218,10 +283,68 @@ func (a Adapter) ApplySystemPrompt(h Hello, params map[string]any, prompt string
 
 type Update struct {
 	SessionUpdate, MessageID, ToolCallID, Name, Kind, Title, Status string
+	CompactionID, Reason, Error                                     string
+	Summary                                                         json.RawMessage
 	Content, RawInput, RawOutput, Locations, Cost                   json.RawMessage
+	Meta                                                            json.RawMessage `json:"_meta"`
 	ConfigOptions                                                   []Option
 	AvailableCommands                                               []struct{ Name, Description string }
-	Used, Size                                                      uint64
+	Used, Size, TokensBefore                                        uint64
+}
+
+// OpenCodeCompactionMeta holds OpenCode's session_info_update _meta["opencode/compaction"] payload.
+type OpenCodeCompactionMeta struct {
+	Status       string          `json:"status"`
+	MessageID    string          `json:"messageId"`
+	Reason       string          `json:"reason"`
+	Summary      json.RawMessage `json:"summary"`
+	TokensBefore uint64          `json:"tokensBefore"`
+	Error        string          `json:"error"`
+}
+
+// DecodeTextContent extracts plain text from an ACP text payload encoded as a
+// JSON string, a single ContentBlock object, or an array of ContentBlocks.
+func DecodeTextContent(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	type block struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	var single block
+	if json.Unmarshal(raw, &single) == nil && single.Text != "" {
+		return single.Text
+	}
+	var blocks []block
+	if json.Unmarshal(raw, &blocks) == nil {
+		var b strings.Builder
+		for _, item := range blocks {
+			if item.Text != "" {
+				b.WriteString(item.Text)
+			}
+		}
+		return b.String()
+	}
+	return ""
+}
+
+func (u Update) OpenCodeCompaction() (OpenCodeCompactionMeta, bool) {
+	if len(u.Meta) == 0 {
+		return OpenCodeCompactionMeta{}, false
+	}
+	var meta struct {
+		Compaction *OpenCodeCompactionMeta `json:"opencode/compaction"`
+	}
+	if json.Unmarshal(u.Meta, &meta) != nil || meta.Compaction == nil {
+		return OpenCodeCompactionMeta{}, false
+	}
+	return *meta.Compaction, true
 }
 
 func ModelName(backend, name string) string {

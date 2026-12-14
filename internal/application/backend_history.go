@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,24 +21,31 @@ import (
 // The volatile history supplies the normal paged read API. It is rebuilt from
 // session/load, never used as prompt context or persisted as a pi session.
 type backendHistory struct {
-	local           acp.LocalSession
-	outputs         map[string]acp.SearchRef
-	counts          agent.SessionStats
-	receipts        []backendReceipt
-	matchedReceipts int
-	nextReceipt     int
-	receipt         backendReceipt
-	projectedAt     time.Time
-	manager         *session.SessionManager
-	remoteIDs       map[string]string
-	provenance      llm.AssistantProvenance
-	user            []llm.UserContentBlock
-	userID          string
-	parts           []*messagePart
-	messageID       string
-	tools           map[string]*backendTool
-	toolOrder       []string
-	lastText        string
+	local              acp.LocalSession
+	outputs            map[string]acp.SearchRef
+	counts             agent.SessionStats
+	receipts           []backendReceipt
+	matchedReceipts    int
+	nextReceipt        int
+	receipt            backendReceipt
+	projectedAt        time.Time
+	manager            *session.SessionManager
+	remoteIDs          map[string]string
+	provenance         llm.AssistantProvenance
+	user               []llm.UserContentBlock
+	userID             string
+	parts              []*messagePart
+	messageID          string
+	tools              map[string]*backendTool
+	toolOrder          []string
+	lastText           string
+	seenCompactions    map[string]struct{}
+	pendingCompactions []acp.CompactionRecord
+	nextCompaction     int
+	replayUserCount    uint64
+	replayLastUserHash string
+	replayTurnMaxStep  int
+	replayGlobalStep   int
 }
 
 type messagePart struct {
@@ -60,7 +68,12 @@ type backendTool struct {
 
 func newBackendHistory(b backendBinding) (*backendHistory, error) {
 	var seq uint64
-	h := &backendHistory{provenance: llm.AssistantProvenance{Provider: b.Info.Backend, API: "acp", Model: "unknown"}, tools: map[string]*backendTool{}, remoteIDs: map[string]string{}}
+	h := &backendHistory{
+		provenance:      llm.AssistantProvenance{Provider: b.Info.Backend, API: "acp", Model: "unknown"},
+		tools:           map[string]*backendTool{},
+		remoteIDs:       map[string]string{},
+		seenCompactions: map[string]struct{}{},
+	}
 	manager, err := session.InMemorySessionManagerWithOptions(b.Info.CWD, session.ManagerOptions{
 		NewSession: session.NewSessionOptions{ID: b.Info.ID}, Now: h.now,
 		NewEntryID: func() (string, error) { seq++; return fmt.Sprintf("m%x", seq), nil },
@@ -70,6 +83,186 @@ func newBackendHistory(b backendBinding) (*backendHistory, error) {
 	}
 	h.manager = manager
 	return h, nil
+}
+
+const defaultExternalCompactionSummary = "外部 Agent 已完成上下文压缩。"
+
+func (h *backendHistory) appendCompaction(id, summary string, tokensBefore uint64, manual bool, at time.Time) (bool, error) {
+	if id != "" {
+		if _, seen := h.seenCompactions[id]; seen {
+			return false, nil
+		}
+	}
+	text := strings.TrimSpace(summary)
+	if text == "" {
+		text = defaultExternalCompactionSummary
+	}
+	details := map[string]any{}
+	if tokensBefore > 0 {
+		details["tokensBefore"] = tokensBefore
+	}
+	if manual {
+		details["kind"] = "manual"
+	}
+	var encodedDetails []byte
+	if len(details) > 0 {
+		var err error
+		encodedDetails, err = json.Marshal(details)
+		if err != nil {
+			return false, err
+		}
+	}
+	if at.IsZero() {
+		at = h.now()
+	}
+	msg, err := agentmsg.NewCustomText("compaction", text, true, encodedDetails, at)
+	if err != nil {
+		return false, err
+	}
+	if _, err := h.manager.AppendCustomMessage(context.Background(), msg); err != nil {
+		return false, err
+	}
+	if id != "" {
+		h.seenCompactions[id] = struct{}{}
+	}
+	return true, nil
+}
+
+func (h *backendHistory) setReplayCompactions(records []acp.CompactionRecord) {
+	h.pendingCompactions = append([]acp.CompactionRecord(nil), records...)
+	h.nextCompaction = 0
+}
+
+func (h *backendHistory) emitReplayCompaction(cp acp.CompactionRecord) error {
+	at := cp.CompletedAt
+	if at.IsZero() {
+		at = cp.CreatedAt
+	}
+	_, err := h.appendCompaction(cp.ID, cp.Summary, cp.TokensBefore, cp.Manual, at)
+	return err
+}
+
+func userBlocksText(blocks []llm.UserContentBlock) string {
+	var b strings.Builder
+	for _, block := range blocks {
+		if t, ok := block.(llm.TextBlock); ok {
+			b.WriteString(t.Text())
+		}
+	}
+	return b.String()
+}
+
+func parseAGYStepMessageID(messageID string) (int, bool) {
+	rest, ok := strings.CutPrefix(messageID, "step-")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (h *backendHistory) flushCompactionsBeforeUser(nextUserHash string) error {
+	if h.nextCompaction >= len(h.pendingCompactions) {
+		return nil
+	}
+	// If the upcoming user message matches a pending checkpoint's following
+	// user input, emit every pending checkpoint up through that match before
+	// starting the new turn. This handles both normal turns (including manual
+	// /compact) and leading checkpoints before pruned/archived early turns.
+	if nextUserHash != "" {
+		matchIdx := -1
+		for i := h.nextCompaction; i < len(h.pendingCompactions); i++ {
+			cp := h.pendingCompactions[i]
+			if cp.NextUserHash != nextUserHash {
+				continue
+			}
+			if h.replayTurnMaxStep > 0 && cp.AnchorUserStep >= 0 && h.replayTurnMaxStep < cp.AnchorUserStep {
+				continue
+			}
+			if h.replayUserCount > 0 && h.replayGlobalStep > 0 && cp.StepIndex <= h.replayGlobalStep && cp.AnchorUserHash != h.replayLastUserHash {
+				continue
+			}
+			matchIdx = i
+			break
+		}
+		if matchIdx >= 0 {
+			for h.nextCompaction <= matchIdx {
+				if err := h.emitReplayCompaction(h.pendingCompactions[h.nextCompaction]); err != nil {
+					return err
+				}
+				h.nextCompaction++
+			}
+			return nil
+		}
+	}
+	// Fallback when the following user message did not match by hash: if the
+	// previous replayed turn anchored the next pending checkpoint, flush it now.
+	if h.replayUserCount > 0 && h.replayLastUserHash != "" {
+		for h.nextCompaction < len(h.pendingCompactions) {
+			cp := h.pendingCompactions[h.nextCompaction]
+			if cp.AnchorUserHash != h.replayLastUserHash {
+				break
+			}
+			if h.replayTurnMaxStep > 0 && cp.AnchorUserStep >= 0 && h.replayTurnMaxStep < cp.AnchorUserStep {
+				break
+			}
+			if err := h.emitReplayCompaction(cp); err != nil {
+				return err
+			}
+			h.nextCompaction++
+		}
+	}
+	return nil
+}
+
+func (h *backendHistory) flushCompactionsBeforeStep(stepIdx int) error {
+	if stepIdx > h.replayTurnMaxStep {
+		h.replayTurnMaxStep = stepIdx
+	}
+	if stepIdx > h.replayGlobalStep {
+		h.replayGlobalStep = stepIdx
+	}
+	if h.nextCompaction >= len(h.pendingCompactions) || h.hasRunningTools() {
+		return nil
+	}
+	for h.nextCompaction < len(h.pendingCompactions) && h.pendingCompactions[h.nextCompaction].StepIndex < stepIdx {
+		if err := h.flushAssistant(nil, llm.Usage{}); err != nil {
+			return err
+		}
+		if err := h.emitReplayCompaction(h.pendingCompactions[h.nextCompaction]); err != nil {
+			return err
+		}
+		h.nextCompaction++
+	}
+	return nil
+}
+
+func (h *backendHistory) finishReplayCompactions() error {
+	defer func() {
+		for _, cp := range h.pendingCompactions {
+			if cp.ID != "" {
+				h.seenCompactions[cp.ID] = struct{}{}
+			}
+		}
+		h.pendingCompactions = nil
+	}()
+	for h.nextCompaction < len(h.pendingCompactions) {
+		cp := h.pendingCompactions[h.nextCompaction]
+		eligible := cp.NextUserStep < 0 ||
+			(h.replayLastUserHash != "" && cp.AnchorUserHash == h.replayLastUserHash && (h.replayTurnMaxStep == 0 || cp.AnchorUserStep < 0 || h.replayTurnMaxStep >= cp.AnchorUserStep)) ||
+			(h.replayGlobalStep > 0 && cp.StepIndex < h.replayGlobalStep)
+		if !eligible {
+			break
+		}
+		if err := h.emitReplayCompaction(cp); err != nil {
+			return err
+		}
+		h.nextCompaction++
+	}
+	return nil
 }
 
 func (h *backendHistory) appendWithRemoteID(m llm.ConversationMessage, err error, remoteID string) error {
@@ -102,11 +295,20 @@ func (h *backendHistory) flushUser() error {
 	if len(h.user) == 0 {
 		return nil
 	}
+	userHash := acp.HashNormalizedUserText(userBlocksText(h.user))
+	if err := h.flushCompactionsBeforeUser(userHash); err != nil {
+		return err
+	}
 	h.matchReplay()
 	h.projectedAt = h.receipt.Started
 	msg, msgErr := llm.NewUserContentMessage(h.user, h.now())
 	err := h.appendWithRemoteID(msg, msgErr, h.userID)
 	h.projectedAt = h.receipt.Ended
+	if err == nil {
+		h.replayUserCount++
+		h.replayLastUserHash = userHash
+		h.replayTurnMaxStep = 0
+	}
 	h.user = nil
 	h.userID = ""
 	return err
@@ -152,6 +354,15 @@ func (h *backendHistory) flushAssistant(tool *llm.ToolCallBlock, usage llm.Usage
 	h.parts = nil
 	h.messageID = ""
 	return err
+}
+
+func (h *backendHistory) hasRunningTools() bool {
+	for _, id := range h.toolOrder {
+		if !h.tools[id].finished {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *backendHistory) finish(usage llm.Usage) error {
@@ -215,6 +426,13 @@ func (h *backendHistory) update(u acp.Update, replay bool) error {
 	case "agent_message_chunk", "agent_thought_chunk":
 		if err := h.flushUser(); err != nil {
 			return err
+		}
+		if replay {
+			if stepIdx, ok := parseAGYStepMessageID(u.MessageID); ok {
+				if err := h.flushCompactionsBeforeStep(stepIdx); err != nil {
+					return err
+				}
+			}
 		}
 		var c contentBlock
 		if err := json.Unmarshal(u.Content, &c); err != nil {

@@ -15,7 +15,6 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/app"
-	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -27,7 +26,11 @@ func init() {
 	}
 	switch os.Args[1] {
 	case "models":
-		fmt.Println("test/a\ntest/b")
+		if os.Getenv("PI_ACP_FIXTURE_BACKEND") == "antigravity" {
+			fmt.Println("test-model\tTest Model")
+		} else {
+			fmt.Println("test/a\ntest/b")
+		}
 	case "acp":
 		serveFixture()
 	default:
@@ -45,16 +48,20 @@ func serveFixture() {
 			os.Exit(2)
 		}
 	}
+	sessionID := "opaque:id"
+	if sid := os.Getenv("PI_ACP_FIXTURE_SESSION_ID"); sid != "" {
+		sessionID = sid
+	}
 	reply := func(id int, data any) { send(obj{"id": id, "result": data}) }
 	update := func(u obj) {
-		send(obj{"method": "session/update", "params": obj{"sessionId": "opaque:id", "update": u}})
+		send(obj{"method": "session/update", "params": obj{"sessionId": sessionID, "update": u}})
 	}
 	chunk := func(kind, text string) {
 		update(obj{"sessionUpdate": kind + "_chunk", "content": obj{"type": "text", "text": text}})
 	}
 	model := "test/a"
 	config := func() obj {
-		return obj{"sessionId": "opaque:id", "configOptions": []any{obj{"category": "model", "id": "m", "currentValue": model, "options": []any{obj{"value": "test/a"}, obj{"value": "test/b"}}}}}
+		return obj{"sessionId": sessionID, "configOptions": []any{obj{"category": "model", "id": "m", "currentValue": model, "options": []any{obj{"value": "test/a"}, obj{"value": "test/b"}}}}}
 	}
 	tool := func(status string, live bool) {
 		kind := "tool_call"
@@ -64,13 +71,46 @@ func serveFixture() {
 		update(obj{"sessionUpdate": kind, "kind": "edit", "status": status, "toolCallId": "c1", "title": "change file", "rawInput": obj{"path": "sample"}, "content": []any{obj{"type": "diff", "path": "sample", "newText": "hello"}}})
 	}
 	var waiting int
-	sessionID := "opaque:id"
+	var waitingSteer int
+	var agSteerWait int
+	var agSteerID int
 	sessionCaps := obj{"close": obj{}}
 	if os.Getenv("PI_ACP_FIXTURE_DELETE") == "yes" {
 		sessionCaps["delete"] = obj{}
 	}
 	if os.Getenv("PI_ACP_FIXTURE_FORK") == "yes" {
 		sessionCaps["fork"] = obj{}
+	}
+	agentName := "OpenCode"
+	agentVersion := "test"
+	if os.Getenv("PI_ACP_FIXTURE_BACKEND") == "antigravity" {
+		agentName = "antigravity"
+		agentVersion = "1.5.29"
+		model = "test-model"
+	}
+	if v := os.Getenv("PI_ACP_FIXTURE_VERSION"); v != "" {
+		agentVersion = v
+	}
+	initResult := obj{
+		"protocolVersion":   1,
+		"agentCapabilities": obj{"loadSession": true, "sessionCapabilities": sessionCaps},
+		"agentInfo":         obj{"name": agentName, "version": agentVersion},
+	}
+	if os.Getenv("PI_ACP_FIXTURE_STEER_METHOD") == "yes" {
+		initResult["_meta"] = obj{"steering": obj{"supported": true}}
+	}
+	if agentName == "antigravity" {
+		config = func() obj {
+			return obj{"sessionId": sessionID, "configOptions": []any{obj{"category": "model", "id": "m", "currentValue": model, "options": []any{obj{"value": "test-model"}}}}}
+		}
+	}
+	logPrompt := func(entry string) {
+		if logPath := os.Getenv("PI_ACP_FIXTURE_PROMPTS"); logPath != "" {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+				_, _ = fmt.Fprintln(f, entry)
+				_ = f.Close()
+			}
+		}
 	}
 	if capture := os.Getenv("PI_ACP_FIXTURE_CAPTURE"); capture != "" {
 		payload := obj{
@@ -102,7 +142,7 @@ func serveFixture() {
 		}
 		switch m.Method {
 		case "initialize":
-			reply(m.ID, obj{"protocolVersion": 1, "agentCapabilities": obj{"loadSession": true, "sessionCapabilities": sessionCaps}, "agentInfo": obj{"name": "OpenCode", "version": "test"}})
+			reply(m.ID, initResult)
 		case "session/new":
 			reply(m.ID, config())
 		case "session/load":
@@ -110,11 +150,26 @@ func serveFixture() {
 				os.Exit(3)
 			}
 			sessionID = m.Params.SessionID
-			if data, err := os.ReadFile("remote"); err == nil {
-				chunk("user_message", string(data))
-				chunk("agent_thought", "think")
-				tool("completed", false)
+			switch os.Getenv("PI_ACP_FIXTURE_REPLAY_MODE") {
+			case "opencode-compact":
+				chunk("user_message", "hi")
 				chunk("agent_message", "hello")
+				chunk("user_message", "/compact")
+				update(obj{"sessionUpdate": "session_info_update", "_meta": obj{"opencode/compaction": obj{"status": "completed", "messageId": "msg_cmp_1", "reason": "manual"}}})
+			case "agy-checkpoints":
+				chunk("user_message", "after early archive")
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-1455", "content": obj{"type": "text", "text": "step 1455 ok"}})
+				chunk("user_message", "mid-turn auto task")
+				update(obj{"sessionUpdate": "agent_thought_chunk", "messageId": "step-1507", "content": obj{"type": "text", "text": "before auto compact"}})
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-1724", "content": obj{"type": "text", "text": "after auto compact"}})
+				chunk("user_message", "/compact")
+			default:
+				if data, err := os.ReadFile("remote"); err == nil {
+					chunk("user_message", string(data))
+					chunk("agent_thought", "think")
+					tool("completed", false)
+					chunk("agent_message", "hello")
+				}
 			}
 			reply(m.ID, obj{"sessionId": sessionID, "configOptions": config()["configOptions"]})
 		case "session/fork":
@@ -130,23 +185,130 @@ func serveFixture() {
 			}
 			model = m.Params.Value
 			reply(m.ID, config())
+		case "_session/steering":
+			value := m.Params.Prompt[0].Text
+			logPrompt("steer:" + value)
+			switch value {
+			case "race-prompt-required":
+				reply(m.ID, obj{"outcome": "promptRequired", "reason": "noRunningTurn"})
+				if waitingSteer != 0 {
+					id := waitingSteer
+					waitingSteer = 0
+					chunk("agent_message", "primary-done")
+					reply(id, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 10, "outputTokens": 4}})
+				}
+			case "race-already-idle":
+				if waitingSteer != 0 {
+					id := waitingSteer
+					waitingSteer = 0
+					chunk("agent_message", "primary-finished")
+					reply(id, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 10, "outputTokens": 4}})
+					time.Sleep(40 * time.Millisecond)
+				}
+				reply(m.ID, obj{"outcome": "promptRequired", "reason": "noRunningTurn"})
+			default:
+				reply(m.ID, obj{"outcome": "injected"})
+				if waitingSteer != 0 {
+					id := waitingSteer
+					waitingSteer = 0
+					chunk("agent_message", "steered:"+value)
+					reply(id, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 30, "outputTokens": 12}})
+				}
+			}
 		case "session/prompt":
 			value := m.Params.Prompt[0].Text
 			switch value {
 			case "wait":
 				waiting = m.ID
 				chunk("agent_thought", "waiting")
+			case "wait-steer":
+				waitingSteer = m.ID
+				logPrompt("prompt:" + value)
+				chunk("agent_message", "before-steer")
+			case "wait-tool-cancel":
+				waiting = m.ID
+				logPrompt("prompt:" + value)
+				tool("in_progress", true)
+			case "wait-ag":
+				agSteerWait = m.ID
+				logPrompt("prompt:" + value)
+				chunk("agent_message", "ag-before")
+			case "wait-ag-cancel":
+				agSteerWait = m.ID
+				logPrompt("prompt:" + value)
+				chunk("agent_thought", "ag-working")
+			case "ag-steer-early-p1":
+				logPrompt("ag-steer:" + value)
+				if agSteerWait != 0 {
+					p1 := agSteerWait
+					agSteerWait = 0
+					// Resolve P1 early while P2 continues streaming.
+					reply(p1, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 10, "outputTokens": 3}})
+				}
+				time.Sleep(40 * time.Millisecond)
+				chunk("agent_message", "ag-after")
+				reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 20, "outputTokens": 7}})
+			case "ag-steer-busy":
+				if agSteerWait != 0 {
+					// Reject overlapping prompt with -32603, then finish P1 shortly after.
+					send(obj{"id": m.ID, "error": obj{"code": -32603, "message": "Can't add this prompt to session"}})
+					p1 := agSteerWait
+					agSteerWait = 0
+					go func() {
+						time.Sleep(40 * time.Millisecond)
+						chunk("agent_message", "p1-completed")
+						reply(p1, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 11, "outputTokens": 4}})
+					}()
+				} else {
+					logPrompt("prompt:" + value)
+					chunk("agent_message", "fallback-ran")
+					reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 12, "outputTokens": 5}})
+				}
+			case "ag-steer-hold":
+				if agSteerWait != 0 {
+					agSteerID = m.ID
+				} else {
+					logPrompt("prompt:" + value)
+					chunk("agent_message", "rescued-steer-ran")
+					reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 9, "outputTokens": 4}})
+				}
 			case "finish-wait-now":
+				reply(m.ID, obj{"stopReason": "end_turn"})
+			case "/compact wait":
+				waiting = m.ID
+				update(obj{"sessionUpdate": "session_info_update", "_meta": obj{"opencode/compaction": obj{"status": "started", "messageId": "msg_wait", "reason": "manual"}}})
+			case "/compact":
+				switch os.Getenv("PI_ACP_FIXTURE_COMPACT_MODE") {
+				case "opencode":
+					update(obj{"sessionUpdate": "session_info_update", "_meta": obj{"opencode/compaction": obj{"status": "started", "messageId": "msg_cmp_live", "reason": "manual"}}})
+					time.Sleep(30 * time.Millisecond)
+					update(obj{"sessionUpdate": "session_info_update", "_meta": obj{"opencode/compaction": obj{"status": "completed", "messageId": "msg_cmp_live", "reason": "manual"}}})
+					reply(m.ID, obj{"stopReason": "end_turn"})
+				case "standard-acp":
+					update(obj{"sessionUpdate": "compaction_update", "compactionId": "cmp_std_1", "status": "in_progress", "reason": "manual", "tokensBefore": 88000})
+					update(obj{"sessionUpdate": "compaction_summary_chunk", "compactionId": "cmp_std_1", "content": obj{"type": "text", "text": "## Standard\n"}})
+					update(obj{"sessionUpdate": "compaction_summary_chunk", "compactionId": "cmp_std_1", "content": obj{"type": "text", "text": "Summary body."}})
+					update(obj{"sessionUpdate": "compaction_update", "compactionId": "cmp_std_1", "status": "completed", "reason": "manual", "tokensBefore": 88000})
+					reply(m.ID, obj{"stopReason": "end_turn"})
+				case "agy-silent":
+					if trPath := os.Getenv("PI_ACP_FIXTURE_WRITE_AGY_TRANSCRIPT"); trPath != "" {
+						line := `{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-14T10:00:00Z","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>"}` + "\n" +
+							`{"step_index":3,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-14T10:00:05Z","input_tokens":12000,"cache_read_tokens":34000,"content":"<summary>\n## AGY Local Summary\nPreserved context.\n</summary>"}` + "\n"
+						_ = os.MkdirAll(filepath.Dir(trPath), 0o755)
+						_ = os.WriteFile(trPath, []byte(line), 0o600)
+					}
+					update(obj{"sessionUpdate": "usage_update", "used": 2500, "size": 100000})
+					reply(m.ID, obj{"stopReason": "end_turn"})
+				default:
+					reply(m.ID, obj{"stopReason": "end_turn"})
+				}
+			case "/compact fallback":
+				update(obj{"sessionUpdate": "usage_update", "used": 2500, "size": 100000})
 				reply(m.ID, obj{"stopReason": "end_turn"})
 			case "disconnected":
 				os.Exit(5)
 			default:
-				if logPath := os.Getenv("PI_ACP_FIXTURE_PROMPTS"); logPath != "" {
-					if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-						_, _ = fmt.Fprintln(f, value)
-						_ = f.Close()
-					}
-				}
+				logPrompt(value)
 				if os.WriteFile("remote", []byte(value), 0600) != nil {
 					os.Exit(6)
 				}
@@ -164,22 +326,34 @@ func serveFixture() {
 				reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 21, "outputTokens": 5}})
 			}
 		case "session/cancel":
-			reply(waiting, obj{"stopReason": "cancelled"})
+			if waiting != 0 {
+				reply(waiting, obj{"stopReason": "cancelled"})
+				waiting = 0
+			}
+			if agSteerWait != 0 {
+				reply(agSteerWait, obj{"stopReason": "cancelled"})
+				agSteerWait = 0
+			}
+			if agSteerID != 0 {
+				reply(agSteerID, obj{"stopReason": "cancelled"})
+				agSteerID = 0
+			}
 		case "session/close":
 			reply(m.ID, obj{})
 		}
 	}
 }
 
-func fixtureBackend(t *testing.T) (*Service, BackendSettings) {
+func fixtureBackendNamed(t *testing.T, backendID, binaryName, defaultModel string) (*Service, BackendSettings) {
 	t.Helper()
 	t.Setenv("PI_ACP_FIXTURE", "yes")
+	t.Setenv("PI_ACP_FIXTURE_BACKEND", backendID)
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "opencode")
+	path := filepath.Join(t.TempDir(), binaryName)
 	if runtime.GOOS == "windows" {
 		path += ".exe"
 	}
@@ -192,12 +366,17 @@ func fixtureBackend(t *testing.T) (*Service, BackendSettings) {
 			t.Fatal(err)
 		}
 	}
-	settings := BackendSettings{Enabled: true, Executable: path, DefaultModel: "test/b"}
+	settings := BackendSettings{Enabled: true, Executable: path, DefaultModel: defaultModel}
 	s := backendService(t, app.ProductionConfig{AgentDir: t.TempDir(), WorkingDir: t.TempDir()}, false)
-	if err = s.SaveBackend("opencode", settings); err != nil {
+	if err = s.SaveBackend(backendID, settings); err != nil {
 		t.Fatal(err)
 	}
 	return s, settings
+}
+
+func fixtureBackend(t *testing.T) (*Service, BackendSettings) {
+	t.Helper()
+	return fixtureBackendNamed(t, "opencode", "opencode", "test/b")
 }
 
 func backendService(t *testing.T, p app.ProductionConfig, native bool) *Service {
@@ -384,7 +563,7 @@ func TestExternalLiveCancelAndDisconnect(t *testing.T) {
 	}
 }
 
-func TestExternalAwarenessQueueForkHandoffAndDelete(t *testing.T) {
+func TestExternalAwarenessQueueForkAndDelete(t *testing.T) {
 	ctx := t.Context()
 	capture := filepath.Join(t.TempDir(), "env.json")
 	deleted := filepath.Join(t.TempDir(), "deleted.txt")
@@ -411,7 +590,7 @@ func TestExternalAwarenessQueueForkHandoffAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.Backend.Capabilities.Delete || !state.Backend.Capabilities.Fork || !state.Backend.Capabilities.SystemPrompt {
+	if !state.Backend.Capabilities.Delete || !state.Backend.Capabilities.Fork || !state.Backend.Capabilities.SystemPrompt || state.Backend.Capabilities.Steer {
 		t.Fatalf("unexpected capabilities: %+v", state.Backend.Capabilities)
 	}
 	rawEnv, err := os.ReadFile(capture)
@@ -504,9 +683,9 @@ func TestExternalAwarenessQueueForkHandoffAndDelete(t *testing.T) {
 		t.Fatalf("expected remote assistant anchor remote-a1, got %q", remoteAnchor)
 	}
 
-	// Midpoint branch fork rejected; leaf branch fork succeeds.
-	if _, err := s.Dispatch(ctx, state.SessionID, ForkCommand{EntryID: snap.Entries[0].ID(), Position: agent.ForkAt}); err == nil || !strings.Contains(err.Error(), "对话末尾") {
-		t.Fatalf("expected midpoint external fork error mentioning leaf, got: %v", err)
+	// Midpoint branch fork rejected (without handoff fallback); leaf branch fork succeeds.
+	if _, err := s.Dispatch(ctx, state.SessionID, ForkCommand{EntryID: snap.Entries[0].ID(), Position: agent.ForkAt}); err == nil || !strings.Contains(err.Error(), "对话末尾") || strings.Contains(err.Error(), "交接") {
+		t.Fatalf("expected midpoint external fork error mentioning leaf only, got: %v", err)
 	}
 	forkRes, err := s.Dispatch(ctx, state.SessionID, ForkCommand{EntryID: *snap.LeafID, Position: agent.ForkAt})
 	if err != nil {
@@ -515,76 +694,6 @@ func TestExternalAwarenessQueueForkHandoffAndDelete(t *testing.T) {
 	forkID := *forkRes.(ForkResult).SessionID
 	if forkID == "" || forkID == state.SessionID {
 		t.Fatalf("invalid forked id %q", forkID)
-	}
-
-	// Cross-backend handoff: external -> external (injects reference into append prompt, not user text).
-	handoffExt, err := s.NewSession(ctx, NewSessionOptions{
-		CWD:     s.DefaultCWD(),
-		Backend: "opencode",
-		Handoff: &SessionHandoff{SourceSessionID: state.SessionID, SourceEntryID: snap.Entries[0].ID(), Note: "focus tests"},
-	})
-	if err != nil {
-		t.Fatalf("external handoff failed: %v", err)
-	}
-	handoffPromptBytes, err := os.ReadFile(s.runtimePromptPath(handoffExt.SessionID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(handoffPromptBytes), state.SessionID) || !strings.Contains(string(handoffPromptBytes), "--to "+snap.Entries[0].ID()) || !strings.Contains(string(handoffPromptBytes), "focus tests") {
-		t.Fatalf("handoff prompt missing reference: %s", handoffPromptBytes)
-	}
-
-	// Native source -> verify resolveHandoff with position=before resolves parent ID cleanly.
-	nativeMgr, err := session.CreateSessionManager(s.DefaultCWD(), filepath.Join(s.paths.AgentDir, "sessions", "native-test"), session.NewSessionOptions{ID: "native-src"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	u1, err := nativeMgr.AppendLLMMessage(ctx, mustUserMessage(t, "first"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	a1Block, err := llm.NewTextBlock("reply")
-	if err != nil {
-		t.Fatal(err)
-	}
-	a1Msg, err := llm.NewAssistantRichMessage([]llm.AssistantBlock{a1Block}, llm.FinishStop, llm.Usage{}, time.Now(), llm.AssistantProvenance{Provider: "test", API: "test", Model: "m"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a1, err := nativeMgr.AppendLLMMessage(ctx, a1Msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u2, err := nativeMgr.AppendLLMMessage(ctx, mustUserMessage(t, "second"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := nativeMgr.Close(); err != nil {
-		t.Fatal(err)
-	}
-	resolved, err := s.resolveHandoff(ctx, &SessionHandoff{SourceSessionID: "native-src", SourceEntryID: u2.ID(), Position: "before"})
-	if err != nil || resolved.CutoffEntryID != a1.ID() {
-		t.Fatalf("unexpected resolved before-handoff: %+v %v", resolved, err)
-	}
-	if _, err := s.resolveHandoff(ctx, &SessionHandoff{SourceSessionID: "native-src", SourceEntryID: u1.ID(), Position: "before"}); err == nil {
-		t.Fatal("expected before-first-entry handoff to error")
-	}
-
-	// Cross-backend handoff: external -> native commits a pi-go.context-handoff.v1 entry referencing the external source.
-	nativeTarget, err := s.NewSession(ctx, NewSessionOptions{
-		CWD:     s.DefaultCWD(),
-		Handoff: &SessionHandoff{SourceSessionID: state.SessionID, SourceEntryID: snap.Entries[0].ID(), Note: "continue natively"},
-	})
-	if err != nil {
-		t.Fatalf("external -> native handoff failed: %v", err)
-	}
-	nativeSnap, err := s.SnapshotSession(nativeTarget.SessionID, "")
-	if err != nil || len(nativeSnap.Entries) == 0 {
-		t.Fatalf("unexpected native handoff snapshot: %+v %v", nativeSnap, err)
-	}
-	handoffEntry, ok := nativeSnap.Entries[len(nativeSnap.Entries)-1].ContextHandoff()
-	if !ok || !strings.Contains(handoffEntry.Text, state.SessionID) || !strings.Contains(handoffEntry.Text, "--to "+snap.Entries[0].ID()) || !strings.Contains(handoffEntry.Text, "continue natively") {
-		t.Fatalf("unexpected native handoff entry: ok=%v %+v", ok, handoffEntry)
 	}
 
 	// Deleting external session triggers remote session/delete and cleans metadata + prompt file.
@@ -601,15 +710,569 @@ func TestExternalAwarenessQueueForkHandoffAndDelete(t *testing.T) {
 	}
 }
 
-func mustUserMessage(t *testing.T, text string) llm.ConversationMessage {
+func waitExternalStreaming(t *testing.T, s *Service, id string) {
 	t.Helper()
-	block, err := llm.NewTextBlock(text)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		live, active, err := s.ReadLiveSession(id)
+		if err != nil || !active {
+			t.Fatalf("live read while streaming: active=%v err=%v", active, err)
+		}
+		if live.PromptRunning && live.State.Agent.Streaming != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for external streaming chunk")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitExternalIdle(t *testing.T, s *Service, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		live, active, err := s.ReadLiveSession(id)
+		if err != nil || !active {
+			t.Fatalf("live read waiting for idle: active=%v err=%v", active, err)
+		}
+		if !live.PromptRunning {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for external session to settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestExternalOpenCodeSteerAndFollowUp(t *testing.T) {
+	ctx := t.Context()
+	prompts := filepath.Join(t.TempDir(), "prompts.txt")
+	t.Setenv("PI_ACP_FIXTURE_STEER_METHOD", "yes")
+	t.Setenv("PI_ACP_FIXTURE_PROMPTS", prompts)
+
+	s, _ := fixtureBackend(t)
+	state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "opencode"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg, err := llm.NewUserContentMessage([]llm.UserContentBlock{block}, time.Now())
+	id := state.SessionID
+	if !state.Backend.Capabilities.Steer {
+		t.Fatalf("expected Steer capability true, got %+v", state.Backend.Capabilities)
+	}
+
+	// Standalone SteerCommand while idle is rejected cleanly.
+	if _, err := s.Dispatch(ctx, id, SteerCommand{Message: "too-early"}); err == nil {
+		t.Fatal("expected idle SteerCommand to fail")
+	}
+
+	// 1) Mid-run steer via _session/steering -> injected.
+	events, err := s.SubscribeReadEvents(ReadEventOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return msg
+	defer events.Close()
+
+	p1Res, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-steer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1Op := p1Res.(PromptStartedResult).OperationID
+	waitExternalStreaming(t, s, id)
+
+	steerRes, err := s.Dispatch(ctx, id, PromptCommand{Message: "adjust-course", StreamingBehavior: agent.StreamingSteer})
+	if err != nil {
+		t.Fatalf("steer prompt failed: %v", err)
+	}
+	steerOp := steerRes.(PromptStartedResult).OperationID
+	if steerOp == p1Op {
+		t.Fatalf("expected distinct operation IDs, got %d", steerOp)
+	}
+
+	seenOps := map[uint64]OperationEvent{}
+	for len(seenOps) < 2 {
+		ev := awaitExternal(t, events)
+		seenOps[ev.OperationID] = ev
+	}
+	if seenOps[p1Op].Status != OperationCompleted || seenOps[steerOp].Status != OperationCompleted {
+		t.Fatalf("unexpected operation events: %+v", seenOps)
+	}
+	waitExternalIdle(t, s, id)
+
+	snap, err := s.SnapshotSession(id, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOrder := []string{"wait-steer", "before-steer", "adjust-course", "steered:adjust-course"}
+	if len(snap.Entries) != len(wantOrder) {
+		t.Fatalf("entries len=%d, want %d", len(snap.Entries), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if !strings.Contains(string(snap.Entries[i].RawJSON()), want) {
+			t.Fatalf("entry[%d] = %s, want substring %q", i, snap.Entries[i].RawJSON(), want)
+		}
+	}
+	statsRes, err := s.Dispatch(ctx, id, GetSessionStatsCommand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := statsRes.(GetSessionStatsResult)
+	if stats.Stats.Tokens.Total != 42 || stats.Accounting.Latest == nil || stats.Accounting.Latest.Output != 12 {
+		t.Fatalf("unexpected stats after steer: %+v %+v", stats.Stats, stats.Accounting)
+	}
+
+	// 2) promptRequired race while turn is still settling: steer prepends ahead of FollowUpCommand.
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-steer"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalStreaming(t, s, id)
+	if _, err := s.Dispatch(ctx, id, FollowUpCommand{Message: "queued-later"}); err != nil {
+		t.Fatalf("FollowUpCommand failed: %v", err)
+	}
+	if _, err := s.Dispatch(ctx, id, SteerCommand{Message: "race-prompt-required"}); err != nil {
+		t.Fatalf("SteerCommand promptRequired fallback failed: %v", err)
+	}
+	waitExternalIdle(t, s, id)
+
+	// 3) promptRequired race after turn has already finished settling locally:
+	// PromptCommand{StreamingSteer} falls through cleanly to start a normal prompt.
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-steer"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalStreaming(t, s, id)
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "race-already-idle", StreamingBehavior: agent.StreamingSteer}); err != nil {
+		t.Fatalf("Steer prompt fallthrough failed: %v", err)
+	}
+	waitExternalIdle(t, s, id)
+
+	// 4) Abort while tool is running with deferred steer + queued follow_up:
+	// both survive Abort and execute in steer-then-followUp order.
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-tool-cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		live, active, err := s.ReadLiveSession(id)
+		if err != nil || !active {
+			t.Fatalf("waiting for running tool: active=%v err=%v", active, err)
+		}
+		if len(live.State.Agent.ToolsRunning) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for running tool")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "steer-while-tool", StreamingBehavior: agent.StreamingSteer}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "followup-after-abort", StreamingBehavior: agent.StreamingFollowUp}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispatch(ctx, id, AbortCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalIdle(t, s, id)
+
+	gotLog, err := os.ReadFile(prompts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLines := []string{
+		"prompt:wait-steer",
+		"steer:adjust-course",
+		"prompt:wait-steer",
+		"steer:race-prompt-required",
+		"race-prompt-required",
+		"queued-later",
+		"prompt:wait-steer",
+		"steer:race-already-idle",
+		"race-already-idle",
+		"prompt:wait-tool-cancel",
+		"steer:steer-while-tool",
+		"steer-while-tool",
+		"followup-after-abort",
+	}
+	if got := strings.TrimSpace(string(gotLog)); got != strings.Join(wantLines, "\n") {
+		t.Fatalf("unexpected prompt/steer order:\ngot:\n%s\nwant:\n%s", got, strings.Join(wantLines, "\n"))
+	}
+}
+
+func TestExternalAntigravityPromptSteer(t *testing.T) {
+	ctx := t.Context()
+	prompts := filepath.Join(t.TempDir(), "prompts.txt")
+	t.Setenv("PI_ACP_FIXTURE_PROMPTS", prompts)
+
+	s, _ := fixtureBackendNamed(t, "antigravity", "agy", "test-model")
+	state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := state.SessionID
+	if !state.Backend.Capabilities.Steer {
+		t.Fatalf("expected antigravity 1.5.29 Steer capability true, got %+v", state.Backend.Capabilities)
+	}
+
+	events, err := s.SubscribeReadEvents(ReadEventOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+
+	// 1) Overlapping session/prompt steer where P1 resolves early while P2 keeps streaming.
+	p1Res, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1Op := p1Res.(PromptStartedResult).OperationID
+	waitExternalStreaming(t, s, id)
+
+	p2Res, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-steer-early-p1", StreamingBehavior: agent.StreamingSteer})
+	if err != nil {
+		t.Fatalf("antigravity steer prompt failed: %v", err)
+	}
+	p2Op := p2Res.(PromptStartedResult).OperationID
+
+	ev1 := awaitExternal(t, events)
+	if ev1.OperationID != p1Op || ev1.Status != OperationCompleted {
+		t.Fatalf("expected P1 to complete first, got %+v", ev1)
+	}
+	// Session must remain busy while P2 is still streaming!
+	liveMid, active, err := s.ReadLiveSession(id)
+	if err != nil || !active || !liveMid.PromptRunning {
+		t.Fatalf("session flipped idle prematurely after P1 early resolve: active=%v running=%v err=%v", active, liveMid.PromptRunning, err)
+	}
+	ev2 := awaitExternal(t, events)
+	if ev2.OperationID != p2Op || ev2.Status != OperationCompleted {
+		t.Fatalf("expected P2 to complete second, got %+v", ev2)
+	}
+	waitExternalIdle(t, s, id)
+
+	snap, err := s.SnapshotSession(id, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOrder := []string{"wait-ag", "ag-before", "ag-steer-early-p1", "ag-after"}
+	if len(snap.Entries) != len(wantOrder) {
+		t.Fatalf("entries len=%d, want %d", len(snap.Entries), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if !strings.Contains(string(snap.Entries[i].RawJSON()), want) {
+			t.Fatalf("entry[%d] = %s, want %q", i, snap.Entries[i].RawJSON(), want)
+		}
+	}
+	statsRes, err := s.Dispatch(ctx, id, GetSessionStatsCommand{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := statsRes.(GetSessionStatsResult)
+	if stats.Stats.Tokens.Input != 30 || stats.Stats.Tokens.Output != 10 || stats.Accounting.Latest == nil || stats.Accounting.Latest.Output != 7 {
+		t.Fatalf("unexpected combined usage stats: %+v %+v", stats.Stats, stats.Accounting)
+	}
+
+	// 2) Non-fatal -32603 rejection on P2 does not disturb P1 and falls back ahead of follow-up queue.
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalStreaming(t, s, id)
+	if _, err := s.Dispatch(ctx, id, FollowUpCommand{Message: "after-fallback"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-steer-busy", StreamingBehavior: agent.StreamingSteer}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalIdle(t, s, id)
+
+	gotLog, err := os.ReadFile(prompts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLines := []string{
+		"prompt:wait-ag",
+		"ag-steer:ag-steer-early-p1",
+		"prompt:wait-ag",
+		"prompt:ag-steer-busy",
+		"after-fallback",
+	}
+	if got := strings.TrimSpace(string(gotLog)); got != strings.Join(wantLines, "\n") {
+		t.Fatalf("unexpected antigravity prompt order:\ngot:\n%s\nwant:\n%s", got, strings.Join(wantLines, "\n"))
+	}
+
+	// 3) Abort while an uncommitted steer and follow-up are pending:
+	// both survive Abort and execute automatically (steer first, then follow-up).
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag-cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalStreaming(t, s, id)
+	if _, err := s.Dispatch(ctx, id, SteerCommand{Message: "ag-steer-hold"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-followup-after-abort", StreamingBehavior: agent.StreamingFollowUp}); err != nil {
+		t.Fatal(err)
+	}
+	busyState, ok, err := s.LiveState(id)
+	if err != nil || !ok || !busyState.IsPromptRunning ||
+		len(busyState.QueuedMessages.Steering) != 1 || busyState.QueuedMessages.Steering[0] != "ag-steer-hold" ||
+		len(busyState.QueuedMessages.FollowUp) != 1 || busyState.QueuedMessages.FollowUp[0] != "ag-followup-after-abort" {
+		t.Fatalf("expected uncommitted steer + followUp visible in queue: %+v ok=%v err=%v", busyState, ok, err)
+	}
+	if _, err := s.Dispatch(ctx, id, AbortCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalIdle(t, s, id)
+
+	gotLog, err = os.ReadFile(prompts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterAbort := []string{
+		"prompt:wait-ag",
+		"ag-steer:ag-steer-early-p1",
+		"prompt:wait-ag",
+		"prompt:ag-steer-busy",
+		"after-fallback",
+		"prompt:wait-ag-cancel",
+		"prompt:ag-steer-hold",
+		"ag-followup-after-abort",
+	}
+	if got := strings.TrimSpace(string(gotLog)); got != strings.Join(wantAfterAbort, "\n") {
+		t.Fatalf("unexpected antigravity order after abort rescue:\ngot:\n%s\nwant:\n%s", got, strings.Join(wantAfterAbort, "\n"))
+	}
+
+	// 4) Abort with empty queue stops cleanly with stopReason=cancelled.
+	if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag-cancel"}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalStreaming(t, s, id)
+	if _, err := s.Dispatch(ctx, id, AbortCommand{}); err != nil {
+		t.Fatal(err)
+	}
+	waitExternalIdle(t, s, id)
+	afterAbort, ok, err := s.LiveState(id)
+	if err != nil || !ok || afterAbort.Backend.StopReason != "cancelled" || afterAbort.PendingMessageCount != 0 {
+		t.Fatalf("unexpected state after empty-queue cancel: %+v ok=%v err=%v", afterAbort, ok, err)
+	}
+}
+
+func TestExternalCompactionProtocolAndLocal(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("opencode live, abort_compaction, and session/load replay", func(t *testing.T) {
+		t.Setenv("PI_ACP_FIXTURE_COMPACT_MODE", "opencode")
+		s, _ := fixtureBackend(t)
+		state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "opencode"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := state.SessionID
+
+		// Establish prior context usage (26 tokens) so manual compaction records tokensBefore.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "hello"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		// Live /compact with OpenCode _meta["opencode/compaction"] started -> completed.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "/compact"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		runs, err := s.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs.Page.Items) != 2 {
+			t.Fatalf("expected 2 runs, got %d", len(runs.Page.Items))
+		}
+		compactRun := runs.Page.Items[1]
+		if compactRun.Result == nil || compactRun.Run.ProcessCount != 0 {
+			t.Fatalf("expected standalone /compact run Result promoted with ProcessCount=0, got %+v", compactRun.Run)
+		}
+		raw := string(compactRun.Result.RawJSON())
+		if !strings.Contains(raw, `"customType":"compaction"`) || !strings.Contains(raw, `"kind":"manual"`) || !strings.Contains(raw, `"tokensBefore":26`) {
+			t.Fatalf("unexpected compaction entry: %s", raw)
+		}
+
+		// AbortCompactionCommand must cleanly cancel an in-flight external compaction.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "/compact wait"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			st, ok, err := s.LiveState(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok && st.IsCompacting && st.Phase == agent.PhaseCompacting {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for IsCompacting, got %+v", st)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := s.Dispatch(ctx, id, AbortCompactionCommand{}); err != nil {
+			t.Fatalf("AbortCompactionCommand failed: %v", err)
+		}
+		waitExternalIdle(t, s, id)
+		afterAbort, ok, err := s.LiveState(id)
+		if err != nil || !ok || afterAbort.IsCompacting || afterAbort.Backend.StopReason != "cancelled" {
+			t.Fatalf("unexpected state after abort_compaction: %+v ok=%v err=%v", afterAbort, ok, err)
+		}
+
+		// Reopen with OpenCode session/load replay containing completed compaction meta.
+		t.Setenv("PI_ACP_FIXTURE_REPLAY_MODE", "opencode-compact")
+		s2 := backendService(t, s.production, false)
+		replayedRuns, err := s2.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(replayedRuns.Page.Items) != 2 || replayedRuns.Page.Items[1].Result == nil {
+			t.Fatalf("unexpected replayed opencode compaction runs: %+v", replayedRuns.Page.Items)
+		}
+		if !strings.Contains(string(replayedRuns.Page.Items[1].Result.RawJSON()), `"customType":"compaction"`) {
+			t.Fatalf("replayed /compact result missing compaction entry: %s", replayedRuns.Page.Items[1].Result.RawJSON())
+		}
+	})
+
+	t.Run("standard ACP compaction_update and compaction_summary_chunk", func(t *testing.T) {
+		t.Setenv("PI_ACP_FIXTURE_COMPACT_MODE", "standard-acp")
+		s, _ := fixtureBackend(t)
+		state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "opencode"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Dispatch(ctx, state.SessionID, PromptCommand{Message: "/compact"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, state.SessionID)
+
+		runs, err := s.ReadRuns(state.SessionID, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs.Page.Items) != 1 || runs.Page.Items[0].Result == nil {
+			t.Fatalf("expected 1 run with compaction result, got %+v", runs.Page.Items)
+		}
+		raw := string(runs.Page.Items[0].Result.RawJSON())
+		if !strings.Contains(raw, `## Standard\nSummary body.`) || !strings.Contains(raw, `"tokensBefore":88000`) || !strings.Contains(raw, `"kind":"manual"`) {
+			t.Fatalf("unexpected standard ACP compaction entry: %s", raw)
+		}
+	})
+
+	t.Run("antigravity live local checkpoint, fallback, and session/load replay", func(t *testing.T) {
+		convID := "22222222-3333-4444-5555-666666666666"
+		geminiDir := t.TempDir()
+		appDir := filepath.Join(geminiDir, "agy-test")
+		trPath := filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript_full.jsonl")
+
+		t.Setenv("PI_ACP_FIXTURE_SESSION_ID", convID)
+		t.Setenv("PI_ACP_FIXTURE_COMPACT_MODE", "agy-silent")
+		t.Setenv("PI_ACP_FIXTURE_WRITE_AGY_TRANSCRIPT", trPath)
+
+		s, settings := fixtureBackendNamed(t, "antigravity", "agy", "test-model")
+		// Pass --gemini-dir and --app-data-dir so LocalSession points at our temp dir.
+		settings.Arguments = []string{"--gemini-dir", geminiDir, "--app-data-dir", appDir}
+		if err := s.SaveBackend("antigravity", settings); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1) Live /compact with local CHECKPOINT present: gets full summary + 46,000 tokensBefore.
+		state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "antigravity"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := state.SessionID
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "/compact"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+		runs, err := s.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs.Page.Items) != 1 || runs.Page.Items[0].Result == nil {
+			t.Fatalf("expected 1 run with local checkpoint result, got %+v", runs.Page.Items)
+		}
+		raw := string(runs.Page.Items[0].Result.RawJSON())
+		if !strings.Contains(raw, `## AGY Local Summary\nPreserved context.`) || !strings.Contains(raw, `"tokensBefore":46000`) || !strings.Contains(raw, `"kind":"manual"`) {
+			t.Fatalf("unexpected live antigravity checkpoint entry: %s", raw)
+		}
+
+		// 2) Live /compact fallback when no new local CHECKPOINT exists (delete transcript file).
+		if err := os.Remove(trPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "/compact fallback"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+		runs, err = s.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(runs.Page.Items) != 2 || runs.Page.Items[1].Result == nil {
+			t.Fatalf("expected fallback compaction on 2nd /compact, got %+v", runs.Page.Items)
+		}
+		rawFallback := string(runs.Page.Items[1].Result.RawJSON())
+		if !strings.Contains(rawFallback, `"customType":"compaction"`) || !strings.Contains(rawFallback, `"tokensBefore":2500`) {
+			t.Fatalf("unexpected fallback compaction entry: %s", rawFallback)
+		}
+
+		// 3) Replay with leading cleared checkpoints + mid-turn auto-compaction + trailing manual /compact.
+		replayTranscript := strings.Join([]string{
+			`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T05:00:00Z","content":"<USER_REQUEST>\npruned early prompt\n</USER_REQUEST>"}`,
+			`{"step_index":403,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T05:10:00Z","input_tokens":3000,"cache_read_tokens":510000,"content":"<summary>\nEarly Checkpoint 403\n</summary>"}`,
+			`{"step_index":993,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T06:00:00Z","content":"<USER_REQUEST>\npruned pre-1346 prompt\n</USER_REQUEST>"}`,
+			`{"step_index":1346,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T07:00:00Z","input_tokens":5000,"cache_read_tokens":512000,"content":"<summary>\nLeading Checkpoint 1346\n</summary>"}`,
+			`{"step_index":1454,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T08:00:00Z","content":"<USER_REQUEST>\nafter early archive\n</USER_REQUEST>"}`,
+			`{"step_index":1506,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-11T09:00:00Z","content":"<USER_REQUEST>\nmid-turn auto task\n</USER_REQUEST>"}`,
+			`{"step_index":1723,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-11T09:15:00Z","input_tokens":6000,"cache_read_tokens":511000,"content":"<summary>\nMid-Turn Auto 1723\n</summary>"}`,
+			`{"step_index":2926,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-12-14T03:22:00Z","content":"<USER_REQUEST>\n/compact \n</USER_REQUEST>"}`,
+			`{"step_index":2927,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","created_at":"2026-12-14T03:22:50Z","input_tokens":8000,"cache_read_tokens":367000,"content":"<summary>\nTrailing Manual 2927\n</summary>"}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(trPath, []byte(replayTranscript), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PI_ACP_FIXTURE_REPLAY_MODE", "agy-checkpoints")
+		s2 := backendService(t, s.production, false)
+
+		replayedRuns, err := s2.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Expect 5 runs: [cp403], [cp1346], [user "after early archive" -> step-1455], [user "mid-turn auto task" -> process(thought, cp1723) -> step-1724], [user "/compact" -> cp2927].
+		if len(replayedRuns.Page.Items) != 5 {
+			t.Fatalf("expected 5 replayed runs, got %d", len(replayedRuns.Page.Items))
+		}
+		if !strings.Contains(string(replayedRuns.Page.Items[0].Header.RawJSON()), "Early Checkpoint 403") {
+			t.Fatalf("run[0] = %s", replayedRuns.Page.Items[0].Header.RawJSON())
+		}
+		if !strings.Contains(string(replayedRuns.Page.Items[1].Header.RawJSON()), "Leading Checkpoint 1346") {
+			t.Fatalf("run[1] = %s", replayedRuns.Page.Items[1].Header.RawJSON())
+		}
+		if !strings.Contains(string(replayedRuns.Page.Items[2].Header.RawJSON()), "after early archive") {
+			t.Fatalf("run[2] = %s", replayedRuns.Page.Items[2].Header.RawJSON())
+		}
+		// Mid-turn auto-compaction 1723 must sit inside run[3] between step-1507 thought and step-1724 answer.
+		midHist, err := s2.ReadHistory(id, session.HistoryQuery{RunID: replayedRuns.Page.Items[3].Run.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(midHist.Page.Items) != 4 ||
+			!strings.Contains(string(midHist.Page.Items[1].Entry.RawJSON()), "before auto compact") ||
+			!strings.Contains(string(midHist.Page.Items[2].Entry.RawJSON()), "Mid-Turn Auto 1723") ||
+			!strings.Contains(string(midHist.Page.Items[3].Entry.RawJSON()), "after auto compact") {
+			t.Fatalf("unexpected mid-turn auto-compaction placement: len=%d", len(midHist.Page.Items))
+		}
+		// Trailing manual /compact run[4] promotes cp2927 directly to Result.
+		if replayedRuns.Page.Items[4].Result == nil ||
+			!strings.Contains(string(replayedRuns.Page.Items[4].Result.RawJSON()), "Trailing Manual 2927") ||
+			!strings.Contains(string(replayedRuns.Page.Items[4].Result.RawJSON()), `"tokensBefore":375000`) {
+			t.Fatalf("unexpected trailing /compact run[4]: %+v", replayedRuns.Page.Items[4])
+		}
+	})
 }

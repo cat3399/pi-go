@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/agentmsg"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -189,5 +190,62 @@ func TestRunTailUpdatesReplaceOnlyChangedOverviewAndNeverPromoteToolCommentary(t
 	next, err := m.ReadRuns(RunsQuery{AfterID: compacted.AnchorID})
 	if err != nil || next.Start != 1 || len(next.Items) != 1 {
 		t.Fatalf("new run = %#v, %v", next, err)
+	}
+}
+
+func TestReadRunsStandaloneAndLeadingCompactions(t *testing.T) {
+	m, err := InMemorySessionManager(t.TempDir(), NewSessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c1, err := agentmsg.NewCustomText("compaction", "early summary 1", true, nil, time.UnixMilli(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := agentmsg.NewCustomText("compaction", "early summary 2", true, nil, time.UnixMilli(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1, err := m.AppendCustomMessage(context.Background(), c1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := m.AppendCustomMessage(context.Background(), c2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uMsg, err := llm.NewUserTextMessage("/compact", time.UnixMilli(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uCompact, err := m.AppendLLMMessage(context.Background(), uMsg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, err := agentmsg.NewCustomText("compaction", "manual summary", true, []byte(`{"kind":"manual","tokensBefore":12345}`), time.UnixMilli(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3, err := m.AppendCustomMessage(context.Background(), c3)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := m.ReadRuns(RunsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 3 {
+		t.Fatalf("runs len = %d, want 3: %+v", len(page.Items), page.Items)
+	}
+	if page.Items[0].Run.Header.ID != e1.ID() || page.Items[0].Run.ProcessCount != 0 {
+		t.Fatalf("leading run 0 = %+v", page.Items[0].Run)
+	}
+	if page.Items[1].Run.Header.ID != e2.ID() || page.Items[1].Run.ProcessCount != 0 {
+		t.Fatalf("leading run 1 = %+v", page.Items[1].Run)
+	}
+	if page.Items[2].Run.Header.ID != uCompact.ID() || page.Items[2].Run.Result == nil || page.Items[2].Run.Result.ID != e3.ID() || page.Items[2].Run.ProcessCount != 0 {
+		t.Fatalf("standalone /compact run = %+v", page.Items[2].Run)
 	}
 }

@@ -1,4 +1,4 @@
-import { forwardRef, KeyboardEvent, type ReactNode, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { forwardRef, KeyboardEvent, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, Square, X } from "lucide-react";
 import type {
   ContextUsage,
@@ -52,12 +52,11 @@ interface ComposerProps {
   latestTokensPerSecond: number | null;
   sessionStats: SessionStatsInfo | null;
   busy: boolean;
+  canSteer?: boolean;
   streamingInputBehavior: StreamingInputBehavior;
   sessions: SessionInfo[];
   projects: ProjectInfo[];
   workingDirectory: string;
-  projectDisabled?: boolean;
-  banner?: ReactNode;
   toolPreset: ToolPreset;
   slashCommands: SlashCommandInfo[];
   onSend(text: string, behavior?: SendBehavior, images?: ImageAttachment[]): Promise<void>;
@@ -305,7 +304,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
   }, [text]);
 
-  const effectiveStreamingBehavior: StreamingInputBehavior = props.agents?.backend
+  const effectiveStreamingBehavior: StreamingInputBehavior = props.canSteer === false
     ? "follow_up"
     : props.streamingInputBehavior;
 
@@ -600,7 +599,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               </div>
             )}
-            {props.banner}
             {Boolean(uploadBusy || pendingUploadConflict || uploadError || uploadResult?.skipped.length || uploadResult?.errors.length) && (
               <div className="pi-composer-upload-feedback">
                 {uploadBusy && (
@@ -769,7 +767,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 placeholder="选择项目"
                 variant="project"
                 leadingIcon={<Folder size={15} />}
-                disabled={props.busy || props.projectDisabled || projectOptions.length === 0}
+                disabled={props.busy || projectOptions.length === 0}
                 onChange={(value) => void props.onProjectChange(value)}
               />
             )}

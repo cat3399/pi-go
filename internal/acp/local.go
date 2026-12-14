@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/cat3399/pi-go/internal/llm"
@@ -46,11 +47,40 @@ type Measurement struct {
 	SessionUSD *float64
 }
 
+// CompactionRecord is a locally observed compaction checkpoint read from an
+// external Agent's local storage when ACP itself omits compaction events.
+// Supplementary data is optional: missing or unparseable records are ignored.
+type CompactionRecord struct {
+	ID             string
+	StepIndex      int
+	CreatedAt      time.Time
+	CompletedAt    time.Time
+	TokensBefore   uint64
+	Summary        string
+	Manual         bool
+	AnchorUserStep int
+	AnchorUserHash string
+	NextUserStep   int
+	NextUserHash   string
+}
+
+// HashNormalizedUserText computes a stable hash of trimmed user input text for
+// resilient checkpoint placement across DB, transcript and ACP replay.
+func HashNormalizedUserText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
+}
+
 // Readers are bound to a specific Agent session and executable at open time.
 // There is no client-supplied file path or query in a lookup.
 type LocalSession struct {
 	SearchOutput func(context.Context, SearchRef) string
 	Measure      func(context.Context, TurnRef, uint64) Measurement
+	Compactions  func(context.Context) []CompactionRecord
 }
 
 func (a Adapter) LocalSession(p Program, cwd, id string) LocalSession {
