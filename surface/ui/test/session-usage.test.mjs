@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatCost, reportedUsage } from "../src/primitives/session-usage.ts";
+import { formatCost, needsExternalMeasurementRetry, reportedUsage } from "../src/primitives/session-usage.ts";
 
 test("native per-request usage and speed pass through", () => {
   const native = { input: 5, output: 2, cacheRead: 0, cacheWrite: 0 };
@@ -75,4 +75,18 @@ test("unknown cost and explicitly reported zero have distinct values", () => {
   assert.equal(formatCost(null), "—");
   assert.equal(formatCost(0), "$0.0000");
   assert.equal(formatCost(0.5, "credits"), "0.5000 credits");
+});
+
+test("external measurement retry triggers only when output was reported without per-request timings", () => {
+  assert.equal(needsExternalMeasurementRetry(null), false);
+  assert.equal(needsExternalMeasurementRetry({ tokens: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0 } }), false);
+  assert.equal(needsExternalMeasurementRetry({ latestTurn: { usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0 } } }), false);
+  assert.equal(needsExternalMeasurementRetry({ latestTurn: { usage: { input: 5, output: 12, cacheRead: 0, cacheWrite: 0 } } }), true);
+  assert.equal(needsExternalMeasurementRetry({ latestTurn: { usage: { input: 5, output: 12, cacheRead: 0, cacheWrite: 0 }, requests: [] } }), true);
+  assert.equal(needsExternalMeasurementRetry({
+    latestTurn: {
+      usage: { input: 5, output: 12, cacheRead: 0, cacheWrite: 0 },
+      requests: [{ output: 12, tokensPerSecond: 24, usage: null }],
+    },
+  }), false);
 });

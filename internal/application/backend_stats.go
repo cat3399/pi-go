@@ -35,7 +35,17 @@ func rate(output uint64, d time.Duration) *float64 {
 // Count each locally observed prompt once, even if session/load splits an
 // answer across messages or omits the assistant after cancellation.
 func account(receipts []backendReceipt, stats *agent.SessionStats) (*SessionAccounting, error) {
-	a := &SessionAccounting{Turns: max(len(receipts), int(stats.UserMessages))}
+	return accountSettled(receipts, stats, 0)
+}
+
+func accountSettled(receipts []backendReceipt, stats *agent.SessionStats, inFlightUsers uint64) (*SessionAccounting, error) {
+	settledUsers := stats.UserMessages
+	if inFlightUsers >= settledUsers {
+		settledUsers = 0
+	} else {
+		settledUsers -= inFlightUsers
+	}
+	a := &SessionAccounting{Turns: max(len(receipts), int(settledUsers))}
 	for i, r := range receipts {
 		u, err := llm.NewUsage(r.Usage)
 		if err != nil {
@@ -99,6 +109,14 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 	stats.SessionID, stats.ContextUsage = x.id, v.usage
 	stats.TotalMessages = stats.UserMessages + stats.AssistantMessages + stats.ToolResults
 	name, cost := v.binding.Info.Name, v.cost
+	var inFlightUsers uint64
+	if x.active != nil && x.active.view == v && !x.active.settling {
+		for _, p := range x.active.prompts {
+			if p.committed && p.err == nil {
+				inFlightUsers++
+			}
+		}
+	}
 	// Settled receipts are append-only.
 	receipts, measure := v.history.receipts, v.history.local.Measure
 	if v.measurement == nil {
@@ -107,7 +125,7 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 	cached := v.measurement
 	x.mu.Unlock()
 
-	a, err := account(receipts, &stats)
+	a, err := accountSettled(receipts, &stats, inFlightUsers)
 	if err != nil {
 		return GetSessionStatsResult{}, err
 	}
