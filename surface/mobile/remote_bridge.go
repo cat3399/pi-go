@@ -24,7 +24,8 @@ const (
 	mobileRemoteErrorEvent = "pi:mobile-remote-error"
 	maxRemoteResponseBytes = 64 << 20
 	maxRemoteUploadFile    = 25 << 20
-	maxRemoteUploadTotal   = 100 << 20
+	maxRemoteUploadTotal        = 100 << 20
+	mobileStreamCoalesceWindow  = 33 * time.Millisecond
 )
 
 type RemoteResponse struct {
@@ -498,6 +499,13 @@ func (b *RemoteBridge) consumeEventStream(stream *remoteEventStream) (int, error
 		}
 		return response.StatusCode, errors.New(message)
 	}
+	coalescer := newRemoteEventCoalescer(mobileStreamCoalesceWindow, func(data string) {
+		if stream.ctx.Err() != nil {
+			return
+		}
+		b.emit(mobileRemoteEvent, RemoteStreamEvent{StreamID: stream.id, Data: data})
+	})
+	defer coalescer.Close(stream.ctx.Err() == nil)
 	return response.StatusCode, readSSECursor(response.Body, func(id string, data string) error {
 		if stream.versioned {
 			if id != "" {
@@ -510,7 +518,7 @@ func (b *RemoteBridge) consumeEventStream(stream *remoteEventStream) (int, error
 			}
 			stream.setCursor(sequence)
 		}
-		b.emit(mobileRemoteEvent, RemoteStreamEvent{StreamID: stream.id, Data: data})
+		coalescer.Push(data)
 		return nil
 	})
 }
@@ -815,4 +823,162 @@ func readSSECursor(reader io.Reader, emit func(id string, data string) error) er
 			return err
 		}
 	}
+}
+
+type remoteEventEnvelopeHeader struct {
+	SessionID string `json:"sessionId"`
+	Event     struct {
+		Type            string          `json:"type"`
+		MessageID       string          `json:"messageId"`
+		ActivityVersion json.RawMessage `json:"activityVersion"`
+		Activity        json.RawMessage `json:"activity"`
+		BashVersion     json.RawMessage `json:"bashVersion"`
+		Message         struct {
+			Content []struct {
+				Type       string `json:"type"`
+				ID         string `json:"id"`
+				ToolCallID string `json:"toolCallId"`
+			} `json:"content"`
+		} `json:"message"`
+	} `json:"event"`
+}
+
+func coalescableMessageUpdateKey(data string) (string, bool) {
+	if !strings.Contains(data, `"message_update"`) {
+		return "", false
+	}
+	var header remoteEventEnvelopeHeader
+	if err := json.Unmarshal([]byte(data), &header); err != nil {
+		return "", false
+	}
+	if header.Event.Type != "message_update" || header.SessionID == "" || header.Event.MessageID == "" {
+		return "", false
+	}
+	if len(header.Event.ActivityVersion) > 0 || len(header.Event.Activity) > 0 || len(header.Event.BashVersion) > 0 {
+		return "", false
+	}
+	var toolCalls strings.Builder
+	for _, block := range header.Event.Message.Content {
+		if block.Type != "toolCall" {
+			continue
+		}
+		id := block.ID
+		if id == "" {
+			id = block.ToolCallID
+		}
+		toolCalls.WriteString(id)
+		toolCalls.WriteByte(0)
+	}
+	return header.SessionID + "\x00" + header.Event.MessageID + "\x00" + toolCalls.String(), true
+}
+
+// remoteEventCoalescer performs leading+trailing coalescing of consecutive
+// message_update snapshots for the same streaming message so Android WebView
+// is not flooded with per-token evaluateJavascript IPC calls.
+type remoteEventCoalescer struct {
+	interval time.Duration
+	emit     func(string)
+	now      func() time.Time
+
+	mu         sync.Mutex
+	closed     bool
+	lastKey    string
+	lastEmitAt time.Time
+	pending    string
+	hasPending bool
+	timer      *time.Timer
+}
+
+func newRemoteEventCoalescer(interval time.Duration, emit func(string)) *remoteEventCoalescer {
+	return &remoteEventCoalescer{
+		interval: interval,
+		emit:     emit,
+		now:      time.Now,
+	}
+}
+
+func (c *remoteEventCoalescer) Push(data string) {
+	key, coalescable := coalescableMessageUpdateKey(data)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if !coalescable || c.interval <= 0 {
+		c.flushLocked()
+		c.lastKey = ""
+		c.emit(data)
+		return
+	}
+	now := c.now()
+	if key != c.lastKey {
+		c.flushLocked()
+		c.lastKey = key
+		c.lastEmitAt = now
+		c.emit(data)
+		return
+	}
+	if !c.hasPending && now.Sub(c.lastEmitAt) >= c.interval {
+		c.lastEmitAt = now
+		c.emit(data)
+		return
+	}
+	c.pending = data
+	c.hasPending = true
+	if c.timer == nil {
+		delay := c.interval - now.Sub(c.lastEmitAt)
+		if delay < time.Millisecond {
+			delay = time.Millisecond
+		}
+		c.timer = time.AfterFunc(delay, c.flushFromTimer)
+	}
+}
+
+func (c *remoteEventCoalescer) flushFromTimer() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.timer = nil
+	if !c.hasPending {
+		return
+	}
+	data := c.pending
+	c.pending = ""
+	c.hasPending = false
+	c.lastEmitAt = c.now()
+	c.emit(data)
+}
+
+func (c *remoteEventCoalescer) flushLocked() {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if !c.hasPending {
+		return
+	}
+	data := c.pending
+	c.pending = ""
+	c.hasPending = false
+	c.lastEmitAt = c.now()
+	c.emit(data)
+}
+
+func (c *remoteEventCoalescer) Close(flush bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	if flush {
+		c.flushLocked()
+	} else if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.pending = ""
+	c.hasPending = false
+	c.closed = true
 }

@@ -1,4 +1,4 @@
-import { MouseEvent, useMemo, useState } from "react";
+import { memo, MouseEvent, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import "katex/dist/katex.min.css";
@@ -36,7 +36,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   );
 }
 
-export function MarkdownBody({ children, isStreaming, loadImages = true }: MarkdownBodyProps) {
+export const MarkdownBody = memo(function MarkdownBody({ children, isStreaming, loadImages = true }: MarkdownBodyProps) {
   const normalized = useMemo(() => normalizeDisplayMath(children), [children]);
   const components = useMemo<Components>(() => ({
     code({ className, children: codeChildren, ...props }) {
@@ -87,4 +87,4 @@ export function MarkdownBody({ children, isStreaming, loadImages = true }: Markd
       </ReactMarkdown>
     </div>
   );
-}
+});

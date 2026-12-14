@@ -80,7 +80,8 @@ export interface ApplicationController {
   sessionStatsOpen: boolean;
   messages: AgentMessage[];
   pendingMessages: AgentMessage[];
-  streamingMessage: AgentMessage | null;
+  hasStreaming: boolean;
+  dataRevision: number;
   latestGenerationSpeed: AssistantGenerationSpeed | null;
   latestUsageInfo: LatestAssistantUsageInfo | null;
   busy: boolean;
@@ -118,6 +119,8 @@ function errorMessage(error: unknown): string {
 }
 
 const emptyQueue: QueuedMessages = { steering: [], followUp: [] };
+const emptyTools: LiveSnapshot["toolsRunning"] = [];
+const emptyPendingMessages: AgentMessage[] = [];
 
 export interface AssistantGenerationSpeed {
   responseKey: string;
@@ -161,7 +164,7 @@ export function useApplicationController(client: ApplicationClient): Application
   const scopeOwner = useMemo(() => Symbol("workbench"), [client]);
   const imageCache = useMemo(() => new SessionImageCache((id, query, known) => client.readResource(id, "image", query, known), data.cache), [client, data]);
   const [historyWindow, setHistoryWindow] = useState<HistoryWindow | null>(null);
-  const [toolProgress, setToolProgress] = useState<LiveSnapshot["toolsRunning"]>([]);
+  const [toolProgress, setToolProgress] = useState<LiveSnapshot["toolsRunning"]>(emptyTools);
   const [status, setStatus] = useState<ControllerStatus>("connecting");
   const [error, setError] = useState("");
   const [snapshot, setSnapshot] = useState<ApplicationSnapshot | null>(null);
@@ -198,7 +201,8 @@ export function useApplicationController(client: ApplicationClient): Application
   const [sessionStats, setSessionStats] = useState<SessionStatsInfo | null>(null);
   const [sessionStatsOpen, setSessionStatsOpen] = useState(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [streamingMessage, setStreamingMessage] = useState<AgentMessage | null>(null);
+  const [hasStreaming, setHasStreaming] = useState(false);
+  const [dataRevision, setDataRevision] = useState(0);
   const [latestGenerationSpeed, setLatestGenerationSpeed] = useState<AssistantGenerationSpeed | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -212,6 +216,19 @@ export function useApplicationController(client: ApplicationClient): Application
   const modelsCwdRef = useRef("");
   const configurationRevisionRef = useRef(data.configurationVersion);
   const storeErrorRef = useRef("");
+  const appliedSessionRef = useRef<{
+    sessionId: string;
+    generation: string;
+    window: HistoryWindow;
+    pending: unknown;
+    metadata: unknown;
+    leafId: string | null;
+    running: boolean;
+    state: SessionRuntimeState | undefined;
+    loaded: AgentMessage[];
+    entryIds: string[];
+    view: WorkbenchSession;
+  } | null>(null);
 
   const chooseBackend = useCallback((id: string) => {
     if (activeSessionRef.current) return;
@@ -308,33 +325,63 @@ export function useApplicationController(client: ApplicationClient): Application
     const { metadata, live, window } = cached;
     const generation = window.version.generation;
     imageCache.selectSession(sessionId, generation);
-    const loaded: AgentMessage[] = [], entryIds: string[] = [];
-    for (const page of window.pages) {
-      for (const item of page.items) {
-        const message = data.messageFor(sessionId, generation, item);
-        if (message) { loaded.push(message); entryIds.push(item.node.id); }
+    const prev = appliedSessionRef.current;
+    const sameMessages = Boolean(
+      prev
+      && prev.sessionId === sessionId
+      && prev.generation === generation
+      && prev.window === window
+      && prev.pending === cached.pending,
+    );
+    let loaded: AgentMessage[];
+    let entryIds: string[];
+    if (sameMessages && prev) {
+      loaded = prev.loaded;
+      entryIds = prev.entryIds;
+    } else {
+      loaded = [];
+      entryIds = [];
+      for (const page of window.pages) {
+        for (const item of page.items) {
+          const message = data.messageFor(sessionId, generation, item);
+          if (message) { loaded.push(message); entryIds.push(item.node.id); }
+        }
       }
-    }
-    for (const message of cached.pending) {
-      imageCache.rememberMessage(sessionId, message.id, message.message);
-      if (window.following && (!message.entryId || !entryIds.includes(message.entryId))) {
-        loaded.push({ ...message.message, id: message.id });
-        entryIds.push(message.entryId ?? "");
+      for (const message of cached.pending) {
+        imageCache.rememberMessage(sessionId, message.id, message.message);
+        if (window.following && (!message.entryId || !entryIds.includes(message.entryId))) {
+          loaded.push({ ...message.message, id: message.id });
+          entryIds.push(message.entryId ?? "");
+        }
       }
     }
     const state = live.state;
-    const view: WorkbenchSession = {
-      sessionId, filePath: metadata.filePath, info: metadata.info,
-      leafId: live.active && live.history ? live.history.leafId : metadata.leafId,
-      context: { messages: loaded, entryIds, thinkingLevel: state?.thinkingLevel ?? "off",
-        model: state?.model ? { provider: state.model.provider, modelId: state.model.id } : null },
-      running: live.active, state,
+    const leafId = live.active && live.history ? live.history.leafId : metadata.leafId;
+    const view: WorkbenchSession = (
+      sameMessages
+      && prev
+      && prev.metadata === metadata
+      && prev.leafId === leafId
+      && prev.running === live.active
+      && prev.state === state
+    )
+      ? prev.view
+      : {
+          sessionId, filePath: metadata.filePath, info: metadata.info,
+          leafId,
+          context: { messages: loaded, entryIds, thinkingLevel: state?.thinkingLevel ?? "off",
+            model: state?.model ? { provider: state.model.provider, modelId: state.model.id } : null },
+          running: live.active, state,
+        };
+    appliedSessionRef.current = {
+      sessionId, generation, window, pending: cached.pending, metadata, leafId,
+      running: live.active, state, loaded, entryIds, view,
     };
     setSessionView(view);
     setHistoryWindow(window);
     setMessages(loaded);
-    setStreamingMessage(window.following && live.streaming ? { ...live.streaming.message, id: live.streaming.id } : null);
-    setToolProgress(window.following ? live.toolsRunning : []);
+    setHasStreaming(Boolean(window.following && live.streaming));
+    setToolProgress(window.following && live.toolsRunning?.length ? live.toolsRunning : emptyTools);
     setRuntimeState(state ?? null);
     setBusy(Boolean(state && (state.isPromptRunning || state.isStreaming || state.isBashRunning || state.isCompacting || state.retryWaiting)));
     return view;
@@ -364,13 +411,14 @@ export function useApplicationController(client: ApplicationClient): Application
   }, [data, loadSessionStats]);
 
   useEffect(() => data.observe(() => {
+    setDataRevision(data.version);
     setSnapshot(data.snapshot);
     const activeId = activeSessionRef.current;
     if (activeId && data.isMissing(activeId)) {
       activeSessionRef.current = null;
       setActiveSessionId(null);
       setSessionView(null); setRuntimeState(null); setHistoryWindow(null);
-      setMessages([]); setStreamingMessage(null); setBusy(false); setSessionLoading(false);
+      setMessages([]); appliedSessionRef.current = null; setHasStreaming(false); setBusy(false); setSessionLoading(false);
       setSlashCommands([]); setSessionStats(null); setLatestGenerationSpeed(null);
       sessionStatsOpenRef.current = false; setSessionStatsOpen(false);
     } else if (activeId) applyCachedSession(activeId);
@@ -474,7 +522,7 @@ export function useApplicationController(client: ApplicationClient): Application
     sessionStatsOpenRef.current = false;
     setSessionStatsOpen(false);
     setMessages([]);
-    setStreamingMessage(null);
+    appliedSessionRef.current = null; setHasStreaming(false);
     activeGenerationTimingRef.current = null;
     setLatestGenerationSpeed(null);
     setBusy(false);
@@ -542,7 +590,7 @@ export function useApplicationController(client: ApplicationClient): Application
     const cached = applyCachedSession(sessionId);
     setSessionLoading(!cached);
     setSessionRefreshing(refreshing && Boolean(cached));
-    if (!cached) { setSessionView(null); setRuntimeState(null); setHistoryWindow(null); setMessages([]); setStreamingMessage(null); }
+    if (!cached) { setSessionView(null); setRuntimeState(null); setHistoryWindow(null); setMessages([]); appliedSessionRef.current = null; setHasStreaming(false); }
     setSlashCommands([]);
     setSlashCommandsLoading(false);
     setSessionStats(null);
@@ -600,7 +648,7 @@ export function useApplicationController(client: ApplicationClient): Application
     setThinkingOverride("");
     setToolPresetState("default");
     setMessages([]);
-    setStreamingMessage(null);
+    appliedSessionRef.current = null; setHasStreaming(false);
     activeGenerationTimingRef.current = null;
     setLatestGenerationSpeed(null);
     setBusy(false);
@@ -1201,9 +1249,11 @@ export function useApplicationController(client: ApplicationClient): Application
     ? runtimeState?.thinkingLevel ?? sessionView?.context.thinkingLevel ?? "off"
     : draftThinking.level;
   const queuedMessages = runtimeState?.queuedMessages ?? emptyQueue;
-  const pendingMessages: AgentMessage[] = activeSessionId
-    ? [...queuedMessages.steering, ...queuedMessages.followUp].map((text, index) => ({ id: `queue-${index}`, role: "user", content: text, pending: true }))
-    : [];
+  const pendingMessages: AgentMessage[] = useMemo(() => (
+    activeSessionId && (queuedMessages.steering.length > 0 || queuedMessages.followUp.length > 0)
+      ? [...queuedMessages.steering, ...queuedMessages.followUp].map((text, index) => ({ id: `queue-${index}`, role: "user", content: text, pending: true }))
+      : emptyPendingMessages
+  ), [activeSessionId, queuedMessages]);
   const loadHistory = useCallback(async (direction: "older" | "newer" | "latest", aroundId?: string) => {
     const id = activeSessionRef.current;
     if (!id) return;
@@ -1261,7 +1311,8 @@ export function useApplicationController(client: ApplicationClient): Application
     sessionStatsOpen,
     messages,
     pendingMessages,
-    streamingMessage,
+    hasStreaming,
+    dataRevision,
     latestGenerationSpeed,
     latestUsageInfo: activeSessionId ? data.latestUsage(activeSessionId) : null,
     busy,

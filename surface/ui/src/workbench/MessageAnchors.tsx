@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -50,7 +51,7 @@ function positionPreview(element: HTMLDivElement | null, position: AnchorPreview
   element.style.setProperty("--pi-anchor-scrub-top", `${previewCenter - halfHeight}px`);
 }
 
-export const MessageAnchors = forwardRef<MessageAnchorsHandle, MessageAnchorsProps>(function MessageAnchors(props, ref) {
+export const MessageAnchors = memo(forwardRef<MessageAnchorsHandle, MessageAnchorsProps>(function MessageAnchors(props, ref) {
   const [gestureIndex, setGestureIndex] = useState<number | null>(null);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [expandedIndex, setExpandedIndex] = useState<number | null>(null);
@@ -159,4 +160,4 @@ export const MessageAnchors = forwardRef<MessageAnchorsHandle, MessageAnchorsPro
       )}
     </>
   );
-});
+}));

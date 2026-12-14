@@ -75,6 +75,23 @@ export class ResourceCache {
     this.evict();
   }
 
+  patch<T>(key: string, value: T, byteDelta = 0): void {
+    const previous = this.entries.get(key);
+    if (!previous) {
+      this.put(key, value);
+      return;
+    }
+    const nextBytes = Math.max(128 + key.length * 2, previous.bytes + byteDelta);
+    this.bytes += nextBytes - previous.bytes;
+    previous.value = value;
+    previous.dirty = false;
+    previous.revision++;
+    previous.checkedAt = Date.now();
+    previous.bytes = nextBytes;
+    this.touch(key, previous);
+    this.evict();
+  }
+
   invalidate(matches: string | ((key: string) => boolean)): void {
     for (const [key, entry] of this.entries) {
       if (typeof matches === "string" ? key !== matches : !matches(key)) continue;

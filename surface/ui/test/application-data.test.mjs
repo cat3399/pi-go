@@ -885,3 +885,48 @@ test("live receipts only attach to the latest contiguous process window, and lat
   assert.equal(store.runFollowsLive("one", "n1"), true);
   assert.deepEqual([store.runDetails("one", "n1").start, store.runDetails("one", "n1").end], [872, 1000]);
 });
+
+test("streaming message_update coalesces on observeStreaming without firing full store observers", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  await store.start();
+  await store.loadSession("one");
+  let fullEmits = 0;
+  let streamingEmits = 0;
+  const offFull = store.observe(() => { fullEmits++; });
+  const offStreaming = store.observeStreaming(() => { streamingEmits++; });
+  const version = (state) => ({ generation: "AgentA", state, configuration: 1, queue: 1 });
+
+  // Burst of consecutive text message_updates on an already-active streaming message.
+  client.emit({ type: "message_update", readVersion: version(6), messageId: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "partial 1" }] } });
+  client.emit({ type: "message_update", readVersion: version(7), messageId: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "partial 12" }] } });
+  client.emit({ type: "message_update", readVersion: version(8), messageId: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "partial 123" }] } });
+
+  // Store state is updated synchronously, while full listeners are spared.
+  assert.equal(store.streamingMessage("one")?.content[0]?.text, "partial 123");
+  assert.equal(store.streamingMessage("one"), store.streamingMessage("one"), "streamingMessage snapshot must be referentially stable");
+  assert.equal(fullEmits, 0, "pure text message_update must not notify full workbench observers");
+
+  await until(() => streamingEmits === 1);
+  assert.equal(fullEmits, 0);
+  assert.equal(streamingEmits, 1, "burst should coalesce into one streaming notification");
+
+  // New toolCall block in message_update notifies full observers so ToolCallsContext stays accurate.
+  client.emit({
+    type: "message_update",
+    readVersion: version(9),
+    messageId: "AgentA/2",
+    message: { role: "assistant", content: [{ type: "text", text: "partial 123" }, { type: "toolCall", id: "tc-1", name: "bash" }] },
+  });
+  assert.equal(fullEmits, 1);
+  assert.equal(streamingEmits, 2);
+
+  // message_end immediately flushes and clears streamingMessage.
+  client.emit({ type: "message_end", readVersion: version(10), messageId: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "final" }] } });
+  assert.equal(fullEmits, 2);
+  assert.equal(streamingEmits, 3);
+  assert.equal(store.streamingMessage("one"), null);
+
+  offFull();
+  offStreaming();
+  store.stop();
+});
