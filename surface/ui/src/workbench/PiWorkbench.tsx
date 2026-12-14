@@ -230,6 +230,39 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const listFiles = useCallback((path: string) => client.listFiles(path), [client]);
   const previewFile = useCallback((path: string) => client.previewFile(path), [client]);
   const downloadFile = useCallback((path: string) => client.downloadFile(path), [client]);
+  const localImageLoader = useMemo(() => {
+    const resolved = new Map<string, string>();
+    const inflight = new Map<string, Promise<string | null>>();
+    return {
+      peek(path: string): string | null {
+        return resolved.get(path) ?? null;
+      },
+      resolve(path: string): Promise<string | null> {
+        const hit = resolved.get(path);
+        if (hit) return Promise.resolve(hit);
+        const pending = inflight.get(path);
+        if (pending) return pending;
+        const promise = client.previewFile(path)
+          .then((result) => {
+            if (result.kind === "image" && result.sourceUrl) {
+              if (resolved.size >= 128) {
+                const oldest = resolved.keys().next().value;
+                if (oldest !== undefined) resolved.delete(oldest);
+              }
+              resolved.set(path, result.sourceUrl);
+              return result.sourceUrl;
+            }
+            return null;
+          })
+          .catch(() => null)
+          .finally(() => {
+            inflight.delete(path);
+          });
+        inflight.set(path, promise);
+        return promise;
+      },
+    };
+  }, [client, fileRefreshKey]);
   const gestures = useMobilePanelGestures({
     enabled: mobileGesturesEnabled,
     sidebarOpen,
@@ -596,6 +629,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             <MessageList
               cwd={controller.workingDirectory}
               onPreviewFile={openFile}
+              peekLocalImage={localImageLoader.peek}
+              resolveLocalImage={localImageLoader.resolve}
               imageCache={controller.imageCache}
               data={controller.data}
               historyWindow={controller.historyWindow}
@@ -672,6 +707,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
           path={previewPath}
           previewFile={previewFile}
           downloadFile={downloadFile}
+          onPreviewFile={openFile}
+          peekLocalImage={localImageLoader.peek}
+          resolveLocalImage={localImageLoader.resolve}
           mobile={mobile}
           anchorsEnabled={!mobile || previewAnchorGesturesEnabled}
           onAnchorsAvailableChange={setPreviewAnchorsAvailable}

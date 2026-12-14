@@ -1520,6 +1520,26 @@ input:-webkit-autofill:focus {
   object-fit: contain;
 }
 
+.pi-markdown img.is-zoomable {
+  cursor: zoom-in;
+}
+
+.pi-markdown-image-status {
+  display: inline-flex;
+  align-items: center;
+  margin: 0.4em 0;
+  padding: 4px 10px;
+  border: 1px solid var(--pi-border);
+  border-radius: var(--pi-radius-sm);
+  background: var(--pi-panel);
+  color: var(--pi-text-secondary);
+  font-size: 0.85em;
+}
+
+.pi-markdown-image-status.is-error {
+  color: var(--pi-danger, var(--pi-text-secondary));
+}
+
 .pi-markdown input[type="checkbox"] {
   -webkit-appearance: none;
   appearance: none;

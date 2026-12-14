@@ -9,6 +9,11 @@ import remarkMath from "remark-math";
 
 const markdownSanitizeSchema = {
   ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href || []), "file"],
+    src: [...(defaultSchema.protocols?.src || []), "file"],
+  },
   attributes: {
     ...defaultSchema.attributes,
     code: [["className", /^language-./, "math-inline", "math-display"]],
