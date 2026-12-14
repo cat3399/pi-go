@@ -19,7 +19,7 @@ import {
 } from "react";
 import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, Languages, LoaderCircle, Pencil, RotateCcw, Search, SquareTerminal, X } from "lucide-react";
 import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
-import { MarkdownBody } from "../content/MarkdownBody";
+import { MarkdownBody, MarkdownMediaContext } from "../content/MarkdownBody";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { ImagePreview } from "../primitives/ImagePreview";
 import { MiddleTruncate } from "../primitives/MiddleTruncate";
@@ -88,6 +88,8 @@ interface MessageListProps {
   anchorsEnabled: boolean;
   cwd?: string;
   onPreviewFile?(path: string): void;
+  peekLocalImage?(path: string): string | null;
+  resolveLocalImage?(path: string): Promise<string | null>;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
   forkableEntryId?: string | null;
@@ -1486,6 +1488,12 @@ export function MessageList(props: MessageListProps) {
   const history = useMemo(() => ({ data: props.data, sessionId: props.sessionId,
     generation: props.historyWindow?.version.generation ?? "", cwd: props.cwd, onPreviewFile: props.onPreviewFile,
   }), [props.data, props.sessionId, props.historyWindow?.version.generation, props.cwd, props.onPreviewFile]);
+  const markdownMedia = useMemo(() => ({
+    baseDir: props.cwd,
+    onPreviewFile: props.onPreviewFile,
+    peekLocalImage: props.peekLocalImage,
+    resolveLocalImage: props.resolveLocalImage,
+  }), [props.cwd, props.onPreviewFile, props.peekLocalImage, props.resolveLocalImage]);
   const prevToolCallsRef = useRef<Set<string>>(new Set());
   const prevResultEntriesRef = useRef<Map<string, string>>(new Map());
   const { toolCalls, resultEntries } = useMemo(() => {
@@ -1524,13 +1532,15 @@ export function MessageList(props: MessageListProps) {
   }, [props.data, props.sessionId, props.historyWindow, props.messages, props.entryIds, props.hasStreaming, props.dataRevision]);
   return (
     <ImageCacheContext.Provider value={props.imageCache}>
-      <HistoryContext.Provider value={history}>
-        <ToolCallsContext.Provider value={toolCalls}>
-          <ToolResultEntriesContext.Provider value={resultEntries}>
-            <MessageListContent key={`${props.sessionId}:${history.generation}`} {...props} />
-          </ToolResultEntriesContext.Provider>
-        </ToolCallsContext.Provider>
-      </HistoryContext.Provider>
+      <MarkdownMediaContext.Provider value={markdownMedia}>
+        <HistoryContext.Provider value={history}>
+          <ToolCallsContext.Provider value={toolCalls}>
+            <ToolResultEntriesContext.Provider value={resultEntries}>
+              <MessageListContent key={`${props.sessionId}:${history.generation}`} {...props} />
+            </ToolResultEntriesContext.Provider>
+          </ToolCallsContext.Provider>
+        </HistoryContext.Provider>
+      </MarkdownMediaContext.Provider>
     </ImageCacheContext.Provider>
   );
 }

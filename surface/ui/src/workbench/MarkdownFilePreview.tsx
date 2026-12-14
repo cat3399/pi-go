@@ -1,16 +1,30 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { MarkdownBody } from "../content/MarkdownBody";
+import { MarkdownBody, MarkdownMediaContext } from "../content/MarkdownBody";
+import { dirnameOfPath } from "../content/markdown-links";
 import { MessageAnchors, type MessageAnchorItem, type MessageAnchorsHandle } from "./MessageAnchors";
 import { useAnchorGestures } from "./useAnchorGestures";
 
 interface MarkdownFilePreviewProps {
   content: string;
+  filePath?: string;
+  onPreviewFile?(path: string): void;
+  peekLocalImage?(path: string): string | null;
+  resolveLocalImage?(path: string): Promise<string | null>;
   mobile: boolean;
   anchorsEnabled: boolean;
   onAnchorsAvailableChange(available: boolean): void;
 }
 
-export function MarkdownFilePreview({ content, mobile, anchorsEnabled, onAnchorsAvailableChange }: MarkdownFilePreviewProps) {
+export function MarkdownFilePreview({
+  content,
+  filePath,
+  onPreviewFile,
+  peekLocalImage,
+  resolveLocalImage,
+  mobile,
+  anchorsEnabled,
+  onAnchorsAvailableChange,
+}: MarkdownFilePreviewProps) {
   const scope = useId();
   const viewportRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -20,7 +34,17 @@ export function MarkdownFilePreview({ content, mobile, anchorsEnabled, onAnchors
   const [items, setItems] = useState<MessageAnchorItem[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   // Scrolling the chapter navigator must not re-parse a large document.
-  const body = useMemo(() => <MarkdownBody>{content}</MarkdownBody>, [content]);
+  const markdownMedia = useMemo(() => ({
+    baseDir: filePath ? dirnameOfPath(filePath) : undefined,
+    onPreviewFile,
+    peekLocalImage,
+    resolveLocalImage,
+  }), [filePath, onPreviewFile, peekLocalImage, resolveLocalImage]);
+  const body = useMemo(() => (
+    <MarkdownMediaContext.Provider value={markdownMedia}>
+      <MarkdownBody>{content}</MarkdownBody>
+    </MarkdownMediaContext.Provider>
+  ), [content, markdownMedia]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;

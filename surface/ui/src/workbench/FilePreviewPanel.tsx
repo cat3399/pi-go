@@ -9,6 +9,9 @@ interface FilePreviewPanelProps {
   path: string;
   previewFile(path: string): Promise<FilePreview>;
   downloadFile(path: string): Promise<void>;
+  onPreviewFile?(path: string): void;
+  peekLocalImage?(path: string): string | null;
+  resolveLocalImage?(path: string): Promise<string | null>;
   mobile: boolean;
   anchorsEnabled: boolean;
   onAnchorsAvailableChange(available: boolean): void;
@@ -21,7 +24,7 @@ function normalizedPath(value: string): string {
   return value.replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
-export function FilePreviewPanel({ path, previewFile, downloadFile, mobile, anchorsEnabled, onAnchorsAvailableChange, onClose }: FilePreviewPanelProps) {
+export function FilePreviewPanel({ path, previewFile, downloadFile, onPreviewFile, peekLocalImage, resolveLocalImage, mobile, anchorsEnabled, onAnchorsAvailableChange, onClose }: FilePreviewPanelProps) {
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -93,8 +96,16 @@ export function FilePreviewPanel({ path, previewFile, downloadFile, mobile, anch
       <div className="pi-file-preview-body">
         {downloadError && <div className="pi-inline-error" role="alert">下载失败：{downloadError}</div>}
         {!loading && !error && markdown && textMode === "preview" ? (
-          <MarkdownFilePreview content={preview.content ?? ""} mobile={mobile} anchorsEnabled={anchorsEnabled}
-            onAnchorsAvailableChange={onAnchorsAvailableChange} />
+          <MarkdownFilePreview
+            content={preview.content ?? ""}
+            filePath={preview.path || path}
+            onPreviewFile={onPreviewFile}
+            peekLocalImage={peekLocalImage}
+            resolveLocalImage={resolveLocalImage}
+            mobile={mobile}
+            anchorsEnabled={anchorsEnabled}
+            onAnchorsAvailableChange={onAnchorsAvailableChange}
+          />
         ) : (
           <div className="pi-file-preview-content">
             {loading ? (
