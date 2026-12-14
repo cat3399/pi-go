@@ -2,12 +2,15 @@ import { toolActivity, partitionToolBlocks, inputString, recordValue, matchSegme
 import { writeClipboardText } from "../clipboard";
 import {
   createContext,
+  memo,
+  useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -30,7 +33,7 @@ import { useAnchorGestures } from "./useAnchorGestures";
 import { hashThinkingText, thinkingBlockKey, useThinkingTranslation, type TranslateThinkingFn } from "./thinking-translation";
 
 import type { SessionImageCache } from "./session-images";
-import type { ApplicationDataStore, HistoryWindow, ScrollPosition } from "./application-data";
+import type { ApplicationDataStore, HistoryWindow, RunDetailWindow, ScrollPosition } from "./application-data";
 
 const ImageCacheContext = createContext<SessionImageCache | null>(null);
 const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string } | null>(null);
@@ -40,6 +43,19 @@ type ThinkingTranslationController = ReturnType<typeof useThinkingTranslation>;
 const ThinkingTranslationContext = createContext<ThinkingTranslationController | null>(null);
 const ToolCallsContext = createContext<Set<string>>(new Set());
 const ToolResultEntriesContext = createContext<Map<string, string>>(new Map());
+const EMPTY_TOOL_RESULTS = new Map<string, AgentMessage>();
+
+function sameStringSet(left: Set<string>, right: Set<string>): boolean {
+  if (left.size !== right.size) return false;
+  for (const value of left) if (!right.has(value)) return false;
+  return true;
+}
+
+function sameStringMap(left: Map<string, string>, right: Map<string, string>): boolean {
+  if (left.size !== right.size) return false;
+  for (const [key, value] of left) if (right.get(key) !== value) return false;
+  return true;
+}
 
 function useDisclosure(kind: string, identity: string, initial: boolean): [boolean, (value: boolean | ((previous: boolean) => boolean)) => void] {
   const history = useContext(HistoryContext);
@@ -63,7 +79,8 @@ interface MessageListProps {
   messages: AgentMessage[];
   pendingMessages: AgentMessage[];
   entryIds: string[];
-  streamingMessage: AgentMessage | null;
+  hasStreaming: boolean;
+  dataRevision?: number;
   busy: boolean;
   compacting: boolean;
   mobile: boolean;
@@ -390,7 +407,7 @@ function useToolOutput(entryId: string | undefined, needed: boolean) {
   return extra && extra.id === entryId ? extra.text : "";
 }
 
-function ToolCall({
+const ToolCall = memo(function ToolCall({
   block,
   result,
   streaming,
@@ -494,9 +511,9 @@ function ToolCall({
       )}
     </div>
   );
-}
+});
 
-function ProcessGroup(props: {
+const ProcessGroup = memo(function ProcessGroup(props: {
   kind: ProcessGroupName;
   blocks: MessageContentBlock[];
   toolResults: Map<string, AgentMessage>;
@@ -549,7 +566,7 @@ function ProcessGroup(props: {
       )}
     </div>
   );
-}
+});
 
 function ThinkingTranslationMenu({ controller }: { controller: ThinkingTranslationController }) {
   const menu = controller.menu;
@@ -631,7 +648,7 @@ function ThinkingTranslationMenu({ controller }: { controller: ThinkingTranslati
   );
 }
 
-function ThinkingBlock({ block, streaming, identity }: { block: MessageContentBlock; streaming: boolean; identity: string }) {
+const ThinkingBlock = memo(function ThinkingBlock({ block, streaming, identity }: { block: MessageContentBlock; streaming: boolean; identity: string }) {
   const [expanded, setExpanded] = useDisclosure("thinking", identity, false);
   const turnId = useContext(TurnIDContext);
   const translation = useContext(ThinkingTranslationContext);
@@ -830,9 +847,9 @@ function ThinkingBlock({ block, streaming, identity }: { block: MessageContentBl
       {expanded && <MarkdownBody>{displayBody}</MarkdownBody>}
     </div>
   );
-}
+});
 
-function Message({
+const Message = memo(function Message({
   message,
   streaming = false,
   toolResults,
@@ -1151,7 +1168,48 @@ function Message({
       </article>
     </>
   );
-}
+});
+
+const StreamingTurnMessage = memo(function StreamingTurnMessage({
+  data,
+  sessionId,
+  toolResults,
+  onFork,
+  forkableEntryId,
+  onOpenTerminal,
+  onStreamingUpdate,
+  process = true,
+}: {
+  data: ApplicationDataStore;
+  sessionId: string;
+  toolResults: Map<string, AgentMessage>;
+  onFork?(entryId: string): Promise<void>;
+  forkableEntryId?: string | null;
+  onOpenTerminal?(id: string): void;
+  onStreamingUpdate(): void;
+  process?: boolean;
+}) {
+  const subscribe = useCallback((listener: () => void) => data.observeStreaming(listener), [data]);
+  const getSnapshot = useCallback(() => data.streamingMessage(sessionId), [data, sessionId]);
+  const streamingMessage = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  useLayoutEffect(() => {
+    if (streamingMessage) onStreamingUpdate();
+  }, [streamingMessage, onStreamingUpdate]);
+
+  if (!streamingMessage) return null;
+  return (
+    <Message
+      message={streamingMessage}
+      toolResults={toolResults}
+      onFork={onFork}
+      forkableEntryId={forkableEntryId}
+      onOpenTerminal={onOpenTerminal}
+      streaming
+      process={process}
+    />
+  );
+});
 
 interface IndexedMessage {
   message: AgentMessage;
@@ -1162,9 +1220,26 @@ interface IndexedMessage {
 interface ConversationTurn {
   id: string;
   run?: HistoryRun;
+  detail?: RunDetailWindow;
   anchor: IndexedMessage;
   result?: IndexedMessage;
   tail: IndexedMessage[];
+}
+
+function sameIndexedMessage(left: IndexedMessage | undefined, right: IndexedMessage | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.message === right.message && left.entryId === right.entryId && left.pending === right.pending;
+}
+
+function sameTurn(left: ConversationTurn, right: ConversationTurn): boolean {
+  if (left.id !== right.id || left.run !== right.run || left.detail !== right.detail) return false;
+  if (!sameIndexedMessage(left.anchor, right.anchor) || !sameIndexedMessage(left.result, right.result)) return false;
+  if (left.tail.length !== right.tail.length) return false;
+  for (let i = 0; i < left.tail.length; i++) {
+    if (!sameIndexedMessage(left.tail[i], right.tail[i])) return false;
+  }
+  return true;
 }
 
 function messageTimestamp(message: { timestamp?: unknown } | undefined): number | null {
@@ -1295,13 +1370,15 @@ function hasDisplayableProcessMessage(message: AgentMessage): boolean {
   return message.role === "toolResult" || visibleMessage(message);
 }
 
-function Turn(props: {
+const Turn = memo(function Turn(props: {
   turn: ConversationTurn;
   toolResults: Map<string, AgentMessage>;
-  streamingMessage: AgentMessage | null;
+  hasStreaming: boolean;
+  followsLive: boolean;
   busy: boolean;
   compacting: boolean;
   active: boolean;
+  onStreamingUpdate(): void;
   onLoadProcess(runId: string, direction: "initial" | "older" | "newer"): Promise<boolean>;
   onExpand(runId: string): void;
   onOpenTerminal?(id: string): void;
@@ -1315,7 +1392,7 @@ function Turn(props: {
   onEdit(entryId: string, text: string): Promise<void>;
 }) {
   const history = useContext(HistoryContext)!;
-  const { turn } = props;
+  const { turn, followsLive } = props;
   const running = props.active && (props.busy || props.compacting);
   const [expanded, setExpanded] = useDisclosure("turn", turn.id, running);
   const [loading, setLoading] = useState(false);
@@ -1326,14 +1403,16 @@ function Turn(props: {
   const loadingRef = useRef(false);
   const lastDirectionRef = useRef<"initial" | "older" | "newer">("initial");
   const processRef = useRef<HTMLDivElement>(null);
-  const detail = turn.run ? history.data.runDetails(history.sessionId, turn.run.id) : undefined;
-  const processMessages = turn.tail.filter((item) => item.entryId !== turn.result?.entryId || !item.entryId);
-  const fullFinal = turn.result && turn.tail.find((item) => item.entryId === turn.result?.entryId);
-  const finalProcess = fullFinal && splitFinalAssistant(fullFinal.message).process;
-  if (finalProcess) processMessages.push({ ...fullFinal, message: finalProcess });
-  const followsLive = !turn.run || history.data.runFollowsLive(history.sessionId, turn.run.id);
-  if (props.active && props.streamingMessage && followsLive) processMessages.push({ message: props.streamingMessage });
-  const processVisible = Boolean(turn.run?.processCount) || processMessages.some(({ message }) => hasDisplayableProcessMessage(message));
+  const detail = turn.detail;
+  const processMessages = useMemo(() => {
+    const items = turn.tail.filter((item) => item.entryId !== turn.result?.entryId || !item.entryId);
+    const fullFinal = turn.result && turn.tail.find((item) => item.entryId === turn.result?.entryId);
+    const finalProcess = fullFinal && splitFinalAssistant(fullFinal.message).process;
+    if (finalProcess) items.push({ ...fullFinal, message: finalProcess });
+    return items;
+  }, [turn.tail, turn.result]);
+  const showStreaming = props.active && props.hasStreaming && followsLive;
+  const processVisible = Boolean(turn.run?.processCount) || showStreaming || processMessages.some(({ message }) => hasDisplayableProcessMessage(message));
   const startTime = messageTimestamp(turn.run ? { timestamp: turn.run.header.timestamp } : turn.anchor.message);
   const endTime = turn.run ? messageTimestamp({ timestamp: turn.run.lastActivity })
     : messageTimestamp(turn.tail.at(-1)?.message ?? turn.result?.message);
@@ -1398,7 +1477,18 @@ function Turn(props: {
             <RunningTurnContext.Provider value={running}>
               {processMessages.map(({ message, entryId }, index) => <Message {...messageProps}
                 key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
-                editing={props.editingEntryId === entryId} streaming={message === props.streamingMessage} process />)}
+                editing={props.editingEntryId === entryId} process />)}
+              {showStreaming && (
+                <StreamingTurnMessage
+                  data={history.data}
+                  sessionId={history.sessionId}
+                  toolResults={props.toolResults}
+                  onFork={props.onFork}
+                  forkableEntryId={props.forkableEntryId}
+                  onOpenTerminal={props.onOpenTerminal}
+                  onStreamingUpdate={props.onStreamingUpdate}
+                />
+              )}
             </RunningTurnContext.Provider>
             {loading && !detail && <div className="pi-process-loading" role="status"><LoaderCircle className="pi-loading-spinner" size={14} />正在加载过程…</div>}
             {error && <button className="pi-history-more is-error" type="button" onClick={() => void load(lastDirectionRef.current)}>加载失败，点击重试</button>}
@@ -1411,22 +1501,48 @@ function Turn(props: {
     </section>
     </TurnIDContext.Provider>
   );
-}
+});
 
 export function MessageList(props: MessageListProps) {
   const history = useMemo(() => ({ data: props.data, sessionId: props.sessionId,
     generation: props.historyWindow?.version.generation ?? "", cwd: props.cwd, onPreviewFile: props.onPreviewFile,
   }), [props.data, props.sessionId, props.historyWindow?.version.generation, props.cwd, props.onPreviewFile]);
-  const detailed = props.historyWindow?.pages.flatMap((page) => page.runs.flatMap((run) =>
-    props.data.runDetails(props.sessionId, run.id)?.pages.flatMap((page) => page.items) ?? [])) ?? [];
-  const allMessages = [...props.messages, ...detailed.flatMap((item) => item.message ? [item.message] : [])];
-  const toolCalls = new Set([...allMessages, ...(props.streamingMessage ? [props.streamingMessage] : [])]
-    .flatMap(contentBlocks).filter((block) => block.type === "toolCall").map(toolCallID));
-  const resultEntries = new Map<string, string>();
-  [...props.messages.map((message, index) => ({ message, entryId: props.entryIds[index] })),
-    ...detailed.map((item) => ({ message: item.message, entryId: item.node.id }))].forEach(({ message, entryId }) => {
-    if (entryId && message?.role === "toolResult" && typeof message.toolCallId === "string") resultEntries.set(message.toolCallId, entryId);
-  });
+  const prevToolCallsRef = useRef<Set<string>>(new Set());
+  const prevResultEntriesRef = useRef<Map<string, string>>(new Map());
+  const { toolCalls, resultEntries } = useMemo(() => {
+    const detailed = props.historyWindow?.pages.flatMap((page) => page.runs.flatMap((run) =>
+      props.data.runDetails(props.sessionId, run.id)?.pages.flatMap((p) => p.items) ?? [])) ?? [];
+    const streaming = props.hasStreaming ? props.data.streamingMessage(props.sessionId) : null;
+    const nextToolCalls = new Set<string>();
+    const addToolCalls = (message: AgentMessage) => {
+      for (const block of contentBlocks(message)) {
+        if (block.type === "toolCall") nextToolCalls.add(toolCallID(block));
+      }
+    };
+    for (const message of props.messages) addToolCalls(message);
+    for (const item of detailed) if (item.message) addToolCalls(item.message);
+    if (streaming) addToolCalls(streaming);
+
+    const nextResultEntries = new Map<string, string>();
+    for (let index = 0; index < props.messages.length; index++) {
+      const message = props.messages[index];
+      const entryId = props.entryIds[index];
+      if (entryId && message?.role === "toolResult" && typeof message.toolCallId === "string") {
+        nextResultEntries.set(message.toolCallId, entryId);
+      }
+    }
+    for (const item of detailed) {
+      if (item.node.id && item.message?.role === "toolResult" && typeof item.message.toolCallId === "string") {
+        nextResultEntries.set(item.message.toolCallId, item.node.id);
+      }
+    }
+
+    const stableToolCalls = sameStringSet(prevToolCallsRef.current, nextToolCalls) ? prevToolCallsRef.current : nextToolCalls;
+    prevToolCallsRef.current = stableToolCalls;
+    const stableResultEntries = sameStringMap(prevResultEntriesRef.current, nextResultEntries) ? prevResultEntriesRef.current : nextResultEntries;
+    prevResultEntriesRef.current = stableResultEntries;
+    return { toolCalls: stableToolCalls, resultEntries: stableResultEntries };
+  }, [props.data, props.sessionId, props.historyWindow, props.messages, props.entryIds, props.hasStreaming, props.dataRevision]);
   return (
     <ImageCacheContext.Provider value={props.imageCache}>
       <HistoryContext.Provider value={history}>
@@ -1449,7 +1565,8 @@ function MessageListContent({
   messages,
   pendingMessages,
   entryIds,
-  streamingMessage,
+  hasStreaming,
+  dataRevision,
   busy,
   compacting,
   mobile,
@@ -1510,8 +1627,9 @@ function MessageListContent({
   const stablePositionRef = useRef<ScrollPosition | null>(null);
   const previousScrollTopRef = useRef(0);
   const toolCalls = useContext(ToolCallsContext);
-  const { turns, leading } = (() => {
-    const nextTurns: ConversationTurn[] = [];
+  const prevTurnsRef = useRef<Map<string, ConversationTurn>>(new Map());
+  const { turns, leading } = useMemo(() => {
+    const rawTurns: ConversationTurn[] = [];
     const nextLeading: IndexedMessage[] = [];
     const generation = historyWindow?.version.generation ?? "";
     const messagesByID = new Map(messages.map((message, index) => [entryIds[index], message]));
@@ -1528,7 +1646,7 @@ function MessageListContent({
         return message && item.node.id !== run.header.id ? [{ message, entryId: item.node.id }] : [];
       });
       const final = run.result && messagesByID.get(run.result.id);
-      nextTurns.push({ id: run.id, run, anchor: { message: header, entryId: run.header.id }, tail,
+      rawTurns.push({ id: run.id, run, detail, anchor: { message: header, entryId: run.header.id }, tail,
         result: final && run.result ? { message: final, entryId: run.result.id } : undefined });
     }
     // Only unsettled live messages need provisional groups. Durable boundaries
@@ -1537,29 +1655,49 @@ function MessageListContent({
       const entryId = entryIds[index], message = messages[index]!;
       if (entryId && covered.has(entryId)) continue;
       const item = { message, entryId, pending: true };
-      if (message.role === "user") nextTurns.push({ id: entryId || String(message.id ?? `live-${index}`), anchor: item, tail: [] });
-      else if (nextTurns.length) {
-        const turn = nextTurns.at(-1)!;
+      if (message.role === "user") rawTurns.push({ id: entryId || String(message.id ?? `live-${index}`), anchor: item, tail: [] });
+      else if (rawTurns.length) {
+        const turn = rawTurns.at(-1)!;
         if (!turn.run || data.runFollowsLive(sessionId, turn.run.id)) turn.tail.push(item);
       }
       else nextLeading.push(item);
     }
+    const nextCache = new Map<string, ConversationTurn>();
+    const nextTurns = rawTurns.map((candidate) => {
+      const previous = prevTurnsRef.current.get(candidate.id);
+      const stable = previous && sameTurn(previous, candidate) ? previous : candidate;
+      nextCache.set(stable.id, stable);
+      return stable;
+    });
+    prevTurnsRef.current = nextCache;
     return { turns: nextTurns, leading: nextLeading };
-  })();
+  }, [data, sessionId, historyWindow, messages, entryIds, dataRevision]);
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
   const activeTurnIndex = historyWindow && (historyWindow.end < historyWindow.total || historyWindow.preview || historyWindow.latestAvailable) ? -1 : turns.length - 1;
   const activeRun = turns[activeTurnIndex]?.run;
   const followsLive = historyWindow?.following !== false
     && (turns.length === 0 || activeTurnIndex >= 0 && (!activeRun || data.runFollowsLive(sessionId, activeRun.id)));
-  const toolResults = new Map<string, AgentMessage>();
-  for (const message of [...messages, ...turns.flatMap((turn) => turn.tail.map((item) => item.message))]) {
-    if (message.role === "toolResult" && typeof message.toolCallId === "string") toolResults.set(message.toolCallId, message);
-  }
-  for (const tool of followsLive ? toolProgress ?? [] : []) {
-    if (toolResults.has(tool.toolCallId)) continue;
-    toolResults.set(tool.toolCallId, { role: "toolResult", toolCallId: tool.toolCallId, toolName: tool.toolName,
-      ...tool.partialResult, partial: true,
-      content: (tool.partialResult?.content as MessageContentBlock[] | undefined) ?? String(tool.partialResult?.text ?? "") });
-  }
+  const toolResults = useMemo(() => {
+    const next = new Map<string, AgentMessage>();
+    for (const message of messages) {
+      if (message.role === "toolResult" && typeof message.toolCallId === "string") next.set(message.toolCallId, message);
+    }
+    for (const turn of turns) {
+      for (const item of turn.tail) {
+        if (item.message.role === "toolResult" && typeof item.message.toolCallId === "string") {
+          next.set(item.message.toolCallId, item.message);
+        }
+      }
+    }
+    for (const tool of followsLive ? toolProgress ?? [] : []) {
+      if (next.has(tool.toolCallId)) continue;
+      next.set(tool.toolCallId, { role: "toolResult", toolCallId: tool.toolCallId, toolName: tool.toolName,
+        ...tool.partialResult, partial: true,
+        content: (tool.partialResult?.content as MessageContentBlock[] | undefined) ?? String(tool.partialResult?.text ?? "") });
+    }
+    return next.size > 0 ? next : EMPTY_TOOL_RESULTS;
+  }, [messages, turns, followsLive, toolProgress]);
   const anchors = data.navigation(sessionId)?.items ?? [];
   const anchorIndices = useMemo(() => new Map(anchors.map((anchor, index) => [anchor.id, index])), [anchors]);
   const anchorIndexRef = useRef(anchorIndices);
@@ -1569,10 +1707,16 @@ function MessageListContent({
   const retainedEditingEntry = data.editing.get(scrollScope) ?? null;
   useEffect(() => { setEditingEntryId(retainedEditingEntry); }, [retainedEditingEntry]);
 
-  const beginMessageEdit = (entryId: string) => {
-    const key = data.draftKey(sessionId, historyWindow?.version.generation ?? "", entryId);
+  const editingEntryIdRef = useRef(editingEntryId);
+  editingEntryIdRef.current = editingEntryId;
+  const onEditRef = useRef(onEdit);
+  onEditRef.current = onEdit;
+
+  const beginMessageEdit = useCallback((entryId: string) => {
+    const window = currentWindowRef.current;
+    const key = data.draftKey(sessionId, window?.version.generation ?? "", entryId);
     if (!data.drafts.has(key)) {
-      const item = historyWindow?.pages.flatMap((page) => page.items).find((item) => item.node.id === entryId);
+      const item = window?.pages.flatMap((page) => page.items).find((candidate) => candidate.node.id === entryId);
       if (item?.message) {
         const original = messageText(item.message);
         data.drafts.set(key, { text: original, original, contentToken: item.node.contentToken });
@@ -1580,26 +1724,29 @@ function MessageListContent({
     }
     data.editing.set(scrollScope, entryId);
     setEditingEntryId(entryId);
-  };
+  }, [data, sessionId, scrollScope]);
 
-  const cancelMessageEdit = () => {
-    if (editingEntryId) data.drafts.delete(data.draftKey(sessionId, historyWindow?.version.generation ?? "", editingEntryId));
+  const cancelMessageEdit = useCallback(() => {
+    const currentEditing = editingEntryIdRef.current;
+    if (currentEditing) data.drafts.delete(data.draftKey(sessionId, currentWindowRef.current?.version.generation ?? "", currentEditing));
     data.editing.delete(scrollScope);
     setEditingEntryId(null);
-  };
+  }, [data, sessionId, scrollScope]);
 
-  const submitMessageEdit = async (entryId: string, text: string) => {
-    if (!onEdit) return;
-    await onEdit(entryId, text);
-    data.drafts.delete(data.draftKey(sessionId, historyWindow?.version.generation ?? "", entryId));
+  const submitMessageEdit = useCallback(async (entryId: string, text: string) => {
+    const edit = onEditRef.current;
+    if (!edit) return;
+    await edit(entryId, text);
+    data.drafts.delete(data.draftKey(sessionId, currentWindowRef.current?.version.generation ?? "", entryId));
     data.editing.delete(scrollScope);
     setEditingEntryId(null);
-  };
+  }, [data, sessionId, scrollScope]);
 
   const capturePosition = (): ScrollPosition => {
     const transcript = transcriptRef.current;
-    if (!transcript) return { entryId: "", offset: 0, bottom: true };
-    return captureTranscriptPosition(transcript, atBottomRef.current && currentWindowRef.current?.following !== false);
+    const bottom = atBottomRef.current && currentWindowRef.current?.following !== false;
+    if (!transcript || bottom) return { entryId: "", offset: 0, bottom: true };
+    return captureTranscriptPosition(transcript, false);
   };
 
   const restorePosition = (position: ScrollPosition): boolean => {
@@ -1668,47 +1815,71 @@ function MessageListContent({
       if (request === historyRequestRef.current) { loadingHistoryRef.current = false; setLoadingHistory(false); }
     }
   };
-  const loadProcess = async (runId: string, direction: "initial" | "older" | "newer") => {
+  const loadProcess = useCallback(async (runId: string, direction: "initial" | "older" | "newer") => {
     if (direction !== "initial" && (pendingScrollRef.current || scrollNavigationRef.current)) return false;
     const request = historyRequestRef.current;
     if (direction !== "initial") atBottomRef.current = false;
     await data.loadRun(sessionId, runId, direction);
     return request === historyRequestRef.current;
-  };
-  const prepareExpansion = (runId: string) => {
+  }, [data, sessionId]);
+
+  const prepareExpansion = useCallback((runId: string) => {
     const transcript = transcriptRef.current;
     const summary = transcript && [...transcript.querySelectorAll<HTMLElement>("[data-run-summary]")].find((element) => element.dataset.runSummary === runId);
     if (!transcript || !summary) return;
     atBottomRef.current = false;
     stablePositionRef.current = { entryId: runId, target: "process", offset: summary.getBoundingClientRect().top - transcript.getBoundingClientRect().top, bottom: false };
-  };
+  }, []);
+
+  const pinBottomIfFollowing = useCallback(() => {
+    const transcript = transcriptRef.current;
+    if (!transcript || !atBottomRef.current) return;
+    if (transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 0.5) {
+      transcript.scrollTop = transcript.scrollHeight;
+      previousScrollTopRef.current = transcript.scrollTop;
+    }
+  }, []);
+
   const loadHistoryRef = useRef(loadHistory);
   loadHistoryRef.current = loadHistory;
 
-  const syncActiveAnchor = () => {
+  const syncActiveAnchor = (): ScrollPosition | null => {
     const transcript = transcriptRef.current;
     // Initial DOM geometry is not a saved browsing position. Restore the
     // viewport before observations are allowed to overwrite its cache.
-    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return;
+    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return null;
     atBottomRef.current = atBottomRef.current && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96 && currentWindowRef.current?.following !== false;
     const position = capturePosition();
     stablePositionRef.current = position;
     data.scroll.set(scrollScope, position);
     data.lastScroll.set(sessionId, position);
     setShowScrollToBottom(!atBottomRef.current);
-    if (turns.length === 0) return;
+    const currentTurns = turnsRef.current;
+    const count = currentTurns.length;
+    if (count === 0) return position;
     const focus = transcript.getBoundingClientRect().top + transcript.clientHeight * 0.28;
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const element = turnRefs.current[mid];
+      if (!element || element.getBoundingClientRect().top < focus) lo = mid + 1;
+      else hi = mid;
+    }
     let nearest = 0;
     let distance = Number.POSITIVE_INFINITY;
-    turnRefs.current.forEach((element, index) => {
-      if (!element) return;
+    for (const candidate of [lo - 1, lo, lo + 1]) {
+      if (candidate < 0 || candidate >= count) continue;
+      const element = turnRefs.current[candidate];
+      if (!element) continue;
       const nextDistance = Math.abs(element.getBoundingClientRect().top - focus);
       if (nextDistance < distance) {
         distance = nextDistance;
-        nearest = anchorIndexRef.current.get(turns[index]?.anchor.entryId ?? "") ?? nearest;
+        nearest = anchorIndexRef.current.get(currentTurns[candidate]?.anchor.entryId ?? "") ?? nearest;
       }
-    });
+    }
     setActiveAnchorIndex(nearest);
+    return position;
   };
 
   const scrollToAnchor = (index: number) => {
@@ -1786,10 +1957,8 @@ function MessageListContent({
   useLayoutEffect(restorePendingPosition);
 
   useLayoutEffect(() => {
-    const transcript = transcriptRef.current;
-    if (!transcript || !atBottomRef.current) return;
-    transcript.scrollTop = transcript.scrollHeight;
-  }, [messages.length, pendingMessages.length, streamingMessage, busy, compacting]);
+    pinBottomIfFollowing();
+  }, [messages.length, pendingMessages.length, hasStreaming, busy, compacting, pinBottomIfFollowing]);
 
   // The history owner can change while this conversation is already visible.
   // Measure its composer and restore the viewport before the remounted list paints.
@@ -1797,6 +1966,14 @@ function MessageListContent({
     const transcript = transcriptRef.current;
     if (!transcript) return;
     const composer = stageRef.current?.closest(".pi-conversation")?.querySelector(".pi-composer-wrap");
+    let lastComposerHeight = -1;
+    const updateComposerHeight = () => {
+      if (!composer) return;
+      const height = composer.getBoundingClientRect().height;
+      if (Math.abs(height - lastComposerHeight) < 0.5) return;
+      lastComposerHeight = height;
+      stageRef.current?.style.setProperty("--pi-composer-height", `${height}px`);
+    };
     const onScroll = () => {
       if (!initializedScrollRef.current) return;
       const pending = pendingScrollRef.current;
@@ -1806,33 +1983,42 @@ function MessageListContent({
       previousScrollTopRef.current = transcript.scrollTop;
       if (upwards) atBottomRef.current = false;
       else if (downwards && !scrollNavigationRef.current) atBottomRef.current = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
-      syncActiveAnchor();
+      const position = syncActiveAnchor();
       if (restoreNavigation()) return;
       if (loadingHistoryRef.current) return;
-      const bounds = transcript.getBoundingClientRect();
-      const reading = capturePosition();
-      const readingElement = transcriptPositionTarget(transcript, reading);
-      const readingProcess = readingElement?.closest(".pi-turn-process-body");
-      const processPage = [...transcript.querySelectorAll<HTMLButtonElement>(`[data-run-page="${upwards ? "older" : "newer"}"]:not(:disabled)`)]
-        .find((button) => {
-          const box = button.getBoundingClientRect();
-          return button.closest(".pi-turn-process-body") === readingProcess && box.bottom > bounds.top - 100 && box.top < bounds.bottom + 100;
-        });
-      if ((upwards || downwards) && processPage) { processPage.click(); return; }
+      if (upwards || downwards) {
+        const processButtons = [...transcript.querySelectorAll<HTMLButtonElement>(`[data-run-page="${upwards ? "older" : "newer"}"]:not(:disabled)`)];
+        if (processButtons.length > 0) {
+          const bounds = transcript.getBoundingClientRect();
+          const reading = position && !position.bottom ? position : captureTranscriptPosition(transcript, false);
+          const readingElement = transcriptPositionTarget(transcript, reading);
+          const readingProcess = readingElement?.closest(".pi-turn-process-body");
+          const processPage = processButtons.find((button) => {
+            const box = button.getBoundingClientRect();
+            return button.closest(".pi-turn-process-body") === readingProcess && box.bottom > bounds.top - 100 && box.top < bounds.bottom + 100;
+          });
+          if (processPage) { processPage.click(); return; }
+        }
+      }
       const window = currentWindowRef.current;
       if (upwards && transcript.scrollTop < 320 && window?.older) void loadHistoryRef.current("older");
       else if (downwards && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 320 && window && !window.following) {
         if (window.newer || window.end < window.total || window.latestAvailable && !window.preview) void loadHistoryRef.current("newer");
       }
     };
-    const onResize = () => {
-      if (composer) {
-        stageRef.current?.style.setProperty("--pi-composer-height", `${composer.getBoundingClientRect().height}px`);
+    const onResize = (entries?: ResizeObserverEntry[]) => {
+      if (!entries || (composer && entries.some((entry) => entry.target === composer))) {
+        updateComposerHeight();
       }
       restorePendingPosition();
       if (restoreNavigation()) return;
-      if (atBottomRef.current) transcript.scrollTop = transcript.scrollHeight;
-      else if (!pendingScrollRef.current && stablePositionRef.current) restorePosition(stablePositionRef.current);
+      if (atBottomRef.current) {
+        if (transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 0.5) {
+          transcript.scrollTop = transcript.scrollHeight;
+        }
+      } else if (!pendingScrollRef.current && stablePositionRef.current) {
+        restorePosition(stablePositionRef.current);
+      }
       previousScrollTopRef.current = transcript.scrollTop;
       if (!loadingHistoryRef.current && !pendingScrollRef.current) syncActiveAnchor();
     };
@@ -1894,17 +2080,23 @@ function MessageListContent({
               >
                 <Turn
                   turn={turn}
-                  toolResults={toolResults}
-                  streamingMessage={index === activeTurnIndex ? streamingMessage : null}
-                  busy={index === activeTurnIndex && busy && !compacting && (!turn.result || streamingMessage !== null)}
+                  toolResults={turn.tail.length > 0 || index === activeTurnIndex ? toolResults : EMPTY_TOOL_RESULTS}
+                  hasStreaming={index === activeTurnIndex && hasStreaming}
+                  followsLive={!turn.run || data.runFollowsLive(sessionId, turn.run.id)}
+                  busy={index === activeTurnIndex && busy && !compacting && (!turn.result || hasStreaming)}
                   compacting={index === activeTurnIndex && compacting}
                   active={index === activeTurnIndex}
+                  onStreamingUpdate={pinBottomIfFollowing}
                   onLoadProcess={loadProcess}
                   onExpand={prepareExpansion}
                   onFork={onFork}
                   forkableEntryId={forkableEntryId}
                   onOpenTerminal={onOpenTerminal}
-                  editingEntryId={onEdit ? editingEntryId : null}
+                  editingEntryId={onEdit && editingEntryId && (
+                    editingEntryId === turn.anchor.entryId
+                    || editingEntryId === turn.result?.entryId
+                    || turn.tail.some((item) => item.entryId === editingEntryId)
+                  ) ? editingEntryId : null}
                   editAvailable={!busy && editingEntryId === null}
                   editEnabled={!busy}
                   onEditStart={onEdit ? beginMessageEdit : undefined}
@@ -1913,10 +2105,19 @@ function MessageListContent({
                 />
               </div>
             ))}
-            {turns.length === 0 && streamingMessage && (
-              <Message message={streamingMessage} toolResults={toolResults} onFork={onFork} onOpenTerminal={onOpenTerminal} streaming />
+            {turns.length === 0 && hasStreaming && (
+              <StreamingTurnMessage
+                data={data}
+                sessionId={sessionId}
+                toolResults={toolResults}
+                onFork={onFork}
+                forkableEntryId={forkableEntryId}
+                onOpenTerminal={onOpenTerminal}
+                onStreamingUpdate={pinBottomIfFollowing}
+                process={false}
+              />
             )}
-            {turns.length === 0 && busy && !compacting && !streamingMessage && (
+            {turns.length === 0 && busy && !compacting && !hasStreaming && (
               <div className="pi-working" role="status">
                 <span />
                 <span />

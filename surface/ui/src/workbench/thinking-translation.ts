@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { TranslationSettingsView, TranslationTranslateRequest, TranslationTranslateResult } from "../contracts";
 
 export type TranslateThinkingFn = (
@@ -503,15 +503,17 @@ export function useThinkingTranslation({
     return translations.get(cacheSlot(fingerprint, textHash)) ?? null;
   }, [enabled, fingerprint, translations, visibleBlocks]);
 
-  return {
+  const dismissNotice = useCallback(() => showNotice(""), [showNotice]);
+  const translating = pendingKeys.size > 0;
+  return useMemo(() => ({
     enabled,
-    translating: pendingKeys.size > 0,
+    translating,
     pendingKeys,
     activeTurns,
     notice,
     menu,
     setMenu,
-    dismissNotice: () => showNotice(""),
+    dismissNotice,
     registerBlock,
     getTranslatedText,
     translateBlock,
@@ -520,5 +522,21 @@ export function useThinkingTranslation({
     translateTurn,
     restoreTurn,
     cancelAll,
-  };
+  }), [
+    enabled,
+    translating,
+    pendingKeys,
+    activeTurns,
+    notice,
+    menu,
+    dismissNotice,
+    registerBlock,
+    getTranslatedText,
+    translateBlock,
+    cancelBlock,
+    restoreBlock,
+    translateTurn,
+    restoreTurn,
+    cancelAll,
+  ]);
 }

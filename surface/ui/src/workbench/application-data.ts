@@ -177,6 +177,18 @@ function projectMatches(project: string, value: SessionInfo): boolean {
 function searchMatches(search: string, value: SessionInfo): boolean {
   return `${value.name ?? ""}\n${value.firstMessage}\n${value.id}`.toLowerCase().includes(search.trim().toLowerCase());
 }
+function streamingToolCallSignature(message: AgentMessage | undefined): string {
+  if (!message || !Array.isArray(message.content)) return "";
+  let ids = "";
+  for (const block of message.content) {
+    if (block && typeof block === "object" && block.type === "toolCall") {
+      const id = typeof block.id === "string" ? block.id : typeof block.toolCallId === "string" ? block.toolCallId : "";
+      ids += `${id}\0`;
+    }
+  }
+  return ids;
+}
+type EventUpdateKind = "noop" | "streaming" | "throttled" | "full";
 
 // One cache and synchronization owner per ApplicationClient/data source. This
 // layer owns only evictable presentation data; all identities and versions come
@@ -190,7 +202,12 @@ export class ApplicationDataStore {
   readonly lastScroll = new Map<string, ScrollPosition>();
   private readonly client: ApplicationClient;
   private readonly listeners = new Set<Listener>();
+  private readonly streamingListeners = new Set<Listener>();
   private readonly eventListeners = new Set<(event: ApplicationEventEnvelope) => void>();
+  private readonly streamingMessages = new Map<string, { raw: ReadMessage; message: AgentMessage }>();
+  private streamingFrame: number | null = null;
+  private streamingTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingFullEmit = false;
   private readonly scopes = new Map<symbol, string>();
   private readonly scopePins = new Map<symbol, () => void>();
   private readonly navigationFlights = new Map<string, Promise<void>>();
@@ -264,6 +281,20 @@ export class ApplicationDataStore {
   }
   get hasMoreProjects(): boolean { return Boolean(this.cache.peek<ProjectDirectoryWindow>(projectDirectoryKey)?.next); }
   observe(listener: Listener): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  observeStreaming(listener: Listener): () => void { this.streamingListeners.add(listener); return () => { this.streamingListeners.delete(listener); }; }
+  streamingMessage(id: string): AgentMessage | null {
+    const view = this.session(id);
+    const raw = view?.window.following ? view.live.streaming : null;
+    if (!raw) {
+      this.streamingMessages.delete(id);
+      return null;
+    }
+    const cached = this.streamingMessages.get(id);
+    if (cached && cached.raw === raw) return cached.message;
+    const message: AgentMessage = { ...raw.message, id: raw.id };
+    this.streamingMessages.set(id, { raw, message });
+    return message;
+  }
   observeEvents(listener: (event: ApplicationEventEnvelope) => void): () => void { this.eventListeners.add(listener); return () => this.eventListeners.delete(listener); }
   isMissing(id: string): boolean { return this.cache.peek(JSON.stringify(["missing", id])) === true; }
   session(id: string): SessionReadView | undefined { return this.cache.peek(viewKey(id)); }
@@ -337,6 +368,8 @@ export class ApplicationDataStore {
     this.streamSerial++;
     this.subscription?.close();
     this.subscription = null;
+    this.cancelScheduledEmit();
+    this.streamingMessages.clear();
     if (this.validationTimer) clearInterval(this.validationTimer);
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
@@ -421,10 +454,12 @@ export class ApplicationDataStore {
     const [epoch] = cursorParts(envelope.cursor), [previousEpoch] = cursorParts(this.cursor);
     if (this.cursor && epoch !== previousEpoch) { void this.recover().catch((error) => this.fail(error)); return; }
     if (!isAfter(envelope.cursor, this.cursor)) return;
-    this.applyEvent(envelope);
+    const update = this.applyEvent(envelope);
     this.cursor = envelope.cursor;
     for (const listener of this.eventListeners) listener(envelope);
-    this.emit();
+    if (update === "streaming") this.scheduleEmit(false);
+    else if (update === "throttled") this.scheduleEmit(true);
+    else if (update === "full") this.emit();
     this.schedule();
   }
 
@@ -1106,6 +1141,7 @@ export class ApplicationDataStore {
 
   private markMissing(id: string): void {
     this.patchSummary(id, null);
+    this.streamingMessages.delete(id);
     this.cache.forget((key) => JSON.parse(key)[1] === id);
     this.cache.put(JSON.stringify(["missing", id]), true);
     this.dirtySessions.delete(id);
@@ -1121,7 +1157,7 @@ export class ApplicationDataStore {
     this.emit();
   }
 
-  private applyEvent(envelope: ApplicationEventEnvelope): void {
+  private applyEvent(envelope: ApplicationEventEnvelope): EventUpdateKind {
     const { sessionId: id, event } = envelope;
     if (event.type === "agent_settled") {
       this.completedSessions.add(id);
@@ -1129,7 +1165,7 @@ export class ApplicationDataStore {
       this.cache.invalidate(resourceKey(id, "metadata"));
     }
     let view = this.session(id);
-    if (event.type === "project_catalog") { this.cache.forget(projectDirectoryKey); this.cache.invalidate(applicationKey("overview")); return; }
+    if (event.type === "project_catalog") { this.cache.forget(projectDirectoryKey); this.cache.invalidate(applicationKey("overview")); return "full"; }
     if (event.type === "session_catalog") {
       this.cache.invalidate(applicationKey("overview"));
       if (event.change === "deleted") {
@@ -1139,11 +1175,11 @@ export class ApplicationDataStore {
         this.invalidateSession(id);
       }
       this.rebuildSnapshot();
-      return;
+      return "full";
     }
     if (event.type === "live_resource" && event.snapshotChanged) {
       this.invalidateSession(id, false);
-      return;
+      return "full";
     }
     if (event.type === "session_resource") {
       const version = { generation: String(event.generation), log: Number(event.logVersion), view: Number(event.viewVersion) };
@@ -1158,12 +1194,12 @@ export class ApplicationDataStore {
         this.cache.invalidate(JSON.stringify(["configuration", "stats", id]));
         this.cache.invalidate(applicationKey("overview"));
       }
-      return;
+      return "full";
     }
     if (event.type === "session_availability") {
       this.invalidateSession(id);
       this.invalidateConfiguration(id);
-      return;
+      return "full";
     }
     if (event.type === "configuration_resource") {
       const cwd = typeof event.cwd === "string" ? event.cwd : "";
@@ -1179,7 +1215,7 @@ export class ApplicationDataStore {
         const owner = this.session(selected)?.metadata.info;
         if (!cwd || !owner || projectMatches(cwd, owner)) this.invalidateSession(selected, false);
       }
-      return;
+      return "full";
     }
     if (!view) {
       const key = JSON.stringify(["activity", id]);
@@ -1192,19 +1228,24 @@ export class ApplicationDataStore {
       }
       if (newerRevision(bash, previous.bashVersion) && typeof event.bashRunning === "boolean") { next.bashVersion = bash; next.state.isBashRunning = event.bashRunning; }
       if (next.activityVersion || next.bashVersion) { this.cache.put(key, next); this.updateRunning(id, next.state); }
-      return;
+      return "full";
     }
+    const initialView = view;
+    const initialLive = view.live;
+    let activityChanged = false;
     let live = view.live;
     const activityVersion = event.activityVersion as ResourceRevision | undefined;
     if (newerRevision(activityVersion, live.activityVersion) && event.activity && typeof event.activity === "object") {
       const activity = event.activity as SessionRuntimeState;
       live = { ...live, activityVersion, state: { ...live.state, ...activity, isPromptRunning: activity.phase !== "idle" } };
       this.updateRunning(id, live.state!);
+      activityChanged = true;
     }
     const bashVersion = event.bashVersion as ResourceRevision | undefined;
     if (newerRevision(bashVersion, live.bashVersion) && typeof event.bashRunning === "boolean") {
       live = { ...live, bashVersion, state: { ...live.state, isBashRunning: event.bashRunning } };
       this.updateRunning(id, live.state!);
+      activityChanged = true;
     }
     if (event.type === "live_resource") {
       const agent = event.agent as AgentReadVersion | undefined;
@@ -1272,7 +1313,32 @@ export class ApplicationDataStore {
       if (event.status === "failed") this.error = typeof event.errorMessage === "string" ? event.errorMessage : "指令执行失败";
       this.invalidateSession(id);
     }
-    this.cache.put(viewKey(id), { ...view, live });
+    if (view === initialView && live === initialLive) {
+      return event.type === "message_update" || event.type === "tool_execution_update" ? "noop" : "full";
+    }
+    const byteDelta = (live === initialLive ? 0 : retainedBytes(live) - retainedBytes(initialLive))
+      + (view.pending === initialView.pending ? 0 : retainedBytes(view.pending) - retainedBytes(initialView.pending));
+    this.cache.patch(viewKey(id), { ...view, live }, byteDelta);
+    if (
+      event.type === "message_update"
+      && !activityChanged
+      && Boolean(sameAgent)
+      && Boolean(initialLive.streaming)
+      && Boolean(live.streaming)
+      && streamingToolCallSignature(initialLive.streaming?.message) === streamingToolCallSignature(live.streaming?.message)
+    ) {
+      return "streaming";
+    }
+    if (
+      event.type === "tool_execution_update"
+      && !activityChanged
+      && Boolean(sameAgent)
+      && typeof event.toolCallId === "string"
+      && (initialLive.toolsRunning ?? []).some((tool) => tool.toolCallId === event.toolCallId)
+    ) {
+      return "throttled";
+    }
+    return "full";
   }
 
   private updateRunning(id: string, state: SessionRuntimeState): void {
@@ -1318,7 +1384,42 @@ export class ApplicationDataStore {
     this.emit();
   }
 
-  private emit(): void { this.revision++; for (const listener of this.listeners) listener(); }
+  private cancelScheduledEmit(): void {
+    if (this.streamingFrame !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.streamingFrame);
+    if (this.streamingTimer !== null) clearTimeout(this.streamingTimer);
+    this.streamingFrame = null;
+    this.streamingTimer = null;
+    this.pendingFullEmit = false;
+  }
+
+  private scheduleEmit(full: boolean): void {
+    if (full) this.pendingFullEmit = true;
+    if (!full && this.streamingListeners.size === 0 && !this.pendingFullEmit) return;
+    if (this.streamingFrame !== null || this.streamingTimer !== null) return;
+    const flush = () => {
+      this.streamingFrame = null;
+      this.streamingTimer = null;
+      const shouldEmitFull = this.pendingFullEmit;
+      this.pendingFullEmit = false;
+      if (shouldEmitFull) {
+        this.emit();
+      } else {
+        for (const listener of this.streamingListeners) listener();
+      }
+    };
+    if (typeof requestAnimationFrame === "function" && (typeof document === "undefined" || document.visibilityState !== "hidden")) {
+      this.streamingFrame = requestAnimationFrame(flush);
+    } else {
+      this.streamingTimer = setTimeout(flush, 16);
+    }
+  }
+
+  private emit(): void {
+    this.cancelScheduledEmit();
+    this.revision++;
+    for (const listener of this.listeners) listener();
+    for (const listener of this.streamingListeners) listener();
+  }
   private fail(error: unknown): void { this.error = errorText(error); this.emit(); }
 }
 

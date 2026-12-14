@@ -51,6 +51,7 @@ export interface PiWorkbenchProps {
 }
 
 const readOnlyHint = "此会话由其他进程持有，当前仅查看已保存的消息";
+const emptyEntryIds: string[] = [];
 const TerminalPanel = lazy(() => import("./TerminalPanel").then((module) => ({ default: module.TerminalPanel })));
 
 const unavailableClient: ApplicationClient = {
@@ -212,7 +213,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     && latestUsageInfo.responseKey === controller.latestGenerationSpeed?.responseKey
     ? controller.latestGenerationSpeed.tokensPerSecond
     : null;
-  const empty = controller.messages.length === 0 && !controller.streamingMessage;
+  const empty = controller.messages.length === 0 && !controller.hasStreaming;
   const externalForkLeaf = controller.backend
     ? (controller.runtimeState?.backendCapabilities?.fork ? (controller.sessionView?.leafId ?? null) : null)
     : undefined;
@@ -603,8 +604,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               sessionId={controller.activeSessionId}
               messages={controller.messages}
               pendingMessages={controller.pendingMessages}
-              entryIds={controller.sessionView?.context.entryIds ?? []}
-              streamingMessage={controller.streamingMessage}
+              entryIds={controller.sessionView?.context.entryIds ?? emptyEntryIds}
+              hasStreaming={controller.hasStreaming}
+              dataRevision={controller.dataRevision}
               busy={controller.busy && controller.historyWindow?.following !== false}
               compacting={Boolean(controller.runtimeState?.isCompacting)}
               mobile={mobile}
