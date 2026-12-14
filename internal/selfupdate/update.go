@@ -148,6 +148,9 @@ func validateTarget(build product.BuildInfo) error {
 	if build.Surface != "terminal" && build.Surface != "web" && build.Surface != "gui" {
 		return fmt.Errorf("no release for %s/%s/%s", build.Surface, build.OS, build.Arch)
 	}
+	if build.OS == "darwin" && build.Arch != "arm64" {
+		return fmt.Errorf("no release for %s/%s/%s", build.Surface, build.OS, build.Arch)
+	}
 	if build.Surface == "gui" && build.OS != "darwin" && build.Arch != "amd64" {
 		return fmt.Errorf("no GUI release for %s/%s", build.OS, build.Arch)
 	}

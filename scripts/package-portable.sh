@@ -34,10 +34,10 @@ if [[ "$surface" == web ]]; then
 	skip_frontend_build=1
 fi
 
-targets=${TARGETS:-"linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"}
+targets=${TARGETS:-"linux/amd64 linux/arm64 darwin/arm64 windows/amd64 windows/arm64"}
 for target in $targets; do
 	case "$target" in
-		linux/amd64|linux/arm64|darwin/amd64|darwin/arm64|windows/amd64|windows/arm64) ;;
+		linux/amd64|linux/arm64|darwin/arm64|windows/amd64|windows/arm64) ;;
 		*)
 			printf 'unsupported target: %s\n' "$target" >&2
 			exit 2
