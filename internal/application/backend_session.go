@@ -74,6 +74,7 @@ type externalPromptCall struct {
 	tokensBefore       uint64
 	recordedCompaction bool
 	injectedByMethod   bool
+	consumed           bool
 	committed          bool
 	emitEvent          bool
 	settled            bool
@@ -665,9 +666,12 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 			v.usage = &agent.ContextUsage{Tokens: &u.Used, ContextWindow: u.Size, Percent: &percent}
 		}
 	default:
-		if !replay && x.shouldCommitPendingSteersLocked(v, u) {
-			if err := x.commitPendingSteersLocked(v, llm.Usage{}); err != nil {
-				return err
+		if !replay {
+			x.advanceToolLifecycleLocked(v, u)
+			if x.shouldCommitPendingSteersLocked(v, u) {
+				if err := x.commitPendingSteersLocked(v, llm.Usage{}); err != nil {
+					return err
+				}
 			}
 		}
 		if err := v.history.update(u, replay); err != nil {
@@ -680,11 +684,26 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 	return nil
 }
 
+func (x *externalSession) advanceToolLifecycleLocked(v *externalView, u acp.Update) {
+	switch u.SessionUpdate {
+	case "agent_thought_chunk", "agent_message_chunk":
+		if text, err := decodeChunkText(u.Content); err == nil && text != "" {
+			v.history.detachRunningTools()
+		}
+	case "tool_call":
+		if u.ToolCallID != "" {
+			if _, exists := v.history.tools[u.ToolCallID]; !exists && v.history.toolBatchCompleted {
+				v.history.detachRunningTools()
+			}
+		}
+	}
+}
+
 func (x *externalSession) shouldCommitPendingSteersLocked(v *externalView, u acp.Update) bool {
 	if x.active == nil || x.active.view != v || !x.active.hasPendingSteers() {
 		return false
 	}
-	if v.history.hasRunningTools() {
+	if v.history.hasBlockingTools() {
 		return false
 	}
 	switch u.SessionUpdate {
@@ -724,6 +743,7 @@ func (x *externalSession) commitPendingSteersLocked(v *externalView, flushUsage 
 		if !call.isSteer || call.committed || call.err != nil || call.stopReason == "cancelled" {
 			continue
 		}
+		call.consumed = true
 		call.committed = true
 		if call.model != "" {
 			v.history.provenance.Model = call.model
@@ -815,7 +835,7 @@ func (x *externalSession) applyCompactionUpdateLocked(v *externalView, replay bo
 		if err := v.history.flushUser(); err != nil {
 			return err
 		}
-		if !v.history.hasRunningTools() {
+		if !v.history.hasBlockingTools() {
 			if err := v.history.flushAssistant(nil, llm.Usage{}); err != nil {
 				return err
 			}
@@ -1272,7 +1292,7 @@ func (x *externalSession) dispatchSteerLocked(ctx context.Context, message strin
 				opID = x.operation
 			}
 			if x.view == v {
-				deferCommit := x.active == run && v.history.hasRunningTools()
+				deferCommit := x.active == run && v.history.hasBlockingTools()
 				var appendErr error
 				if !deferCommit {
 					flushErr := v.history.flushAssistant(nil, llm.Usage{})
@@ -1296,6 +1316,7 @@ func (x *externalSession) dispatchSteerLocked(ctx context.Context, message strin
 					model:            prep.model,
 					isSteer:          true,
 					injectedByMethod: true,
+					consumed:         !deferCommit,
 					committed:        !deferCommit,
 					settled:          true,
 					firstErr:         appendErr,
@@ -1543,10 +1564,18 @@ func (x *externalSession) settleRun(run *externalRun) {
 		}
 
 		if run.inFlight > 0 {
-			// Another overlapping prompt is still streaming. Commit any
-			// pending steers at this turn boundary (once running tools finish)
-			// and keep the run active.
-			if call.err == nil && call.stopReason != "cancelled" && !v.history.hasRunningTools() {
+			// Another overlapping prompt is still streaming. When an earlier
+			// prompt finishes cleanly, treat it as an explicit turn boundary:
+			// any still-open tools from that prompt have detached into the
+			// background, and pending steers have been accepted by the remote
+			// session.
+			if call.err == nil && call.stopReason != "cancelled" {
+				v.history.detachRunningTools()
+				for _, p := range run.prompts {
+					if p.isSteer && p.err == nil && p.stopReason != "cancelled" {
+						p.consumed = true
+					}
+				}
 				flushUsage := llm.Usage{}
 				if call.reported {
 					flushUsage = usage
@@ -1558,7 +1587,7 @@ func (x *externalSession) settleRun(run *externalRun) {
 			x.changedLocked()
 			// An uncommitted steer cancelled before taking effect may be rescued
 			// onto x.queue when the turn settles; defer its OperationEvent until then.
-			deferRescuableEvent := call.isSteer && !call.committed && call.err == nil && call.stopReason == "cancelled"
+			deferRescuableEvent := call.isSteer && !call.committed && !call.consumed && call.err == nil && call.stopReason == "cancelled"
 			if call.emitEvent && !deferRescuableEvent {
 				ev := OperationEvent{
 					OperationID: call.operationID,
@@ -1707,15 +1736,20 @@ func (x *externalSession) settleRun(run *externalRun) {
 			runErr = errors.Join(runErr, addErr)
 		}
 
-		runErr = errors.Join(runErr, v.history.finish(finalUsage), x.saveLocked())
+		detachedStatus := "interrupted"
+		if runErr == nil && finalStopReason != "cancelled" {
+			detachedStatus = "background"
+		}
+		runErr = errors.Join(runErr, v.history.finishWithDetachedStatus(finalUsage, detachedStatus), x.saveLocked())
 		// Match native AgentSession.Abort: cancelling the active turn must not
-		// drop unconsumed steering or queued follow-up messages. Rescue any
-		// uncommitted steers to the front of x.queue ahead of follow-ups.
+		// drop unconsumed steering or queued follow-up messages. Rescue only
+		// steers that have neither been committed nor consumed by the remote
+		// agent so an already-processed steer is never re-sent on cancel.
 		canContinue := !x.closed && runErr == nil && x.service.ctx.Err() == nil && v.client.Alive()
 		if canContinue && v.stopReason == "cancelled" {
 			var rescued []queuedExternalPrompt
 			for _, p := range run.prompts {
-				if !p.isSteer || p.committed || p.err != nil {
+				if !p.isSteer || p.committed || p.consumed || p.err != nil {
 					continue
 				}
 				emitRescued := p.emitEvent && !p.injectedByMethod

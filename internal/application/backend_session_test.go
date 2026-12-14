@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/session"
@@ -69,6 +70,17 @@ func serveFixture() {
 			kind = "tool_call_update"
 		}
 		update(obj{"sessionUpdate": kind, "kind": "edit", "status": status, "toolCallId": "c1", "title": "change file", "rawInput": obj{"path": "sample"}, "content": []any{obj{"type": "diff", "path": "sample", "newText": "hello"}}})
+	}
+	bgTool := func(id, status, cmd, output string) {
+		kind := "tool_call"
+		if status != "in_progress" {
+			kind = "tool_call_update"
+		}
+		u := obj{"sessionUpdate": kind, "kind": "execute", "status": status, "toolCallId": id, "title": "run " + cmd, "rawInput": obj{"command": cmd}}
+		if output != "" {
+			u["rawOutput"] = output
+		}
+		update(u)
 	}
 	var waiting int
 	var waitingSteer int
@@ -197,6 +209,8 @@ func serveFixture() {
 					chunk("agent_message", "primary-done")
 					reply(id, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 10, "outputTokens": 4}})
 				}
+			case "bg-method-steer":
+				reply(m.ID, obj{"outcome": "injected"})
 			case "race-already-idle":
 				if waitingSteer != 0 {
 					id := waitingSteer
@@ -272,6 +286,60 @@ func serveFixture() {
 					chunk("agent_message", "rescued-steer-ran")
 					reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 9, "outputTokens": 4}})
 				}
+			case "wait-ag-bg":
+				agSteerWait = m.ID
+				logPrompt("prompt:" + value)
+				bgTool("bg1", "in_progress", "sleep 30", "")
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": obj{"type": "text", "text": "bg-started"}})
+			case "ag-bg-steer-then-finish":
+				logPrompt("ag-steer:" + value)
+				update(obj{"sessionUpdate": "agent_thought_chunk", "messageId": "step-2", "content": obj{"type": "text", "text": "thinking-after-steer"}})
+				if agSteerWait != 0 {
+					p1 := agSteerWait
+					agSteerWait = 0
+					reply(p1, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 15, "outputTokens": 5}})
+				}
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-2", "content": obj{"type": "text", "text": "reply-before-bg-done"}})
+				time.Sleep(30 * time.Millisecond)
+				bgTool("bg1", "completed", "sleep 30", "BG_DONE")
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-3", "content": obj{"type": "text", "text": "reply-after-bg-done"}})
+				reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 25, "outputTokens": 8}})
+			case "ag-bg-steer-early-p1-cancel":
+				logPrompt("ag-steer:" + value)
+				agSteerID = m.ID
+				if agSteerWait != 0 {
+					p1 := agSteerWait
+					agSteerWait = 0
+					reply(p1, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 12, "outputTokens": 4}})
+				}
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-4", "content": obj{"type": "text", "text": "answering-before-cancel"}})
+			case "ag-bg-end-turn":
+				logPrompt("prompt:" + value)
+				bgTool("bg-keep", "in_progress", "daemon", "")
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-10", "content": obj{"type": "text", "text": "daemon-launched"}})
+				reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 42, "outputTokens": 13}})
+			case "wait-ag-parallel":
+				agSteerWait = m.ID
+				logPrompt("prompt:" + value)
+				bgTool("bg-par", "in_progress", "long-bg", "")
+				bgTool("fg-par", "in_progress", "quick-fg", "")
+			case "ag-steer-silent-next":
+				logPrompt("ag-steer:" + value)
+				bgTool("fg-par", "completed", "quick-fg", "FG_OK")
+				bgTool("fg-next", "in_progress", "next-step", "")
+				bgTool("fg-next", "completed", "next-step", "NEXT_OK")
+				update(obj{"sessionUpdate": "agent_message_chunk", "messageId": "step-20", "content": obj{"type": "text", "text": "after-silent-tool"}})
+				if agSteerWait != 0 {
+					p1 := agSteerWait
+					agSteerWait = 0
+					reply(p1, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 10, "outputTokens": 3}})
+				}
+				reply(m.ID, obj{"stopReason": "end_turn", "usage": obj{"inputTokens": 14, "outputTokens": 6}})
+			case "wait-tool-bg-method":
+				waitingSteer = m.ID
+				logPrompt("prompt:" + value)
+				bgTool("bg-m", "in_progress", "bg-worker", "")
+				chunk("agent_message", "working-with-bg")
 			case "finish-wait-now":
 				reply(m.ID, obj{"stopReason": "end_turn"})
 			case "/compact wait":
@@ -329,6 +397,10 @@ func serveFixture() {
 			if waiting != 0 {
 				reply(waiting, obj{"stopReason": "cancelled"})
 				waiting = 0
+			}
+			if waitingSteer != 0 {
+				reply(waitingSteer, obj{"stopReason": "cancelled"})
+				waitingSteer = 0
 			}
 			if agSteerWait != 0 {
 				reply(agSteerWait, obj{"stopReason": "cancelled"})
@@ -1275,4 +1347,269 @@ func TestExternalCompactionProtocolAndLocal(t *testing.T) {
 			t.Fatalf("unexpected trailing /compact run[4]: %+v", replayedRuns.Page.Items[4])
 		}
 	})
+}
+
+func TestExternalAsyncToolsSteerAndOrdering(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("antigravity background tool detaches for steer, preserves append order, prevents abort duplicate, and settles cleanly on end_turn", func(t *testing.T) {
+		prompts := filepath.Join(t.TempDir(), "prompts.txt")
+		t.Setenv("PI_ACP_FIXTURE_PROMPTS", prompts)
+
+		s, _ := fixtureBackendNamed(t, "antigravity", "agy", "test-model")
+		state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "antigravity"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := state.SessionID
+
+		// 1) Launch P1 with background tool bg1 + text update -> bg1 detaches.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag-bg"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalStreaming(t, s, id)
+		liveBeforeSteer, active, err := s.ReadLiveSession(id)
+		if err != nil || !active || len(liveBeforeSteer.State.Agent.ToolsRunning) != 1 {
+			t.Fatalf("expected 1 running background tool, got active=%v tools=%+v err=%v", active, liveBeforeSteer.State.Agent.ToolsRunning, err)
+		}
+		detailsJSON, _ := json.Marshal(liveBeforeSteer.State.Agent.ToolsRunning[0].Update)
+		if liveBeforeSteer.State.Agent.ToolsRunning[0].Update == nil || !strings.Contains(string(detailsJSON), `"background":true`) {
+			t.Fatalf("expected detached tool details to carry background:true, got %+v", liveBeforeSteer.State.Agent.ToolsRunning[0].Update)
+		}
+
+		// Send overlapping steer while bg1 is still running; bg1 finishes AFTER P2 text starts.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-bg-steer-then-finish", StreamingBehavior: agent.StreamingSteer}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		snap, err := s.SnapshotSession(id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantSeq := []string{
+			"wait-ag-bg",
+			`"toolCall"`,
+			"bg-started",
+			"ag-bg-steer-then-finish",
+			"reply-before-bg-done",
+			"BG_DONE",
+			"reply-after-bg-done",
+		}
+		if len(snap.Entries) != len(wantSeq) {
+			var dump []string
+			for i, e := range snap.Entries {
+				dump = append(dump, fmt.Sprintf("[%d] %s", i, e.RawJSON()))
+			}
+			t.Fatalf("entries len=%d, want %d:\n%s", len(snap.Entries), len(wantSeq), strings.Join(dump, "\n"))
+		}
+		for i, want := range wantSeq {
+			if !strings.Contains(string(snap.Entries[i].RawJSON()), want) {
+				t.Fatalf("entry[%d] = %s, want substring %q", i, snap.Entries[i].RawJSON(), want)
+			}
+		}
+		if !strings.Contains(string(snap.Entries[5].RawJSON()), `"background":true`) || strings.Contains(string(snap.Entries[5].RawJSON()), `"isError":true`) {
+			t.Fatalf("unexpected bg1 toolResult entry: %s", snap.Entries[5].RawJSON())
+		}
+
+		// 2) Background tool + steer accepted (P1 resolved early) + Abort -> steer MUST NOT be rescued/re-sent!
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag-bg"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalStreaming(t, s, id)
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-bg-steer-early-p1-cancel", StreamingBehavior: agent.StreamingSteer}); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st, ok, err := s.LiveState(id)
+			if err == nil && ok && st.IsPromptRunning && len(st.QueuedMessages.Steering) == 0 {
+				live, _, _ := s.ReadLiveSession(id)
+				if live.State.Agent.Streaming != nil {
+					raw, _ := json.Marshal(live.State.Agent.Streaming.Message)
+					if strings.Contains(string(raw), "answering-before-cancel") {
+						break
+					}
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, err := s.Dispatch(ctx, id, AbortCommand{}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		afterCancel, ok, err := s.LiveState(id)
+		if err != nil || !ok || afterCancel.PendingMessageCount != 0 || afterCancel.Backend.StopReason != "cancelled" {
+			t.Fatalf("expected clean cancelled state with zero pending after abort: %+v ok=%v err=%v", afterCancel, ok, err)
+		}
+		gotLog, err := os.ReadFile(prompts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count := strings.Count(string(gotLog), "ag-bg-steer-early-p1-cancel"); count != 1 {
+			t.Fatalf("steer was sent %d times (must be exactly 1, never duplicated on abort):\n%s", count, gotLog)
+		}
+
+		// 3) Clean end_turn while a detached background tool is still open.
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-bg-end-turn"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		runs, err := s.ReadRuns(id, session.RunsQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastRun := runs.Page.Items[len(runs.Page.Items)-1]
+		if lastRun.Result == nil || !strings.Contains(string(lastRun.Result.RawJSON()), "daemon-launched") {
+			t.Fatalf("expected daemon-launched assistant as Run.Result, got %+v", lastRun.Result)
+		}
+		if !strings.Contains(string(lastRun.Result.RawJSON()), `"input":42`) || !strings.Contains(string(lastRun.Result.RawJSON()), `"output":13`) {
+			t.Fatalf("expected final assistant to preserve turn usage, got %s", lastRun.Result.RawJSON())
+		}
+		runHist, err := s.ReadHistory(id, session.HistoryQuery{RunID: lastRun.Run.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lastItem := runHist.Page.Items[len(runHist.Page.Items)-1].Entry.RawJSON()
+		if !strings.Contains(string(lastItem), `"status":"background"`) ||
+			!strings.Contains(string(lastItem), `"background":true`) ||
+			strings.Contains(string(lastItem), `"isError":true`) {
+			t.Fatalf("expected detached background tool to settle cleanly as non-error background, got %s", lastItem)
+		}
+
+		// 4) Parallel sync + async batch, followed by a silent next-step tool_call (no thinking/text).
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-ag-parallel"}); err != nil {
+			t.Fatal(err)
+		}
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			live, active, err := s.ReadLiveSession(id)
+			if err == nil && active && len(live.State.Agent.ToolsRunning) == 2 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "ag-steer-silent-next", StreamingBehavior: agent.StreamingSteer}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		snapAll, err := s.SnapshotSession(id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		startIdx := -1
+		for i, e := range snapAll.Entries {
+			if strings.Contains(string(e.RawJSON()), "wait-ag-parallel") {
+				startIdx = i
+				break
+			}
+		}
+		if startIdx < 0 {
+			t.Fatalf("wait-ag-parallel entry not found")
+		}
+		tail := snapAll.Entries[startIdx:]
+		wantParallel := []string{
+			"wait-ag-parallel",
+			"bg-par",
+			"fg-par",
+			"FG_OK",
+			"ag-steer-silent-next",
+			"fg-next",
+			"NEXT_OK",
+			"after-silent-tool",
+			`"status":"background"`,
+		}
+		if len(tail) != len(wantParallel) {
+			var dump []string
+			for i, e := range tail {
+				dump = append(dump, fmt.Sprintf("[%d] %s", i, e.RawJSON()))
+			}
+			t.Fatalf("parallel tail len=%d, want %d:\n%s", len(tail), len(wantParallel), strings.Join(dump, "\n"))
+		}
+		for i, want := range wantParallel {
+			if !strings.Contains(string(tail[i].RawJSON()), want) {
+				t.Fatalf("parallel tail[%d] = %s, want %q", i, tail[i].RawJSON(), want)
+			}
+		}
+	})
+
+	t.Run("steer method commits immediately behind detached background tool and does not re-send on abort", func(t *testing.T) {
+		prompts := filepath.Join(t.TempDir(), "prompts.txt")
+		t.Setenv("PI_ACP_FIXTURE_PROMPTS", prompts)
+		t.Setenv("PI_ACP_FIXTURE_STEER_METHOD", "yes")
+
+		s, _ := fixtureBackend(t)
+		state, err := s.NewSession(ctx, NewSessionOptions{CWD: s.DefaultCWD(), Backend: "opencode"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := state.SessionID
+
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "wait-tool-bg-method"}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalStreaming(t, s, id)
+		if _, err := s.Dispatch(ctx, id, PromptCommand{Message: "bg-method-steer", StreamingBehavior: agent.StreamingSteer}); err != nil {
+			t.Fatal(err)
+		}
+		liveState, ok, err := s.LiveState(id)
+		if err != nil || !ok || len(liveState.QueuedMessages.Steering) != 0 {
+			t.Fatalf("expected _session/steering behind detached bg tool to commit immediately, got %+v ok=%v err=%v", liveState, ok, err)
+		}
+		if _, err := s.Dispatch(ctx, id, AbortCommand{}); err != nil {
+			t.Fatal(err)
+		}
+		waitExternalIdle(t, s, id)
+
+		gotLog, err := os.ReadFile(prompts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count := strings.Count(string(gotLog), "bg-method-steer"); count != 1 {
+			t.Fatalf("steer method prompt sent %d times (must be 1, not rescued on abort):\n%s", count, gotLog)
+		}
+		snap, err := s.SnapshotSession(id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := string(snap.Entries[len(snap.Entries)-1].RawJSON())
+		if !strings.Contains(last, `"status":"interrupted"`) {
+			t.Fatalf("expected bg-m to settle as interrupted on cancel, got %s", last)
+		}
+	})
+}
+
+func TestBackendHistoryStreamingIDAfterCompaction(t *testing.T) {
+	h, err := newBackendHistory(backendBinding{Info: SessionInfo{ID: "acp-seq-test", Backend: "antigravity", CWD: t.TempDir()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.appendCompaction("cmp-1", "## Summary", 50000, true, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.update(acp.Update{SessionUpdate: "agent_message_chunk", Content: json.RawMessage(`{"type":"text","text":"streaming hello"}`)}, false); err != nil {
+		t.Fatal(err)
+	}
+	snap := &agent.ReadSnapshot{MessageCount: 0}
+	if err := h.live(snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Streaming == nil {
+		t.Fatalf("expected streaming snapshot")
+	}
+	existing, err := h.manager.ReadSnapshot(session.SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range existing.Entries {
+		if entry.ID() == snap.Streaming.ID {
+			t.Fatalf("streaming ID %q collides with committed entry %q", snap.Streaming.ID, entry.ID())
+		}
+	}
+	if want := fmt.Sprintf("m%x", h.seq+1); snap.Streaming.ID != want {
+		t.Fatalf("streaming ID = %q, want %q", snap.Streaming.ID, want)
+	}
 }
