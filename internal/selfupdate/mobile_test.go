@@ -53,8 +53,9 @@ func TestMobileSelectsAPKAndOnlyExposesCheckedDownload(t *testing.T) {
 
 func TestReleaseTargetsFollowPublishedMatrix(t *testing.T) {
 	for _, build := range []product.BuildInfo{
-		{Surface: "gui", OS: "linux", Arch: "amd64"}, {Surface: "gui", OS: "darwin", Arch: "amd64"},
+		{Surface: "gui", OS: "linux", Arch: "amd64"},
 		{Surface: "gui", OS: "darwin", Arch: "arm64"}, {Surface: "gui", OS: "windows", Arch: "amd64"},
+		{Surface: "web", OS: "darwin", Arch: "arm64"}, {Surface: "terminal", OS: "darwin", Arch: "arm64"},
 		{Surface: "mobile", OS: "android", Arch: "arm64"},
 	} {
 		if err := validateTarget(build); err != nil {
@@ -62,7 +63,9 @@ func TestReleaseTargetsFollowPublishedMatrix(t *testing.T) {
 		}
 	}
 	for _, build := range []product.BuildInfo{
-		{Surface: "gui", OS: "linux", Arch: "arm64"}, {Surface: "mobile", OS: "android", Arch: "amd64"},
+		{Surface: "gui", OS: "linux", Arch: "arm64"}, {Surface: "gui", OS: "darwin", Arch: "amd64"},
+		{Surface: "web", OS: "darwin", Arch: "amd64"}, {Surface: "terminal", OS: "darwin", Arch: "amd64"},
+		{Surface: "mobile", OS: "android", Arch: "amd64"},
 		{Surface: "mobile", OS: "darwin", Arch: "arm64"},
 	} {
 		if err := validateTarget(build); err == nil {

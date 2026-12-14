@@ -73,7 +73,7 @@ surface_complete() {
 	local surface=$1 target extension
 	case "$surface" in
 		terminal|web)
-			for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 windows_amd64 windows_arm64; do
+			for target in linux_amd64 linux_arm64 darwin_arm64 windows_amd64 windows_arm64; do
 				extension=tar.gz
 				if [[ "$target" == windows_* ]]; then
 					extension=zip
@@ -82,7 +82,7 @@ surface_complete() {
 			done
 			;;
 		gui)
-			for target in linux_amd64 darwin_amd64 darwin_arm64 windows_amd64; do
+			for target in linux_amd64 darwin_arm64 windows_amd64; do
 				extension=tar.gz
 				if [[ "$target" == windows_* ]]; then
 					extension=zip
