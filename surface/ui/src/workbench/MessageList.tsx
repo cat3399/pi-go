@@ -1,4 +1,5 @@
-import { toolActivity, partitionToolBlocks, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
+import { toolActivity, partitionToolBlocks, orphanToolCallBlock, inputString, recordValue, matchSegments, type ProcessGroupName } from "./tool-activity";
+import { displayableAssistantBlocks, isActiveTurnBusy, isTurnResultSuperseded, resolveTurnProcessMessages, type TurnMessageItem } from "./turn-layout";
 import { writeClipboardText } from "../clipboard";
 import {
   createContext,
@@ -451,7 +452,7 @@ const ToolCall = memo(function ToolCall({
       <div className="pi-tool-heading">
         <button className="pi-tool-summary" type="button" aria-expanded={canOpenTerminal ? undefined : expanded} title={canOpenTerminal ? "打开终端" : undefined} onClick={() => canOpenTerminal ? onOpenTerminal?.(terminalId) : setExpanded((value) => !value)}>
           <Icon size={15} />
-          <span>{presentation.status === "interrupted" ? "调用中断" : presentation.status === "cancelled" ? "已取消" : failed ? "调用失败" : presentation.verb}</span>
+          <span>{presentation.status === "background" ? "后台运行" : presentation.status === "interrupted" ? "调用中断" : presentation.status === "cancelled" ? "已取消" : failed ? "调用失败" : presentation.verb}</span>
           {presentation.target && (
             <code title={presentation.target}>
               {!command && (presentation.path || presentation.file)
@@ -483,9 +484,9 @@ const ToolCall = memo(function ToolCall({
                 <span>{presentation.card}</span>
                 {presentation.file && <ToolFileLink path={presentation.file} />}
                 {command && presentation.path && <code>{presentation.path}</code>}
-                {(failed || !complete) && (
+                {(failed || !complete || presentation.status === "background") && (
                   <span className="pi-tool-card-status">
-                    {running && !complete ? "运行中" : failed ? "失败" : "等待"}
+                    {running && !complete ? (presentation.background ? "后台运行中" : "运行中") : failed ? "失败" : presentation.status === "background" ? "后台运行" : "等待"}
                   </span>
                 )}
               </div>
@@ -899,12 +900,18 @@ const Message = memo(function Message({
   }, []);
 
   useEffect(() => {
-    if (history && message.role === "toolResult" && typeof message.toolCallId === "string" && !linkedToolCalls.has(message.toolCallId)) {
+    if (
+      history
+      && message.role === "toolResult"
+      && typeof message.toolCallId === "string"
+      && !linkedToolCalls.has(message.toolCallId)
+      && recordValue(message.details)?.background !== true
+    ) {
       // An orphan result is visible at a page boundary. When its call arrives
       // on the preceding page, retain that output inside the associated card.
       history.data.disclosures.set(JSON.stringify([history.sessionId, history.generation, "tool", message.toolCallId]), true);
     }
-  }, [history, message.role, message.toolCallId, linkedToolCalls]);
+  }, [history, message.role, message.toolCallId, linkedToolCalls, message.details]);
 
   useEffect(() => {
     if (!editing) return;
@@ -931,6 +938,14 @@ const Message = memo(function Message({
 
   if (message.role === "toolResult") {
     if (linkedToolCalls.has(String(message.toolCallId ?? ""))) return null;
+    const syntheticCall = orphanToolCallBlock(message);
+    if (syntheticCall) {
+      return (
+        <article className="pi-message pi-message-assistant is-process" data-entry-id={entryId} data-message-part="process">
+          <ToolCall block={syntheticCall} result={message} streaming={false} onOpenTerminal={onOpenTerminal} />
+        </article>
+      );
+    }
     const output = resultText(message);
     return <article className="pi-message" data-entry-id={entryId}>
       {output && <ToolDataSection kind="output" value={output}><pre className="pi-tool-output">{output}</pre></ToolDataSection>}
@@ -1211,11 +1226,7 @@ const StreamingTurnMessage = memo(function StreamingTurnMessage({
   );
 });
 
-interface IndexedMessage {
-  message: AgentMessage;
-  entryId?: string;
-  pending?: boolean;
-}
+type IndexedMessage = TurnMessageItem;
 
 interface ConversationTurn {
   id: string;
@@ -1321,45 +1332,7 @@ function CompactionStatus() {
   );
 }
 
-function displayableAssistantBlocks(message: AgentMessage): MessageContentBlock[] {
-  return contentBlocks(message).filter((block) => !(
-    block.type === "thinking"
-    && typeof block.thinking === "string"
-    && block.thinking.trim() === ""
-  ));
-}
 
-function isFinalAnswerBlock(block: MessageContentBlock): boolean {
-  return block.type === "text" || block.type === "image";
-}
-
-function splitFinalAssistant(message: AgentMessage): { answer: AgentMessage | null; process: AgentMessage | null } {
-  if (!Array.isArray(message.content)) {
-    return {
-      answer: (messageText(message).trim() || message.stopReason === "error") ? message : null,
-      process: null,
-    };
-  }
-  const blocks = displayableAssistantBlocks(message);
-  let lastProcessIndex = -1;
-  for (let index = blocks.length - 1; index >= 0; index -= 1) {
-    const block = blocks[index];
-    if (block && !isFinalAnswerBlock(block)) {
-      lastProcessIndex = index;
-      break;
-    }
-  }
-  const processBlocks = lastProcessIndex < 0 ? [] : blocks.slice(0, lastProcessIndex + 1);
-  const answerBlocks = lastProcessIndex < 0 ? blocks : blocks.slice(lastProcessIndex + 1);
-  return {
-    answer: answerBlocks.length > 0 || message.stopReason === "error"
-      ? { ...message, content: answerBlocks }
-      : null,
-    process: processBlocks.length > 0
-      ? { ...message, content: processBlocks }
-      : null,
-  };
-}
 
 function hasDisplayableProcessMessage(message: AgentMessage): boolean {
   if (message.role === "assistant") {
@@ -1404,14 +1377,20 @@ const Turn = memo(function Turn(props: {
   const lastDirectionRef = useRef<"initial" | "older" | "newer">("initial");
   const processRef = useRef<HTMLDivElement>(null);
   const detail = turn.detail;
-  const processMessages = useMemo(() => {
-    const items = turn.tail.filter((item) => item.entryId !== turn.result?.entryId || !item.entryId);
-    const fullFinal = turn.result && turn.tail.find((item) => item.entryId === turn.result?.entryId);
-    const finalProcess = fullFinal && splitFinalAssistant(fullFinal.message).process;
-    if (finalProcess) items.push({ ...fullFinal, message: finalProcess });
-    return items;
-  }, [turn.tail, turn.result]);
   const showStreaming = props.active && props.hasStreaming && followsLive;
+  const resultSuperseded = isTurnResultSuperseded({
+    active: props.active,
+    busy: props.busy,
+    compacting: props.compacting,
+    showStreaming,
+    run: turn.run,
+    tail: turn.tail,
+    result: turn.result,
+  });
+  const processMessages = useMemo(
+    () => resolveTurnProcessMessages(turn.tail, turn.result, resultSuperseded, Boolean(detail?.newer)),
+    [turn.tail, turn.result, resultSuperseded, detail?.newer],
+  );
   const processVisible = Boolean(turn.run?.processCount) || showStreaming || processMessages.some(({ message }) => hasDisplayableProcessMessage(message));
   const startTime = messageTimestamp(turn.run ? { timestamp: turn.run.header.timestamp } : turn.anchor.message);
   const endTime = turn.run ? messageTimestamp({ timestamp: turn.run.lastActivity })
@@ -1497,7 +1476,7 @@ const Turn = memo(function Turn(props: {
           </div>}
         </div>
       )}
-      {turn.result && <Message {...messageProps} message={turn.result.message} entryId={turn.result.entryId} editing={props.editingEntryId === turn.result.entryId} />}
+      {turn.result && !resultSuperseded && <Message {...messageProps} message={turn.result.message} entryId={turn.result.entryId} editing={props.editingEntryId === turn.result.entryId} />}
     </section>
     </TurnIDContext.Provider>
   );
@@ -2083,7 +2062,16 @@ function MessageListContent({
                   toolResults={turn.tail.length > 0 || index === activeTurnIndex ? toolResults : EMPTY_TOOL_RESULTS}
                   hasStreaming={index === activeTurnIndex && hasStreaming}
                   followsLive={!turn.run || data.runFollowsLive(sessionId, turn.run.id)}
-                  busy={index === activeTurnIndex && busy && !compacting && (!turn.result || hasStreaming)}
+                  busy={isActiveTurnBusy({
+                    isActiveTurn: index === activeTurnIndex,
+                    busy,
+                    compacting,
+                    hasStreaming,
+                    hasRunningTools: Boolean(followsLive && toolProgress && toolProgress.length > 0),
+                    run: turn.run,
+                    tail: turn.tail,
+                    result: turn.result,
+                  })}
                   compacting={index === activeTurnIndex && compacting}
                   active={index === activeTurnIndex}
                   onStreamingUpdate={pinBottomIfFollowing}

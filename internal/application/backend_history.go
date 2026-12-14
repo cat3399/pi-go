@@ -30,6 +30,7 @@ type backendHistory struct {
 	receipt            backendReceipt
 	projectedAt        time.Time
 	manager            *session.SessionManager
+	seq                uint64
 	remoteIDs          map[string]string
 	provenance         llm.AssistantProvenance
 	user               []llm.UserContentBlock
@@ -38,6 +39,7 @@ type backendHistory struct {
 	messageID          string
 	tools              map[string]*backendTool
 	toolOrder          []string
+	toolBatchCompleted bool
 	lastText           string
 	seenCompactions    map[string]struct{}
 	pendingCompactions []acp.CompactionRecord
@@ -61,13 +63,13 @@ type contentBlock struct {
 type backendTool struct {
 	name, kind, title, status         string
 	input, output, locations, content json.RawMessage
+	detached                          bool
 	finished                          bool
 	searchQuery, outputEntry          string
 	deferred                          bool
 }
 
 func newBackendHistory(b backendBinding) (*backendHistory, error) {
-	var seq uint64
 	h := &backendHistory{
 		provenance:      llm.AssistantProvenance{Provider: b.Info.Backend, API: "acp", Model: "unknown"},
 		tools:           map[string]*backendTool{},
@@ -76,7 +78,7 @@ func newBackendHistory(b backendBinding) (*backendHistory, error) {
 	}
 	manager, err := session.InMemorySessionManagerWithOptions(b.Info.CWD, session.ManagerOptions{
 		NewSession: session.NewSessionOptions{ID: b.Info.ID}, Now: h.now,
-		NewEntryID: func() (string, error) { seq++; return fmt.Sprintf("m%x", seq), nil },
+		NewEntryID: func() (string, error) { h.seq++; return fmt.Sprintf("m%x", h.seq), nil },
 	})
 	if err != nil {
 		return nil, err
@@ -225,7 +227,7 @@ func (h *backendHistory) flushCompactionsBeforeStep(stepIdx int) error {
 	if stepIdx > h.replayGlobalStep {
 		h.replayGlobalStep = stepIdx
 	}
-	if h.nextCompaction >= len(h.pendingCompactions) || h.hasRunningTools() {
+	if h.nextCompaction >= len(h.pendingCompactions) || h.hasBlockingTools() {
 		return nil
 	}
 	for h.nextCompaction < len(h.pendingCompactions) && h.pendingCompactions[h.nextCompaction].StepIndex < stepIdx {
@@ -365,22 +367,50 @@ func (h *backendHistory) hasRunningTools() bool {
 	return false
 }
 
-func (h *backendHistory) finish(usage llm.Usage) error {
-	if err := h.flushUser(); err != nil {
-		return err
+// hasBlockingTools reports whether any unfinished tool is still expected to be
+// synchronously blocking the active model turn (as opposed to an async or
+// background tool that detached once the model loop moved on).
+func (h *backendHistory) hasBlockingTools() bool {
+	for _, id := range h.toolOrder {
+		t := h.tools[id]
+		if !t.finished && !t.detached {
+			return true
+		}
 	}
+	return false
+}
+
+func (h *backendHistory) detachRunningTools() {
 	for _, id := range h.toolOrder {
 		t := h.tools[id]
 		if !t.finished {
-			t.status = "interrupted"
-			if err := h.finishTool(id, t); err != nil {
-				return err
-			}
+			t.detached = true
 		}
 	}
-	h.indexOutputs()
-	h.toolOrder = nil
-	clear(h.tools)
+}
+
+func decodeChunkText(raw json.RawMessage) (string, error) {
+	var c contentBlock
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return "", err
+	}
+	if c.Type != "text" {
+		c.Text = string(raw)
+	}
+	return c.Text, nil
+}
+
+func (h *backendHistory) finish(usage llm.Usage) error {
+	return h.finishWithDetachedStatus(usage, "interrupted")
+}
+
+func (h *backendHistory) finishWithDetachedStatus(usage llm.Usage, detachedStatus string) error {
+	if err := h.flushUser(); err != nil {
+		return err
+	}
+	if detachedStatus == "" {
+		detachedStatus = "interrupted"
+	}
 	if !h.projectedAt.IsZero() {
 		var err error
 		usage, err = llm.NewUsage(h.receipt.Usage)
@@ -388,9 +418,30 @@ func (h *backendHistory) finish(usage llm.Usage) error {
 			return err
 		}
 	}
-	err := h.flushAssistant(nil, usage)
+	if err := h.flushAssistant(nil, usage); err != nil {
+		h.projectedAt = time.Time{}
+		return err
+	}
+	for _, id := range h.toolOrder {
+		t := h.tools[id]
+		if !t.finished {
+			if t.detached {
+				t.status = detachedStatus
+			} else {
+				t.status = "interrupted"
+			}
+			if err := h.finishTool(id, t); err != nil {
+				h.projectedAt = time.Time{}
+				return err
+			}
+		}
+	}
+	h.indexOutputs()
+	h.toolOrder = nil
+	h.toolBatchCompleted = false
+	clear(h.tools)
 	h.projectedAt = time.Time{}
-	return err
+	return nil
 }
 
 func (h *backendHistory) update(u acp.Update, replay bool) error {
@@ -427,22 +478,20 @@ func (h *backendHistory) update(u acp.Update, replay bool) error {
 		if err := h.flushUser(); err != nil {
 			return err
 		}
+		text, err := decodeChunkText(u.Content)
+		if err != nil {
+			return err
+		}
+		if text == "" {
+			return nil
+		}
+		h.detachRunningTools()
 		if replay {
 			if stepIdx, ok := parseAGYStepMessageID(u.MessageID); ok {
 				if err := h.flushCompactionsBeforeStep(stepIdx); err != nil {
 					return err
 				}
 			}
-		}
-		var c contentBlock
-		if err := json.Unmarshal(u.Content, &c); err != nil {
-			return err
-		}
-		if c.Type != "text" {
-			c.Text = string(u.Content)
-		}
-		if c.Text == "" {
-			return nil
 		}
 		if u.MessageID != "" && h.messageID != "" && u.MessageID != h.messageID {
 			if err := h.flushAssistant(nil, llm.Usage{}); err != nil {
@@ -456,7 +505,7 @@ func (h *backendHistory) update(u acp.Update, replay bool) error {
 		if len(h.parts) == 0 || h.parts[len(h.parts)-1].thought != thought {
 			h.parts = append(h.parts, &messagePart{thought: thought})
 		}
-		h.parts[len(h.parts)-1].text.WriteString(c.Text)
+		h.parts[len(h.parts)-1].text.WriteString(text)
 	case "tool_call", "tool_call_update":
 		if err := h.flushUser(); err != nil {
 			return err
@@ -474,6 +523,10 @@ func (h *backendHistory) updateTool(u acp.Update) error {
 	t := h.tools[id]
 	fresh := t == nil
 	if fresh {
+		if h.toolBatchCompleted {
+			h.detachRunningTools()
+		}
+		h.toolBatchCompleted = false
 		name := u.Name
 		if name == "" {
 			name = u.Kind
@@ -581,12 +634,23 @@ func (t *backendTool) result() ([]llm.ToolResultContentBlock, json.RawMessage, e
 	if activity.Operation == "web-search" && t.status == "completed" {
 		activity.OutputFormat = "markdown"
 	}
-	details, err := json.Marshal(map[string]any{"activity": activity,
-		"status": t.status, "kind": t.kind, "output": t.output, "locations": t.locations, "content": t.content})
+	detailsMap := map[string]any{"activity": activity,
+		"status": t.status, "kind": t.kind, "output": t.output, "locations": t.locations, "content": t.content}
+	if t.detached || t.status == "background" {
+		detailsMap["background"] = true
+	}
+	details, err := json.Marshal(detailsMap)
 	return content, details, err
 }
 
 func (h *backendHistory) finishTool(id string, t *backendTool) error {
+	// Preserve strict chronological append order when an async/background tool
+	// completes after buffered assistant thinking/text has already arrived.
+	if len(h.parts) > 0 {
+		if err := h.flushAssistant(nil, llm.Usage{}); err != nil {
+			return err
+		}
+	}
 	if h.local.SearchOutput != nil {
 		a := t.activity(nil)
 		if a.Operation == "web-search" && a.Query != "" {
@@ -598,8 +662,12 @@ func (h *backendHistory) finishTool(id string, t *backendTool) error {
 	if err != nil {
 		return err
 	}
+	if !t.detached {
+		h.toolBatchCompleted = true
+	}
 	t.finished = true
-	message, err := llm.NewToolResultContentMessageWithDetails(id, t.name, content, t.status != "completed", h.now(), details)
+	isError := t.status != "completed" && t.status != "background"
+	message, err := llm.NewToolResultContentMessageWithDetails(id, t.name, content, isError, h.now(), details)
 	if err != nil {
 		return err
 	}
@@ -640,6 +708,6 @@ func (h *backendHistory) live(r *agent.ReadSnapshot) error {
 	if err != nil {
 		return err
 	}
-	r.Streaming = &agent.ReadMessage{ID: fmt.Sprintf("m%x", r.MessageCount+1), Message: message}
+	r.Streaming = &agent.ReadMessage{ID: fmt.Sprintf("m%x", h.seq+1), Message: message}
 	return nil
 }

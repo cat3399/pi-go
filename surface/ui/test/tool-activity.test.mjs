@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchSegments, partitionToolBlocks, toolGroup, toolActivity } from "../src/workbench/tool-activity.ts";
+import { matchSegments, orphanToolCallBlock, partitionToolBlocks, toolGroup, toolActivity } from "../src/workbench/tool-activity.ts";
 import { backendModels } from "../src/workbench/backend-models.ts";
 
 const call = (toolName, input) => ({ type: "toolCall", toolCallId: "t", toolName, input });
@@ -75,4 +75,47 @@ test("single tool call renders directly without a secondary process group", () =
     "bash",
     "read:2",
   ]);
+});
+
+test("background tool progress and settled background status expose background presentation", () => {
+  const block = call("run_command", { command: "sleep 30" });
+  const runningBg = toolActivity(block, {
+    role: "toolResult",
+    partial: true,
+    details: { activity: { operation: "execute", command: "sleep 30" }, status: "in_progress", background: true },
+  });
+  assert.equal(runningBg.background, true);
+  assert.equal(runningBg.verb, "后台运行");
+
+  const settledBg = toolActivity(block, {
+    role: "toolResult",
+    partial: false,
+    isError: false,
+    details: { activity: { operation: "execute", command: "sleep 30" }, status: "background", background: true },
+  });
+  assert.equal(settledBg.background, true);
+  assert.equal(settledBg.status, "background");
+  assert.equal(settledBg.verb, "已运行");
+});
+
+test("orphanToolCallBlock synthesizes a toolCall block only for structured orphan tool results", () => {
+  const synth = orphanToolCallBlock({
+    role: "toolResult",
+    toolCallId: "bg-1",
+    toolName: "run_command",
+    details: {
+      background: true,
+      status: "completed",
+      activity: { operation: "execute", command: "echo hi", input: { command: "echo hi" } },
+    },
+  });
+  assert.deepEqual(synth, {
+    type: "toolCall",
+    id: "bg-1",
+    name: "run_command",
+    arguments: { command: "echo hi" },
+  });
+
+  assert.equal(orphanToolCallBlock({ role: "toolResult", toolCallId: "x", details: {} }), null);
+  assert.equal(orphanToolCallBlock({ role: "assistant", content: [] }), null);
 });

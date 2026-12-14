@@ -77,16 +77,38 @@ export function toolActivity(block: MessageContentBlock, result?: AgentMessage) 
   }
   const matches = activity.matches ?? details.matches;
   const exitCode = activity.exitCode ?? details.exitCode;
+  const status = inputString(details, "status");
+  const background = details.background === true || status === "background";
   return {
     ...definition, target, title, input, command, terminalId, changes, query, path,
     file: operation === "read" ? path : "",
     deferredOutput: activity.deferredOutput === true && !result?.partial && !result?.isError,
     markdownOutput: activity.outputFormat === "markdown",
-    status: inputString(details, "status"),
+    background,
+    status,
     matches: typeof matches === "number" ? matches : null,
     exitCode: typeof exitCode === "number" ? exitCode : null,
     truncated: Boolean(activity.truncated || details.truncated),
-    verb: operation === "terminal" ? "终端" : (result && !result.partial ? "已" : "正在") + definition.verb,
+    verb: operation === "terminal"
+      ? "终端"
+      : result && !result.partial
+        ? "已" + definition.verb
+        : background
+          ? "后台" + definition.verb
+          : "正在" + definition.verb,
+  };
+}
+
+export function orphanToolCallBlock(message: AgentMessage): MessageContentBlock | null {
+  if (message.role !== "toolResult") return null;
+  const details = recordValue(message.details);
+  const activity = recordValue(details?.activity);
+  if (!activity) return null;
+  return {
+    type: "toolCall",
+    id: typeof message.toolCallId === "string" ? message.toolCallId : "",
+    name: typeof message.toolName === "string" ? message.toolName : "",
+    arguments: recordValue(activity.input) ?? {},
   };
 }
 
