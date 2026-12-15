@@ -1,4 +1,4 @@
-import { forwardRef, KeyboardEvent, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { forwardRef, KeyboardEvent, memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, Square, X } from "lucide-react";
 import type {
   ContextUsage,
@@ -109,7 +109,7 @@ function fileMention(name: string): string {
 
 const rootSlashSources: SlashCommandPaletteSource[] = ["builtin", "extension", "prompt", "skill"];
 
-export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, ref) {
+export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer(props, ref) {
   const draftState = useSyncExternalStore(props.draft.subscribe, props.draft.getSnapshot);
   const { text, files: uploadedFiles } = draftState.content;
   const submitting = draftState.submitting;
@@ -297,11 +297,33 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (props.busy || uploadBusy) setAttachmentMenuOpen(false);
   }, [props.busy, uploadBusy]);
 
-  useEffect(() => {
+  const prevTextRef = useRef("");
+  const appliedTextareaHeightRef = useRef(0);
+  useLayoutEffect(() => {
     const element = textareaRef.current;
     if (!element) return;
-    element.style.height = "0";
-    element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
+    if (!text) {
+      prevTextRef.current = "";
+      appliedTextareaHeightRef.current = 0;
+      if (element.style.height !== "") element.style.height = "";
+      return;
+    }
+    const prevText = prevTextRef.current;
+    prevTextRef.current = text;
+    const canOnlyGrow = prevText === "" || appliedTextareaHeightRef.current <= 54 || text.startsWith(prevText);
+    if (!canOnlyGrow && element.style.height !== "") {
+      element.style.height = "";
+    }
+    const target = Math.min(element.scrollHeight, 180);
+    if (target <= 54) {
+      appliedTextareaHeightRef.current = target;
+      if (element.style.height !== "") element.style.height = "";
+      return;
+    }
+    if (target !== appliedTextareaHeightRef.current || element.style.height !== `${target}px`) {
+      appliedTextareaHeightRef.current = target;
+      element.style.height = `${target}px`;
+    }
   }, [text]);
 
   const effectiveStreamingBehavior: StreamingInputBehavior = props.canSteer === false
@@ -864,4 +886,4 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
     </div>
   );
-});
+}));

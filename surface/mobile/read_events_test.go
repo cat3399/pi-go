@@ -128,3 +128,45 @@ func TestRemoteEventCoalescerBypassesActivityAndNewToolCallsAndFlushesTrailing(t
 		}
 	}
 }
+
+func TestRemoteEventCoalescerCoalescesLiveResourceSnapshotsAndToolUpdates(t *testing.T) {
+	var mu sync.Mutex
+	var emitted []string
+	now := time.Unix(2000, 0)
+	coalescer := newRemoteEventCoalescer(30*time.Millisecond, func(data string) {
+		mu.Lock()
+		emitted = append(emitted, data)
+		mu.Unlock()
+	})
+	coalescer.now = func() time.Time { return now }
+
+	lr1 := `{"sequence":1,"cursor":"e:1","sessionId":"acp-1","event":{"type":"live_resource","snapshotChanged":true}}`
+	lr2 := `{"sequence":2,"cursor":"e:2","sessionId":"acp-1","event":{"type":"live_resource","snapshotChanged":true}}`
+	lr3 := `{"sequence":3,"cursor":"e:3","sessionId":"acp-1","event":{"type":"live_resource","snapshotChanged":true}}`
+	lrControl := `{"sequence":4,"cursor":"e:4","sessionId":"acp-1","event":{"type":"live_resource","agent":{"generation":"g1","state":4,"configuration":1,"queue":0}}}`
+	tu1 := `{"sequence":5,"cursor":"e:5","sessionId":"s1","event":{"type":"tool_execution_update","toolCallId":"tc1"}}`
+	tu2 := `{"sequence":6,"cursor":"e:6","sessionId":"s1","event":{"type":"tool_execution_update","toolCallId":"tc1"}}`
+	opDone := `{"sequence":7,"cursor":"e:7","sessionId":"acp-1","event":{"type":"operation","status":"completed"}}`
+
+	coalescer.Push(lr1)
+	coalescer.Push(lr2)
+	coalescer.Push(lr3)
+	// Versioned control/activity live_resource must flush pending snapshotChanged and emit immediately.
+	coalescer.Push(lrControl)
+	coalescer.Push(tu1)
+	coalescer.Push(tu2)
+	coalescer.Push(opDone)
+	coalescer.Close(true)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{lr1, lr3, lrControl, tu1, tu2, opDone}
+	if len(emitted) != len(want) {
+		t.Fatalf("emitted count = %d (%v), want %d (%v)", len(emitted), emitted, len(want), want)
+	}
+	for i := range want {
+		if emitted[i] != want[i] {
+			t.Fatalf("emitted[%d] = %s, want %s", i, emitted[i], want[i])
+		}
+	}
+}

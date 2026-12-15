@@ -1,4 +1,5 @@
 import {
+  memo,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
   type WheelEvent as ReactWheelEvent,
@@ -6,7 +7,6 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
-  useState,
 } from "react";
 
 interface ScrollMetrics {
@@ -22,22 +22,30 @@ interface OverlayScrollbarProps<T extends HTMLElement> {
 const MINIMUM_THUMB_HEIGHT = 28;
 const IDLE_DELAY_MS = 650;
 
-export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: OverlayScrollbarProps<T>) {
+function OverlayScrollbarInner<T extends HTMLElement>({ viewportRef }: OverlayScrollbarProps<T>) {
   const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLSpanElement>(null);
   const frameRef = useRef<number | null>(null);
   const idleTimerRef = useRef<number | null>(null);
   const dragRef = useRef<{ pointerId: number; grabOffset: number } | null>(null);
-  const [active, setActive] = useState(false);
-  const [metrics, setMetrics] = useState<ScrollMetrics>({
+  const activeRef = useRef(false);
+  const metricsRef = useRef<ScrollMetrics>({
     scrollable: false,
     thumbHeight: 0,
     thumbOffset: 0,
   });
 
+  const setActiveClass = useCallback((next: boolean) => {
+    if (activeRef.current === next) return;
+    activeRef.current = next;
+    trackRef.current?.classList.toggle("is-active", next);
+  }, []);
+
   const measure = useCallback(() => {
     const viewport = viewportRef.current;
     const track = trackRef.current;
-    if (!viewport || !track) return;
+    const thumb = thumbRef.current;
+    if (!viewport || !track || !thumb) return;
 
     const viewportHeight = viewport.clientHeight;
     const contentHeight = viewport.scrollHeight;
@@ -52,16 +60,16 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
       ? Math.min(maximumTravel, Math.max(0, viewport.scrollTop / maximumScroll * maximumTravel))
       : 0;
 
-    setMetrics((current) => {
-      if (
-        current.scrollable === scrollable
-        && Math.abs(current.thumbHeight - thumbHeight) < 0.5
-        && Math.abs(current.thumbOffset - thumbOffset) < 0.5
-      ) {
-        return current;
-      }
-      return { scrollable, thumbHeight, thumbOffset };
-    });
+    const current = metricsRef.current;
+    const scrollableChanged = current.scrollable !== scrollable;
+    const heightChanged = scrollableChanged || Math.abs(current.thumbHeight - thumbHeight) >= 0.5;
+    const offsetChanged = scrollableChanged || Math.abs(current.thumbOffset - thumbOffset) >= 0.5;
+    if (!scrollableChanged && !heightChanged && !offsetChanged) return;
+
+    if (scrollableChanged) track.classList.toggle("is-scrollable", scrollable);
+    if (heightChanged) thumb.style.height = `${thumbHeight}px`;
+    if (offsetChanged) thumb.style.transform = `translateY(${thumbOffset}px)`;
+    metricsRef.current = { scrollable, thumbHeight, thumbOffset };
   }, [viewportRef]);
 
   const scheduleMeasure = useCallback(() => {
@@ -73,13 +81,13 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
   }, [measure]);
 
   const reveal = useCallback(() => {
-    setActive(true);
+    setActiveClass(true);
     if (idleTimerRef.current !== null) window.clearTimeout(idleTimerRef.current);
     idleTimerRef.current = window.setTimeout(() => {
       idleTimerRef.current = null;
-      if (!dragRef.current) setActive(false);
+      if (!dragRef.current) setActiveClass(false);
     }, IDLE_DELAY_MS);
-  }, []);
+  }, [setActiveClass]);
 
   useLayoutEffect(() => {
     scheduleMeasure();
@@ -94,11 +102,34 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
       scheduleMeasure();
     };
     const resizeObserver = new ResizeObserver(scheduleMeasure);
-    const mutationObserver = new MutationObserver(scheduleMeasure);
+    const observedChildren = new Set<Element>();
+    const syncDirectChildren = () => {
+      const currentChildren = new Set<Element>();
+      for (let index = 0; index < viewport.children.length; index++) {
+        const child = viewport.children[index];
+        if (!child) continue;
+        currentChildren.add(child);
+        if (!observedChildren.has(child)) {
+          observedChildren.add(child);
+          resizeObserver.observe(child);
+        }
+      }
+      for (const child of observedChildren) {
+        if (!currentChildren.has(child)) {
+          observedChildren.delete(child);
+          resizeObserver.unobserve(child);
+        }
+      }
+    };
+    const mutationObserver = new MutationObserver(() => {
+      syncDirectChildren();
+      scheduleMeasure();
+    });
 
     viewport.addEventListener("scroll", onScroll, { passive: true });
     resizeObserver.observe(viewport);
-    mutationObserver.observe(viewport, { childList: true, characterData: true, subtree: true });
+    syncDirectChildren();
+    mutationObserver.observe(viewport, { childList: true });
     window.addEventListener("resize", scheduleMeasure);
     scheduleMeasure();
 
@@ -106,6 +137,7 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
       viewport.removeEventListener("scroll", onScroll);
       resizeObserver.disconnect();
       mutationObserver.disconnect();
+      observedChildren.clear();
       window.removeEventListener("resize", scheduleMeasure);
     };
   }, [reveal, scheduleMeasure, viewportRef]);
@@ -121,6 +153,7 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
   const scrollToTrackPosition = (trackPosition: number, grabOffset: number) => {
     const viewport = viewportRef.current;
     const track = trackRef.current;
+    const metrics = metricsRef.current;
     if (!viewport || !track || !metrics.scrollable) return;
     const maximumTravel = Math.max(0, track.clientHeight - metrics.thumbHeight);
     const maximumScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
@@ -129,6 +162,7 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const metrics = metricsRef.current;
     if (event.button !== 0 || !metrics.scrollable) return;
     const track = trackRef.current;
     if (!track) return;
@@ -167,7 +201,7 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
 
   const onWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     const viewport = viewportRef.current;
-    if (!viewport || !metrics.scrollable) return;
+    if (!viewport || !metricsRef.current.scrollable) return;
     event.preventDefault();
     viewport.scrollTop += event.deltaY;
     reveal();
@@ -176,7 +210,7 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
   return (
     <div
       ref={trackRef}
-      className={`pi-overlay-scrollbar ${metrics.scrollable ? "is-scrollable" : ""} ${active ? "is-active" : ""}`}
+      className="pi-overlay-scrollbar"
       aria-hidden="true"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -186,12 +220,15 @@ export function OverlayScrollbar<T extends HTMLElement>({ viewportRef }: Overlay
       onWheel={onWheel}
     >
       <span
+        ref={thumbRef}
         className="pi-overlay-scrollbar-thumb"
         style={{
-          height: `${metrics.thumbHeight}px`,
-          transform: `translateY(${metrics.thumbOffset}px)`,
+          height: "0px",
+          transform: "translateY(0px)",
         }}
       />
     </div>
   );
 }
+
+export const OverlayScrollbar = memo(OverlayScrollbarInner) as typeof OverlayScrollbarInner;

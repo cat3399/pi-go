@@ -1345,6 +1345,39 @@ function hasDisplayableProcessMessage(message: AgentMessage): boolean {
   return message.role === "toolResult" || visibleMessage(message);
 }
 
+function sameRefMap<K, V>(left: Map<K, V>, right: Map<K, V>): boolean {
+  if (left === right) return true;
+  if (left.size !== right.size) return false;
+  for (const [key, value] of right) {
+    if (left.get(key) !== value || !left.has(key)) return false;
+  }
+  return true;
+}
+
+const TurnElapsedLabel = memo(function TurnElapsedLabel(props: {
+  clock: ElapsedClock;
+  running: boolean;
+  active: boolean;
+  hasPendingTail: boolean;
+  startTime: number | null;
+  endTime: number | null;
+}) {
+  const [, refreshClock] = useState(0);
+  useEffect(() => {
+    if (!props.running) return;
+    const timer = window.setInterval(() => refreshClock((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [props.running]);
+
+  const historicalElapsed = elapsedBetween(props.startTime, props.endTime);
+  let elapsed = historicalElapsed;
+  if (props.running && props.startTime !== null) elapsed = props.clock.read(props.startTime, performance.now(), Date.now());
+  // Keep the last displayed duration while the final receipt is still handing
+  // off to history; the previous tool entry is not the end of this run.
+  else if (props.active && props.hasPendingTail) elapsed = props.clock.lastElapsed ?? historicalElapsed;
+  return <span>{elapsedLabel(elapsed) ?? "耗时未知"}</span>;
+});
+
 const Turn = memo(function Turn(props: {
   turn: ConversationTurn;
   toolResults: Map<string, AgentMessage>;
@@ -1372,7 +1405,6 @@ const Turn = memo(function Turn(props: {
   const [expanded, setExpanded] = useDisclosure("turn", turn.id, running);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [, refreshClock] = useState(0);
   const [clock] = useState(() => new ElapsedClock());
   const wasBusy = useRef(running);
   const loadingRef = useRef(false);
@@ -1397,13 +1429,7 @@ const Turn = memo(function Turn(props: {
   const startTime = messageTimestamp(turn.run ? { timestamp: turn.run.header.timestamp } : turn.anchor.message);
   const endTime = turn.run ? messageTimestamp({ timestamp: turn.run.lastActivity })
     : messageTimestamp(turn.tail.at(-1)?.message ?? turn.result?.message);
-  const historicalElapsed = elapsedBetween(startTime, endTime);
-  let elapsed = historicalElapsed;
-  if (running && startTime !== null) elapsed = clock.read(startTime, performance.now(), Date.now());
-  // Keep the last displayed duration while the final receipt is still handing
-  // off to history; the previous tool entry is not the end of this run.
-  else if (props.active && turn.tail.some((item) => item.pending)) elapsed = clock.lastElapsed ?? historicalElapsed;
-  const processLabel = elapsedLabel(elapsed) ?? "耗时未知";
+  const hasPendingTail = props.active && turn.tail.some((item) => item.pending);
   const load = async (direction: "initial" | "older" | "newer") => {
     if (!turn.run || loadingRef.current) return;
     lastDirectionRef.current = direction;
@@ -1416,9 +1442,6 @@ const Turn = memo(function Turn(props: {
   useEffect(() => {
     if (running && !wasBusy.current) setExpanded(true);
     wasBusy.current = running;
-    if (!running) return;
-    const timer = window.setInterval(() => refreshClock((value) => value + 1), 1000);
-    return () => window.clearInterval(timer);
   }, [running]);
   useEffect(() => {
     if (!expanded || !turn.run) return;
@@ -1439,24 +1462,42 @@ const Turn = memo(function Turn(props: {
     });
     return () => cancelAnimationFrame(frame);
   }, [expanded, loading, error, detail?.start, detail?.end]);
-  const messageProps = { toolResults: props.toolResults, onFork: props.onFork, forkableEntryId: props.forkableEntryId, onOpenTerminal: props.onOpenTerminal,
-    editAvailable: props.editAvailable, editEnabled: props.editEnabled, onEditStart: props.onEditStart,
-    onEditCancel: props.onEditCancel, onEdit: props.onEdit };
+  const nonUserMessageProps = {
+    toolResults: props.toolResults,
+    onFork: props.onFork,
+    forkableEntryId: props.forkableEntryId,
+    onOpenTerminal: props.onOpenTerminal,
+  };
+  const userMessageProps = {
+    ...nonUserMessageProps,
+    editAvailable: props.editAvailable,
+    editEnabled: props.editEnabled,
+    onEditStart: props.onEditStart,
+    onEditCancel: props.onEditCancel,
+    onEdit: props.onEdit,
+  };
   return (
     <TurnIDContext.Provider value={turn.id}>
     <section className="pi-turn" data-run-id={turn.id}>
-      <Message {...messageProps} message={turn.anchor.message} entryId={turn.anchor.entryId} editing={props.editingEntryId === turn.anchor.entryId} />
+      <Message {...(turn.anchor.message.role === "user" ? userMessageProps : nonUserMessageProps)} message={turn.anchor.message} entryId={turn.anchor.entryId} editing={props.editingEntryId === turn.anchor.entryId} />
       {(processVisible || running) && (
         <div className={`pi-turn-process ${expanded ? "is-open" : ""}`}>
           <button className="pi-turn-process-summary" data-run-summary={turn.id} type="button" aria-expanded={expanded}
             onClick={() => { props.onExpand(turn.id); setExpanded((value) => !value); }}>
-            <span>{processLabel}</span>
+            <TurnElapsedLabel
+              clock={clock}
+              running={running}
+              active={props.active}
+              hasPendingTail={hasPendingTail}
+              startTime={startTime}
+              endTime={endTime}
+            />
             <ChevronRight className="pi-disclosure" size={14} />
           </button>
           {expanded && <div ref={processRef} className="pi-turn-process-body" data-run-start={detail?.start} data-run-end={detail?.end}>
             {detail?.older && <button className="pi-history-more" data-run-page="older" type="button" disabled={loading} aria-busy={loading} onClick={() => void load("older")}>{loading && <LoaderCircle className="pi-loading-spinner" size={13} />}{loading ? "正在加载过程…" : "查看更早的过程"}</button>}
             <RunningTurnContext.Provider value={running}>
-              {processMessages.map(({ message, entryId }, index) => <Message {...messageProps}
+              {processMessages.map(({ message, entryId }, index) => <Message {...(message.role === "user" ? userMessageProps : nonUserMessageProps)}
                 key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
                 editing={props.editingEntryId === entryId} process />)}
               {showStreaming && (
@@ -1478,7 +1519,7 @@ const Turn = memo(function Turn(props: {
           </div>}
         </div>
       )}
-      {turn.result && !resultSuperseded && <Message {...messageProps} message={turn.result.message} entryId={turn.result.entryId} editing={props.editingEntryId === turn.result.entryId} />}
+      {turn.result && !resultSuperseded && <Message {...(turn.result.message.role === "user" ? userMessageProps : nonUserMessageProps)} message={turn.result.message} entryId={turn.result.entryId} editing={props.editingEntryId === turn.result.entryId} />}
     </section>
     </TurnIDContext.Provider>
   );
@@ -1587,17 +1628,28 @@ function MessageListContent({
   const currentWindowRef = useRef(historyWindow);
   currentWindowRef.current = historyWindow;
   const lastAssistantMessageId = data.session(sessionId)?.metadata.info.lastAssistantMessageId;
+  const markedReadKeyRef = useRef("");
   useLayoutEffect(() => {
     const transcript = transcriptRef.current;
     if (!transcript || !lastAssistantMessageId) return;
+    const readKey = `${sessionId}\0${lastAssistantMessageId}`;
+    if (markedReadKeyRef.current === readKey) return;
     let frame = 0;
     const check = () => {
+      if (markedReadKeyRef.current === readKey) return;
       const window = currentWindowRef.current;
       if (document.visibilityState === "visible" && document.hasFocus() && initializedScrollRef.current
         && atBottomRef.current && window?.following && !window.latestAvailable && !window.preview
-        && data.containsEntry(sessionId, lastAssistantMessageId)) data.markRead(sessionId);
+        && data.containsEntry(sessionId, lastAssistantMessageId)) {
+        markedReadKeyRef.current = readKey;
+        data.markRead(sessionId);
+      }
     };
-    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(check); };
+    const schedule = () => {
+      if (markedReadKeyRef.current === readKey) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(check);
+    };
     transcript.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("focus", schedule);
     document.addEventListener("visibilitychange", schedule);
@@ -1663,10 +1715,15 @@ function MessageListContent({
   }, [data, sessionId, historyWindow, messages, entryIds, dataRevision]);
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
+  const hasProcessPaginationRef = useRef(false);
+  hasProcessPaginationRef.current = turns.some((turn) => Boolean(
+    turn.detail && (turn.detail.older || turn.detail.newer || turn.detail.latestAvailable || !turn.detail.following),
+  ));
   const activeTurnIndex = historyWindow && (historyWindow.end < historyWindow.total || historyWindow.preview || historyWindow.latestAvailable) ? -1 : turns.length - 1;
   const activeRun = turns[activeTurnIndex]?.run;
   const followsLive = historyWindow?.following !== false
     && (turns.length === 0 || activeTurnIndex >= 0 && (!activeRun || data.runFollowsLive(sessionId, activeRun.id)));
+  const prevToolResultsRef = useRef<Map<string, AgentMessage>>(EMPTY_TOOL_RESULTS);
   const toolResults = useMemo(() => {
     const next = new Map<string, AgentMessage>();
     for (const message of messages) {
@@ -1685,7 +1742,13 @@ function MessageListContent({
         ...tool.partialResult, partial: true,
         content: (tool.partialResult?.content as MessageContentBlock[] | undefined) ?? String(tool.partialResult?.text ?? "") });
     }
-    return next.size > 0 ? next : EMPTY_TOOL_RESULTS;
+    if (next.size === 0) {
+      prevToolResultsRef.current = EMPTY_TOOL_RESULTS;
+      return EMPTY_TOOL_RESULTS;
+    }
+    const stable = sameRefMap(prevToolResultsRef.current, next) ? prevToolResultsRef.current : next;
+    prevToolResultsRef.current = stable;
+    return stable;
   }, [messages, turns, followsLive, toolProgress]);
   const anchors = data.navigation(sessionId)?.items ?? [];
   const anchorIndices = useMemo(() => new Map(anchors.map((anchor, index) => [anchor.id, index])), [anchors]);
@@ -1831,21 +1894,17 @@ function MessageListContent({
 
   const loadHistoryRef = useRef(loadHistory);
   loadHistoryRef.current = loadHistory;
+  const anchorsEnabledRef = useRef(anchorsEnabled);
+  anchorsEnabledRef.current = anchorsEnabled;
+  const anchorSyncFrameRef = useRef<number | null>(null);
 
-  const syncActiveAnchor = (): ScrollPosition | null => {
+  const measureActiveAnchorIndex = () => {
     const transcript = transcriptRef.current;
-    // Initial DOM geometry is not a saved browsing position. Restore the
-    // viewport before observations are allowed to overwrite its cache.
-    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return null;
-    atBottomRef.current = atBottomRef.current && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96 && currentWindowRef.current?.following !== false;
-    const position = capturePosition();
-    stablePositionRef.current = position;
-    data.scroll.set(scrollScope, position);
-    data.lastScroll.set(sessionId, position);
-    setShowScrollToBottom(!atBottomRef.current);
+    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return;
+    if (!anchorsEnabledRef.current || anchorIndexRef.current.size === 0) return;
     const currentTurns = turnsRef.current;
     const count = currentTurns.length;
-    if (count === 0) return position;
+    if (count === 0) return;
     const focus = transcript.getBoundingClientRect().top + transcript.clientHeight * 0.28;
     let lo = 0;
     let hi = count - 1;
@@ -1867,7 +1926,46 @@ function MessageListContent({
         nearest = anchorIndexRef.current.get(currentTurns[candidate]?.anchor.entryId ?? "") ?? nearest;
       }
     }
-    setActiveAnchorIndex(nearest);
+    setActiveAnchorIndex((prev) => (prev === nearest ? prev : nearest));
+  };
+
+  const scheduleMeasureActiveAnchorIndex = () => {
+    if (!anchorsEnabledRef.current || anchorIndexRef.current.size === 0) return;
+    if (anchorSyncFrameRef.current !== null) return;
+    anchorSyncFrameRef.current = window.requestAnimationFrame(() => {
+      anchorSyncFrameRef.current = null;
+      measureActiveAnchorIndex();
+    });
+  };
+
+  useEffect(() => () => {
+    if (anchorSyncFrameRef.current !== null) {
+      window.cancelAnimationFrame(anchorSyncFrameRef.current);
+      anchorSyncFrameRef.current = null;
+    }
+  }, []);
+
+  const syncActiveAnchor = (immediate = false): ScrollPosition | null => {
+    const transcript = transcriptRef.current;
+    // Initial DOM geometry is not a saved browsing position. Restore the
+    // viewport before observations are allowed to overwrite its cache.
+    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return null;
+    atBottomRef.current = atBottomRef.current && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96 && currentWindowRef.current?.following !== false;
+    const position = capturePosition();
+    stablePositionRef.current = position;
+    data.scroll.set(scrollScope, position);
+    data.lastScroll.set(sessionId, position);
+    const nextShowScrollToBottom = !atBottomRef.current;
+    setShowScrollToBottom((prev) => (prev === nextShowScrollToBottom ? prev : nextShowScrollToBottom));
+    if (immediate) {
+      if (anchorSyncFrameRef.current !== null) {
+        window.cancelAnimationFrame(anchorSyncFrameRef.current);
+        anchorSyncFrameRef.current = null;
+      }
+      measureActiveAnchorIndex();
+    } else {
+      scheduleMeasureActiveAnchorIndex();
+    }
     return position;
   };
 
@@ -1910,7 +2008,7 @@ function MessageListContent({
     setShowScrollToBottom(false);
   }, [focused?.serial]);
 
-  useLayoutEffect(() => { syncActiveAnchor(); }, [anchors.length]);
+  useLayoutEffect(() => { syncActiveAnchor(true); }, [anchors.length]);
 
   const anchorGestures = useAnchorGestures({
     navigatorRef: messageAnchorsRef, mobile, enabled: anchorsEnabled,
@@ -1933,12 +2031,12 @@ function MessageListContent({
     setActiveAnchorIndex(Math.max(0, anchors.length - 1));
     initializedScrollRef.current = true;
     previousScrollTopRef.current = transcript.scrollTop;
-    syncActiveAnchor();
+    syncActiveAnchor(true);
     const frame = requestAnimationFrame(() => {
       if (saved) restorePosition(saved);
       else transcript.scrollTop = transcript.scrollHeight;
       previousScrollTopRef.current = transcript.scrollTop;
-      syncActiveAnchor();
+      syncActiveAnchor(true);
     });
     return () => { initializedScrollRef.current = false; cancelAnimationFrame(frame); };
   }, [scrollScope]);
@@ -1956,6 +2054,7 @@ function MessageListContent({
     if (!transcript) return;
     const composer = stageRef.current?.closest(".pi-conversation")?.querySelector(".pi-composer-wrap");
     let lastComposerHeight = -1;
+    let lastViewportHeight = transcript.clientHeight;
     const updateComposerHeight = () => {
       if (!composer) return;
       const height = composer.getBoundingClientRect().height;
@@ -1975,7 +2074,7 @@ function MessageListContent({
       const position = syncActiveAnchor();
       if (restoreNavigation()) return;
       if (loadingHistoryRef.current) return;
-      if (upwards || downwards) {
+      if ((upwards || downwards) && hasProcessPaginationRef.current) {
         const processButtons = [...transcript.querySelectorAll<HTMLButtonElement>(`[data-run-page="${upwards ? "older" : "newer"}"]:not(:disabled)`)];
         if (processButtons.length > 0) {
           const bounds = transcript.getBoundingClientRect();
@@ -2001,15 +2100,24 @@ function MessageListContent({
       }
       restorePendingPosition();
       if (restoreNavigation()) return;
+      let movedScroll = false;
       if (atBottomRef.current) {
         if (transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 0.5) {
           transcript.scrollTop = transcript.scrollHeight;
+          movedScroll = true;
         }
       } else if (!pendingScrollRef.current && stablePositionRef.current) {
+        const beforeTop = transcript.scrollTop;
         restorePosition(stablePositionRef.current);
+        movedScroll = Math.abs(transcript.scrollTop - beforeTop) > 0.5;
       }
+      const viewportHeight = transcript.clientHeight;
+      const viewportHeightChanged = Math.abs(viewportHeight - lastViewportHeight) >= 0.5;
+      lastViewportHeight = viewportHeight;
       previousScrollTopRef.current = transcript.scrollTop;
-      if (!loadingHistoryRef.current && !pendingScrollRef.current) syncActiveAnchor();
+      if (!loadingHistoryRef.current && !pendingScrollRef.current && (atBottomRef.current || movedScroll || viewportHeightChanged || !stablePositionRef.current)) {
+        syncActiveAnchor();
+      }
     };
     transcript.addEventListener("scroll", onScroll, { passive: true });
     const observer = new ResizeObserver(onResize);
@@ -2042,67 +2150,75 @@ function MessageListContent({
         <TranscriptViewport viewportRef={transcriptRef} start={historyWindow?.start} end={historyWindow?.end} loading={loadingHistory}
           capture={() => initializedScrollRef.current ? capturePosition() : null} restore={restoreAfterRender}>
             {historyWindow?.older && <button className="pi-history-more" type="button" disabled={loadingHistory} onClick={() => void loadHistory("older")}>查看更早的对话</button>}
-            {leading.map(({ message, entryId }, index) => (
-              <Message
-                key={entryId || String(message.id ?? `leading-${message.role}-${index}`)}
-                message={message}
-                toolResults={toolResults}
-                entryId={entryId}
-                onFork={onFork}
-                forkableEntryId={forkableEntryId}
-                onOpenTerminal={onOpenTerminal}
-                editing={Boolean(onEdit) && editingEntryId === entryId}
-                editAvailable={!busy && editingEntryId === null}
-                editEnabled={!busy}
-                onEditStart={onEdit ? beginMessageEdit : undefined}
-                onEditCancel={cancelMessageEdit}
-                onEdit={submitMessageEdit}
-              />
-            ))}
-            {turns.map((turn, index) => (
-              <div
-                className="pi-turn-anchor"
-                key={turn.id}
-                ref={(element) => {
-                  turnRefs.current[index] = element;
-                }}
-              >
-                <Turn
-                  turn={turn}
-                  toolResults={turn.tail.length > 0 || index === activeTurnIndex ? toolResults : EMPTY_TOOL_RESULTS}
-                  hasStreaming={index === activeTurnIndex && hasStreaming}
-                  followsLive={!turn.run || data.runFollowsLive(sessionId, turn.run.id)}
-                  busy={isActiveTurnBusy({
-                    isActiveTurn: index === activeTurnIndex,
-                    busy,
-                    compacting,
-                    hasStreaming,
-                    hasRunningTools: Boolean(followsLive && toolProgress && toolProgress.length > 0),
-                    run: turn.run,
-                    tail: turn.tail,
-                    result: turn.result,
-                  })}
-                  compacting={index === activeTurnIndex && compacting}
-                  active={index === activeTurnIndex}
-                  onStreamingUpdate={pinBottomIfFollowing}
-                  onLoadProcess={loadProcess}
-                  onExpand={prepareExpansion}
+            {leading.map(({ message, entryId }, index) => {
+              const isEditingMessage = Boolean(onEdit) && editingEntryId === entryId;
+              const needsBusyEditGate = message.role === "user" && !messageText(message);
+              return (
+                <Message
+                  key={entryId || String(message.id ?? `leading-${message.role}-${index}`)}
+                  message={message}
+                  toolResults={toolResults}
+                  entryId={entryId}
                   onFork={onFork}
                   forkableEntryId={forkableEntryId}
                   onOpenTerminal={onOpenTerminal}
-                  editingEntryId={onEdit && editingEntryId && (
-                    editingEntryId === turn.anchor.entryId
-                    || editingEntryId === turn.result?.entryId
-                    || turn.tail.some((item) => item.entryId === editingEntryId)
-                  ) ? editingEntryId : null}
-                  editAvailable={!busy && editingEntryId === null}
-                  editEnabled={!busy}
+                  editing={isEditingMessage}
+                  editAvailable={Boolean(onEdit) && editingEntryId === null && (!needsBusyEditGate || !busy)}
+                  editEnabled={isEditingMessage && !busy}
                   onEditStart={onEdit ? beginMessageEdit : undefined}
                   onEditCancel={cancelMessageEdit}
                   onEdit={submitMessageEdit}
                 />
-              </div>
-            ))}
+              );
+            })}
+            {turns.map((turn, index) => {
+              const isEditingTurn = Boolean(onEdit && editingEntryId && (
+                editingEntryId === turn.anchor.entryId
+                || editingEntryId === turn.result?.entryId
+                || turn.tail.some((item) => item.entryId === editingEntryId)
+              ));
+              const anchorNeedsBusyEditGate = turn.anchor.message.role === "user" && !messageText(turn.anchor.message);
+              return (
+                <div
+                  className="pi-turn-anchor"
+                  key={turn.id}
+                  ref={(element) => {
+                    turnRefs.current[index] = element;
+                  }}
+                >
+                  <Turn
+                    turn={turn}
+                    toolResults={turn.tail.length > 0 || index === activeTurnIndex ? toolResults : EMPTY_TOOL_RESULTS}
+                    hasStreaming={index === activeTurnIndex && hasStreaming}
+                    followsLive={!turn.run || data.runFollowsLive(sessionId, turn.run.id)}
+                    busy={isActiveTurnBusy({
+                      isActiveTurn: index === activeTurnIndex,
+                      busy,
+                      compacting,
+                      hasStreaming,
+                      hasRunningTools: Boolean(followsLive && toolProgress && toolProgress.length > 0),
+                      run: turn.run,
+                      tail: turn.tail,
+                      result: turn.result,
+                    })}
+                    compacting={index === activeTurnIndex && compacting}
+                    active={index === activeTurnIndex}
+                    onStreamingUpdate={pinBottomIfFollowing}
+                    onLoadProcess={loadProcess}
+                    onExpand={prepareExpansion}
+                    onFork={onFork}
+                    forkableEntryId={forkableEntryId}
+                    onOpenTerminal={onOpenTerminal}
+                    editingEntryId={isEditingTurn ? editingEntryId : null}
+                    editAvailable={Boolean(onEdit) && editingEntryId === null && (!anchorNeedsBusyEditGate || !busy)}
+                    editEnabled={isEditingTurn && !busy}
+                    onEditStart={onEdit ? beginMessageEdit : undefined}
+                    onEditCancel={cancelMessageEdit}
+                    onEdit={submitMessageEdit}
+                  />
+                </div>
+              );
+            })}
             {turns.length === 0 && hasStreaming && (
               <StreamingTurnMessage
                 data={data}
@@ -2158,7 +2274,7 @@ function MessageListContent({
               atBottomRef.current = true;
               transcript.scrollTop = transcript.scrollHeight;
               setShowScrollToBottom(false);
-              syncActiveAnchor();
+              syncActiveAnchor(true);
             }}
           >
             <ArrowDown size={18} />

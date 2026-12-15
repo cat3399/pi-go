@@ -1867,6 +1867,10 @@ input:-webkit-autofill:focus {
   pointer-events: auto;
 }
 
+.pi-composer-wrap:not(.is-centered) {
+  contain: layout style;
+}
+
 .pi-composer-wrap.is-centered {
   position: static;
   width: min(var(--pi-content-max-width), calc(100% - 48px));
@@ -3699,6 +3703,17 @@ input:-webkit-autofill:focus {
 .pi-stats-section dd {
   color: var(--pi-text-secondary);
   font-variant-numeric: tabular-nums;
+}
+
+.pi-turn-anchor {
+  contain: layout style;
+}
+
+.pi-turn-anchor:hover,
+.pi-turn-anchor:focus-within,
+.pi-turn-anchor:has(.pi-message-user.is-actions-visible) {
+  position: relative;
+  z-index: 3;
 }
 
 .pi-turn {
@@ -5609,7 +5624,16 @@ input:-webkit-autofill:focus {
   align-items: flex-end;
   padding-top: var(--pi-safe-area-top);
   padding-bottom: 3px;
+  background: var(--pi-bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   --wails-draggable: no-drag;
+}
+
+.pi-workbench.is-mobile .pi-composer {
+  background: var(--pi-bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 .pi-workbench.is-mobile .pi-topbar-heading {

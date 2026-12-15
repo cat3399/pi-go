@@ -715,7 +715,7 @@ export const MessageAnchors = memo(forwardRef<MessageAnchorsHandle, MessageAncho
             }
           }}
         >
-          {props.items.map((item, index) => {
+          {(!props.mobile || props.open) && props.items.map((item, index) => {
             const isActive = index === displayedActiveIndex;
             const isHovered = !props.mobile && index === desktopFocusIndex;
             const isNear = props.mobile

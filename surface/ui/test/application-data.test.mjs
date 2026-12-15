@@ -142,6 +142,7 @@ function fakeClient() {
     advance() { log = 2; state = 8; streaming = null; },
     restart() { epoch = "EpochB"; sequence = 1; generation = "SourceB"; state = 1; streaming = null; },
     setLog(value) { log = value; },
+    setStreaming(value) { state++; streaming = value; },
     changeEntry() { payloadVersion++; },
   };
   return client;
@@ -935,5 +936,49 @@ test("streaming message_update coalesces on observeStreaming without firing full
 
   offFull();
   offStreaming();
+  store.stop();
+});
+
+test("external ACP live_resource snapshotChanged bursts isolate pure streaming updates and preserve pending/state references", async (t) => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  const owner = Symbol("workbench");
+  t.after(() => { store.select(owner, null); store.stop(); });
+  await store.start();
+  store.select(owner, "one");
+  await store.loadSession("one");
+  await store.ensureNavigation("one");
+  const baseline = store.session("one");
+  assert.ok(baseline);
+
+  let fullEmits = 0;
+  let streamingEmits = 0;
+  const offFull = store.observe(() => { fullEmits++; });
+  const offStreaming = store.observeStreaming(() => { streamingEmits++; });
+
+  // External ACP backends emit live_resource(snapshotChanged: true) per token chunk.
+  client.setStreaming({ id: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "acp chunk 1" }] } });
+  client.emit({ type: "live_resource", snapshotChanged: true });
+  client.setStreaming({ id: "AgentA/2", message: { role: "assistant", content: [{ type: "text", text: "acp chunk 12" }] } });
+  client.emit({ type: "live_resource", snapshotChanged: true });
+  assert.equal(fullEmits, 0, "snapshotChanged invalidation must not fire a synchronous pre-fetch full render");
+
+  await until(() => store.streamingMessage("one")?.content[0]?.text === "acp chunk 12" && streamingEmits >= 1);
+  assert.equal(fullEmits, 0, "pure /live streaming text updates must notify observeStreaming without full workbench emits");
+  const afterChunk = store.session("one");
+  assert.equal(afterChunk.window, baseline.window);
+  assert.equal(afterChunk.pending, baseline.pending, "empty pending array must stay referentially stable across /live refreshes");
+  assert.equal(afterChunk.live.state, baseline.live.state, "unchanged runtime state must stay referentially stable across /live refreshes");
+  assert.equal(afterChunk.live.toolsRunning, baseline.live.toolsRunning);
+
+  // When streaming finishes (streaming -> null, phase -> idle), full observers are notified immediately on load.
+  client.setStreaming(null);
+  client.runtimeState = { phase: "idle", isStreaming: false };
+  client.emit({ type: "live_resource", snapshotChanged: true });
+  await until(() => store.streamingMessage("one") === null && fullEmits >= 1);
+  assert.equal(store.session("one")?.live.state?.isStreaming, false);
+
+  offFull();
+  offStreaming();
+  store.select(owner, null);
   store.stop();
 });

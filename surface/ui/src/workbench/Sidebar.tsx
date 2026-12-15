@@ -1,4 +1,4 @@
-import { KeyboardEvent, MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import { KeyboardEvent, memo, MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
 import type { BackendInfo, FileList, ProjectInfo, SessionInfo } from "../contracts";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
@@ -398,7 +398,7 @@ function ProjectSessions(props: {
   );
 }
 
-export function Sidebar(props: SidebarProps) {
+export const Sidebar = memo(function Sidebar(props: SidebarProps) {
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [projectsFailed, setProjectsFailed] = useState(false);
   const loadProjects = () => {
@@ -455,6 +455,7 @@ export function Sidebar(props: SidebarProps) {
       .sort((left, right) => right.modified.localeCompare(left.modified));
   }, [props.projects, props.sessions]);
   const runningSessionIds = useMemo(() => new Set(props.runningSessionIds), [props.runningSessionIds]);
+  const unreadSessionIds = useMemo(() => new Set(props.unreadSessionIds), [props.unreadSessionIds]);
 
   useEffect(() => {
     if (!props.open) return;
@@ -553,7 +554,7 @@ export function Sidebar(props: SidebarProps) {
                     isSessionReadOnly={props.isSessionReadOnly}
                     sessionHref={props.sessionHref}
                     runningSessionIds={runningSessionIds}
-                    unreadSessionIds={new Set(props.unreadSessionIds)}
+                    unreadSessionIds={unreadSessionIds}
                     directory={props.directory}
                     watchDirectory={props.watchDirectory}
                     loadDirectory={props.loadDirectory}
@@ -594,4 +595,4 @@ export function Sidebar(props: SidebarProps) {
       </aside>
     </>
   );
-}
+});

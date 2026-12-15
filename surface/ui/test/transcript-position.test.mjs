@@ -115,3 +115,46 @@ test("following the bottom still tracks appended content without redundant scrol
   assert.equal(restoreTranscriptPosition(viewport, position), true);
   assert.equal(viewport.scrollTop, 1300);
 });
+
+test("long transcripts binary-search turn blocks instead of measuring every offscreen turn", () => {
+  const scrollTop = 28_000;
+  let rectReads = 0;
+  const blocks = Array.from({ length: 140 }, (_, index) => {
+    const top = index * 220;
+    const user = {
+      dataset: { entryId: `u-${index}`, messagePart: "message" },
+      getBoundingClientRect() {
+        rectReads++;
+        return { top: 50 + top - scrollTop, bottom: 50 + top + 40 - scrollTop };
+      },
+    };
+    const answer = {
+      dataset: { entryId: `a-${index}`, messagePart: "message" },
+      getBoundingClientRect() {
+        rectReads++;
+        return { top: 50 + top + 50 - scrollTop, bottom: 50 + top + 210 - scrollTop };
+      },
+    };
+    return {
+      dataset: {},
+      getBoundingClientRect() {
+        rectReads++;
+        return { top: 50 + top - scrollTop, bottom: 50 + top + 210 - scrollTop };
+      },
+      querySelectorAll() {
+        return [user, answer];
+      },
+    };
+  });
+  const viewport = {
+    firstElementChild: { children: blocks },
+    getBoundingClientRect: () => ({ top: 50, bottom: 650 }),
+    querySelectorAll() {
+      assert.fail("full-transcript querySelectorAll must not run when turn blocks are available");
+    },
+  };
+  const position = captureTranscriptPosition(viewport, false);
+  assert.equal(position.entryId, "a-127");
+  assert.equal(position.messagePart, "message");
+  assert.ok(rectReads < 20, `expected O(log N) bounding-rect reads, got ${rectReads}`);
+});

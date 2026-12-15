@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -54,7 +55,7 @@ function DetailRows(props: { rows: Array<[string, string]> }) {
   );
 }
 
-export function ContextUsageIndicator({
+export const ContextUsageIndicator = memo(function ContextUsageIndicator({
   usage,
   latestUsage: messageUsage,
   latestTokensPerSecond: messageSpeed,
@@ -165,4 +166,4 @@ export function ContextUsageIndicator({
       </AnchoredPopover>
     </>
   );
-}
+});

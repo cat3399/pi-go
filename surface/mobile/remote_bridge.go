@@ -20,12 +20,12 @@ import (
 )
 
 const (
-	mobileRemoteEvent      = "pi:mobile-remote-event"
-	mobileRemoteErrorEvent = "pi:mobile-remote-error"
-	maxRemoteResponseBytes = 64 << 20
-	maxRemoteUploadFile    = 25 << 20
-	maxRemoteUploadTotal        = 100 << 20
-	mobileStreamCoalesceWindow  = 33 * time.Millisecond
+	mobileRemoteEvent          = "pi:mobile-remote-event"
+	mobileRemoteErrorEvent     = "pi:mobile-remote-error"
+	maxRemoteResponseBytes     = 64 << 20
+	maxRemoteUploadFile        = 25 << 20
+	maxRemoteUploadTotal       = 100 << 20
+	mobileStreamCoalesceWindow = 33 * time.Millisecond
 )
 
 type RemoteResponse struct {
@@ -830,9 +830,13 @@ type remoteEventEnvelopeHeader struct {
 	Event     struct {
 		Type            string          `json:"type"`
 		MessageID       string          `json:"messageId"`
+		ToolCallID      string          `json:"toolCallId"`
+		SnapshotChanged bool            `json:"snapshotChanged"`
 		ActivityVersion json.RawMessage `json:"activityVersion"`
 		Activity        json.RawMessage `json:"activity"`
 		BashVersion     json.RawMessage `json:"bashVersion"`
+		Agent           json.RawMessage `json:"agent"`
+		Session         json.RawMessage `json:"session"`
 		Message         struct {
 			Content []struct {
 				Type       string `json:"type"`
@@ -844,32 +848,47 @@ type remoteEventEnvelopeHeader struct {
 }
 
 func coalescableMessageUpdateKey(data string) (string, bool) {
-	if !strings.Contains(data, `"message_update"`) {
+	if !strings.Contains(data, `"message_update"`) && !strings.Contains(data, `"live_resource"`) && !strings.Contains(data, `"tool_execution_update"`) {
 		return "", false
 	}
 	var header remoteEventEnvelopeHeader
-	if err := json.Unmarshal([]byte(data), &header); err != nil {
-		return "", false
-	}
-	if header.Event.Type != "message_update" || header.SessionID == "" || header.Event.MessageID == "" {
+	if err := json.Unmarshal([]byte(data), &header); err != nil || header.SessionID == "" {
 		return "", false
 	}
 	if len(header.Event.ActivityVersion) > 0 || len(header.Event.Activity) > 0 || len(header.Event.BashVersion) > 0 {
 		return "", false
 	}
-	var toolCalls strings.Builder
-	for _, block := range header.Event.Message.Content {
-		if block.Type != "toolCall" {
-			continue
+	switch header.Event.Type {
+	case "message_update":
+		if header.Event.MessageID == "" {
+			return "", false
 		}
-		id := block.ID
-		if id == "" {
-			id = block.ToolCallID
+		var toolCalls strings.Builder
+		for _, block := range header.Event.Message.Content {
+			if block.Type != "toolCall" {
+				continue
+			}
+			id := block.ID
+			if id == "" {
+				id = block.ToolCallID
+			}
+			toolCalls.WriteString(id)
+			toolCalls.WriteByte(0)
 		}
-		toolCalls.WriteString(id)
-		toolCalls.WriteByte(0)
+		return "message_update\x00" + header.SessionID + "\x00" + header.Event.MessageID + "\x00" + toolCalls.String(), true
+	case "live_resource":
+		if !header.Event.SnapshotChanged || len(header.Event.Agent) > 0 || len(header.Event.Session) > 0 {
+			return "", false
+		}
+		return "live_resource\x00" + header.SessionID, true
+	case "tool_execution_update":
+		if header.Event.ToolCallID == "" {
+			return "", false
+		}
+		return "tool_execution_update\x00" + header.SessionID + "\x00" + header.Event.ToolCallID, true
+	default:
+		return "", false
 	}
-	return header.SessionID + "\x00" + header.Event.MessageID + "\x00" + toolCalls.String(), true
 }
 
 // remoteEventCoalescer performs leading+trailing coalescing of consecutive

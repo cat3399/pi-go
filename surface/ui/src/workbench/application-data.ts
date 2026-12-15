@@ -54,6 +54,36 @@ export interface RunDetailWindow {
 
 interface PendingReadMessage extends ReadMessage { entryId?: string; generation?: string }
 
+const emptyPending: PendingReadMessage[] = [];
+
+function sameJSONValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (!sameJSONValue(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  const rightKeys = Object.keys(rightRecord);
+  let leftCount = 0;
+  for (const key of leftKeys) {
+    if (leftRecord[key] === undefined) continue;
+    leftCount++;
+    if (!(key in rightRecord) || !sameJSONValue(leftRecord[key], rightRecord[key])) return false;
+  }
+  let rightCount = 0;
+  for (const key of rightKeys) {
+    if (rightRecord[key] !== undefined) rightCount++;
+  }
+  return leftCount === rightCount;
+}
+
 export interface SessionReadView {
   metadata: SessionMetadata;
   live: LiveSnapshot;
@@ -241,6 +271,7 @@ export class ApplicationDataStore {
   private configurationRevision = 0;
   private overview: ApplicationOverview | null = null;
   private snapshotValue: ApplicationSnapshot | null = null;
+  private unreadSessionIdsValue: string[] = [];
   private error = "";
   private readMarkers: ReadMarkers | undefined;
   private readonly completedSessions = new Set<string>();
@@ -259,10 +290,7 @@ export class ApplicationDataStore {
   get lastAppliedCursor(): string { return this.cursor; }
   get lastError(): string { return this.error; }
   get snapshot(): ApplicationSnapshot | null { return this.snapshotValue; }
-  get unreadSessionIds(): string[] {
-    const running = new Set(this.snapshotValue?.runningSessionIds);
-    return (this.snapshotValue?.sessions ?? []).filter((info) => !running.has(info.id) && this.readMarkers?.unread(info)).map((info) => info.id);
-  }
+  get unreadSessionIds(): string[] { return this.unreadSessionIdsValue; }
 
   markRead(id: string): void {
     const view = this.session(id);
@@ -711,6 +739,16 @@ export class ApplicationDataStore {
     this.snapshotValue = { revision: cursorParts(this.cursor)[1] || 0, cursor: this.cursor, ...this.overview,
       projects: this.cache.peek<ProjectDirectoryWindow>(projectDirectoryKey)?.projects ?? this.overview.projects, sessions: [...sessions.values()],
       runningSessionIds: [...new Set([...this.overview.runningSessionIds, ...this.localActivities.keys()])].sort() };
+    const running = new Set(this.snapshotValue.runningSessionIds);
+    const nextUnread = this.snapshotValue.sessions
+      .filter((info) => !running.has(info.id) && this.readMarkers?.unread(info))
+      .map((info) => info.id);
+    if (
+      nextUnread.length !== this.unreadSessionIdsValue.length
+      || nextUnread.some((id, index) => id !== this.unreadSessionIdsValue[index])
+    ) {
+      this.unreadSessionIdsValue = nextUnread;
+    }
   }
 
   invalidateSession(id: string, history = true): void {
@@ -736,12 +774,56 @@ export class ApplicationDataStore {
           || !sameVersion(current.window.version, head) || current.window.anchorId !== (head.leafId ?? "") } };
       }
       this.cache.forget(JSON.stringify(["missing", id]));
-      for (const page of view.window.pages) for (const item of page.items) {
-        const key = this.draftKey(id, view.window.version.generation, item.node.id), draft = this.drafts.get(key);
-        if (draft && !draft.contentToken && item.node.contentToken) this.drafts.set(key, { ...draft, contentToken: item.node.contentToken });
+      if (this.drafts.size > 0) {
+        for (const page of view.window.pages) for (const item of page.items) {
+          const key = this.draftKey(id, view.window.version.generation, item.node.id), draft = this.drafts.get(key);
+          if (draft && !draft.contentToken && item.node.contentToken) this.drafts.set(key, { ...draft, contentToken: item.node.contentToken });
+        }
       }
-      this.cache.put(viewKey(id), view);
+      const prevOverview = this.overview;
       if (view.live.state) this.updateRunning(id, view.live.state);
+      const sameWindowAndMetadata = Boolean(current && current.metadata === view.metadata && current.window === view.window);
+      const onlyStreamingChanged = Boolean(
+        sameWindowAndMetadata
+        && current
+        && current.pending === view.pending
+        && current.controls === view.controls
+        && current.live.state === view.live.state
+        && current.live.toolsRunning === view.live.toolsRunning
+        && current.live.latestUsage === view.live.latestUsage,
+      );
+      if (sameWindowAndMetadata && current) {
+        const liveDelta = view.live === current.live
+          ? 0
+          : onlyStreamingChanged
+            ? retainedBytes(view.live.streaming) - retainedBytes(current.live.streaming)
+            : retainedBytes(view.live) - retainedBytes(current.live);
+        const pendingDelta = view.pending === current.pending
+          ? 0
+          : retainedBytes(view.pending) - retainedBytes(current.pending);
+        this.cache.patch(viewKey(id), view, liveDelta + pendingDelta);
+      } else {
+        this.cache.put(viewKey(id), view);
+      }
+      if (
+        !force
+        && current
+        && onlyStreamingChanged
+        && !this.resetSessions.has(id)
+        && !this.error
+        && this.overview === prevOverview
+        && current.live.active === view.live.active
+        && current.live.errorMessage === view.live.errorMessage
+        && sameVersion(current.live.history, view.live.history)
+        && current.live.history?.leafId === view.live.history?.leafId
+        && Boolean(current.live.streaming)
+        && Boolean(view.live.streaming)
+        && streamingToolCallSignature(current.live.streaming?.message) === streamingToolCallSignature(view.live.streaming?.message)
+      ) {
+        this.dirtySessions.delete(id);
+        if (view.live.streaming !== current.live.streaming) this.scheduleEmit(false);
+        return view;
+      }
       this.resetSessions.delete(id);
       if (this.selectedIDs().includes(id)) {
         if (view.live.active || this.isSessionReadOnly(id)) void this.ensureNavigation(id).catch((error) => this.fail(error));
@@ -841,7 +923,27 @@ export class ApplicationDataStore {
         if (this.cache.peek(key) !== detail || navigation !== (this.navigationRequests.get(id) ?? 0)) continue;
         this.cache.put(key, makeRunWindow(page.connected && page.start === detail.end ? appendHistoryPages(detail.pages, page) : [page], true));
       }
-      return { metadata, live, window, pending: [...(live.pending ?? [])], controls: old?.controls };
+      const rawPending = live.pending ?? [];
+      const pending = rawPending.length === 0
+        ? (old?.pending.length === 0 ? old.pending : emptyPending)
+        : (old && sameJSONValue(old.pending, rawPending) ? old.pending : [...rawPending]);
+      const stabilizedMetadata = old && sameJSONValue(old.metadata, metadata) ? old.metadata : metadata;
+      let stabilizedLive = live;
+      if (old) {
+        const state = sameJSONValue(old.live.state, live.state) ? old.live.state : live.state;
+        const toolsRunning = sameJSONValue(old.live.toolsRunning, live.toolsRunning) ? old.live.toolsRunning : live.toolsRunning;
+        const latestUsage = sameJSONValue(old.live.latestUsage, live.latestUsage) ? old.live.latestUsage : live.latestUsage;
+        const streaming = sameJSONValue(old.live.streaming, live.streaming) ? old.live.streaming : live.streaming;
+        if (
+          state !== live.state
+          || toolsRunning !== live.toolsRunning
+          || latestUsage !== live.latestUsage
+          || streaming !== live.streaming
+        ) {
+          stabilizedLive = { ...live, state, toolsRunning, latestUsage, streaming };
+        }
+      }
+      return { metadata: stabilizedMetadata, live: stabilizedLive, window, pending, controls: old?.controls };
     }
     throw new Error("会话正在切换，读取尚未稳定");
   }
@@ -1186,9 +1288,16 @@ export class ApplicationDataStore {
       this.rebuildSnapshot();
       return "full";
     }
-    if (event.type === "live_resource" && event.snapshotChanged) {
+    if (
+      event.type === "live_resource"
+      && event.snapshotChanged
+      && !event.activityVersion
+      && !event.bashVersion
+      && !event.agent
+      && !event.session
+    ) {
       this.invalidateSession(id, false);
-      return "full";
+      return view && this.selectedIDs().includes(id) ? "noop" : "full";
     }
     if (event.type === "session_resource") {
       const version = { generation: String(event.generation), log: Number(event.logVersion), view: Number(event.viewVersion) };
@@ -1257,6 +1366,7 @@ export class ApplicationDataStore {
       activityChanged = true;
     }
     if (event.type === "live_resource") {
+      if (event.snapshotChanged) this.invalidateSession(id, false);
       const agent = event.agent as AgentReadVersion | undefined;
       const controls = event.session as SessionReadView["controls"];
       if (agent && (!live.version || agent.generation !== live.version.generation || agent.configuration > live.version.configuration || agent.queue > live.version.queue)
@@ -1325,7 +1435,19 @@ export class ApplicationDataStore {
     if (view === initialView && live === initialLive) {
       return event.type === "message_update" || event.type === "tool_execution_update" ? "noop" : "full";
     }
-    const byteDelta = (live === initialLive ? 0 : retainedBytes(live) - retainedBytes(initialLive))
+    const onlyStreamingChanged = (
+      live !== initialLive
+      && !activityChanged
+      && live.state === initialLive.state
+      && live.toolsRunning === initialLive.toolsRunning
+      && live.latestUsage === initialLive.latestUsage
+    );
+    const liveByteDelta = live === initialLive
+      ? 0
+      : onlyStreamingChanged
+        ? retainedBytes(live.streaming) - retainedBytes(initialLive.streaming)
+        : retainedBytes(live) - retainedBytes(initialLive);
+    const byteDelta = liveByteDelta
       + (view.pending === initialView.pending ? 0 : retainedBytes(view.pending) - retainedBytes(initialView.pending));
     this.cache.patch(viewKey(id), { ...view, live }, byteDelta);
     if (

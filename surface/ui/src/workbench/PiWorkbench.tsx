@@ -1,6 +1,6 @@
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Folder, LoaderCircle, PanelLeft, Settings, SquareTerminal } from "lucide-react";
-import type { ApplicationClient, ImageAttachment, TranslationSettingsView, TranslationTranslateRequest } from "../contracts";
+import type { ApplicationClient, ImageAttachment, ProjectInfo, SessionInfo, TranslationSettingsView, TranslationTranslateRequest } from "../contracts";
 import { HTTPApplicationClient, normalizeRemoteEndpoint } from "../http-client";
 import { readRemoteConnections, writeRemoteConnections, type RemoteConnection, type RemoteConnections } from "../remote-connections";
 import {
@@ -52,6 +52,9 @@ export interface PiWorkbenchProps {
 
 const readOnlyHint = "此会话由其他进程持有，当前仅查看已保存的消息";
 const emptyEntryIds: string[] = [];
+const emptyProjects: ProjectInfo[] = [];
+const emptySessions: SessionInfo[] = [];
+const emptyRunningSessionIds: string[] = [];
 const TerminalPanel = lazy(() => import("./TerminalPanel").then((module) => ({ default: module.TerminalPanel })));
 
 const unavailableClient: ApplicationClient = {
@@ -202,7 +205,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
-  const sessions = controller.snapshot?.sessions ?? [];
+  const sessions = controller.snapshot?.sessions ?? emptySessions;
+  const projects = controller.snapshot?.projects ?? emptyProjects;
+  const runningSessionIds = controller.snapshot?.runningSessionIds ?? emptyRunningSessionIds;
   const title = useMemo(
     () => activeTitle(controller.activeSessionId, sessions),
     [controller.activeSessionId, sessions],
@@ -230,6 +235,21 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const listFiles = useCallback((path: string) => client.listFiles(path), [client]);
   const previewFile = useCallback((path: string) => client.previewFile(path), [client]);
   const downloadFile = useCallback((path: string) => client.downloadFile(path), [client]);
+  const deleteFile = useCallback((path: string) => client.deleteFile(path), [client]);
+  const inspectUploadTargets = useCallback(
+    (directory: string, fileNames: string[]) => client.inspectUploadTargets(directory, fileNames),
+    [client],
+  );
+  const uploadFiles = useCallback(
+    (directory: string, files: File[], strategy: Parameters<ApplicationClient["uploadFiles"]>[2]) => client.uploadFiles(directory, files, strategy),
+    [client],
+  );
+  const onFilesUploaded = useCallback(() => setFileRefreshKey((value) => value + 1), []);
+  const isSessionReadOnly = useCallback((id: string) => controller.data.isSessionReadOnly(id), [controller.data]);
+  const sessionHref = useMemo(
+    () => (navigation ? (id: string) => navigation.href(id, client.endpoint) : undefined),
+    [navigation, client.endpoint],
+  );
   const localImageLoader = useMemo(() => {
     const resolved = new Map<string, string>();
     const inflight = new Map<string, Promise<string | null>>();
@@ -285,9 +305,38 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     setSidePanel((current) => current?.kind === "terminal" ? null : current);
   }, [controller.activeSessionId, readOnly]);
 
-  const closeMobileSidebar = () => {
+  const closeMobileSidebar = useCallback(() => {
     if (mobile || window.innerWidth < 800) setSidebarOpen(false);
-  };
+  }, [mobile]);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+  const openProjectPicker = useCallback(() => setProjectPickerOpen(true), []);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const previewPathRef = useRef(previewPath);
+  previewPathRef.current = previewPath;
+  const onMentionFile = useCallback((value: string) => {
+    composerRef.current?.insertText(value, { focus: false });
+  }, []);
+  const onSidebarPreviewFile = useCallback((path: string) => {
+    openFile(path);
+    closeMobileSidebar();
+  }, [openFile, closeMobileSidebar]);
+  const onSidebarFileDeleted = useCallback((path: string) => {
+    const normalizedDeleted = path.replace(/\\/g, "/").replace(/\/+$/, "");
+    const normalizedPreview = previewPathRef.current.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normalizedPreview === normalizedDeleted || normalizedPreview.startsWith(`${normalizedDeleted}/`)) {
+      setSidePanel(null);
+    }
+    composerRef.current?.removeWorkspaceFile(path);
+    setFileRefreshKey((value) => value + 1);
+  }, []);
+  const onSidebarNewSession = useCallback((cwd?: string) => {
+    navigationActions.current.beginNewSession(cwd);
+    closeMobileSidebar();
+  }, [closeMobileSidebar]);
+  const onSidebarSelectSession = useCallback((sessionId: string) => {
+    void navigationActions.current.selectSession(sessionId);
+    closeMobileSidebar();
+  }, [closeMobileSidebar]);
 
   const useLocal = () => {
     if (!props.localAvailable || !props.localClient) return;
@@ -437,6 +486,17 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         await controller.send(text, behavior, images, onSessionCreated);
     }
   }, [controller]);
+  const composerAgents = useMemo(() => ({
+    backend: controller.backend,
+    backends: controller.backends,
+    loading: controller.backendLoading,
+    onSelect: controller.activeSessionId ? undefined : controller.chooseBackend,
+  }), [controller.backend, controller.backends, controller.backendLoading, controller.activeSessionId, controller.chooseBackend]);
+  const onComposerSend = useCallback(
+    (text: string, behavior?: SendBehavior, images?: ImageAttachment[]) =>
+      send(text, behavior, images, (sessionId) => drafts.move(draftKey, composerDraftKey(sessionId, ""))),
+    [send, drafts, draftKey],
+  );
 
   const settings = (
     <SettingsDrawer
@@ -540,10 +600,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       <Sidebar
         open={sidebarOpen}
         section={sidebarSection}
-        projects={controller.snapshot?.projects ?? []}
+        projects={projects}
         sessions={sessions}
         backends={controller.backends}
-        runningSessionIds={controller.snapshot?.runningSessionIds ?? []}
+        runningSessionIds={runningSessionIds}
         unreadSessionIds={controller.data.unreadSessionIds}
         directory={controller.directory}
         watchDirectory={controller.watchDirectory}
@@ -551,45 +611,26 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         hasMoreProjects={controller.hasMoreProjects}
         loadProjects={controller.loadProjects}
         activeSessionId={controller.activeSessionId}
-        isSessionReadOnly={(id) => controller.data.isSessionReadOnly(id)}
-        sessionHref={navigation ? (id) => navigation.href(id, client.endpoint) : undefined}
+        isSessionReadOnly={isSessionReadOnly}
+        sessionHref={sessionHref}
         activePreviewPath={previewPath}
         workingDirectory={controller.workingDirectory}
         fileRefreshKey={fileRefreshKey}
         listFiles={listFiles}
         downloadFile={downloadFile}
-        deleteFile={(path) => client.deleteFile(path)}
-        onMentionFile={(value) => {
-          composerRef.current?.insertText(value, { focus: false });
-        }}
-        onPreviewFile={(path) => {
-          openFile(path);
-          closeMobileSidebar();
-        }}
-        onFileDeleted={(path) => {
-          const normalizedDeleted = path.replace(/\\/g, "/").replace(/\/+$/, "");
-          const normalizedPreview = previewPath.replace(/\\/g, "/").replace(/\/+$/, "");
-          if (normalizedPreview === normalizedDeleted || normalizedPreview.startsWith(`${normalizedDeleted}/`)) {
-            setSidePanel(null);
-          }
-          composerRef.current?.removeWorkspaceFile(path);
-          setFileRefreshKey((value) => value + 1);
-        }}
+        deleteFile={deleteFile}
+        onMentionFile={onMentionFile}
+        onPreviewFile={onSidebarPreviewFile}
+        onFileDeleted={onSidebarFileDeleted}
         onSectionChange={setSidebarSection}
-        onClose={() => setSidebarOpen(false)}
-        onAddProject={() => setProjectPickerOpen(true)}
+        onClose={closeSidebar}
+        onAddProject={openProjectPicker}
         onRemoveProject={controller.removeProject}
-        onNewSession={(cwd) => {
-          controller.beginNewSession(cwd);
-          closeMobileSidebar();
-        }}
-        onSelect={(sessionId) => {
-          void controller.selectSession(sessionId);
-          closeMobileSidebar();
-        }}
+        onNewSession={onSidebarNewSession}
+        onSelect={onSidebarSelectSession}
         onRename={controller.renameSession}
         onDelete={controller.deleteSession}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={openSettings}
       />
       {sidebarOpen && (
         <div
@@ -667,8 +708,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               centered={empty}
               active={controller.activeSessionId !== null}
               mobile={mobile}
-              agents={{ backend: controller.backend, backends: controller.backends, loading: controller.backendLoading,
-                onSelect: controller.activeSessionId ? undefined : controller.chooseBackend }}
+              agents={composerAgents}
               models={controller.models}
               model={controller.selectedModel}
               thinkingLevel={controller.thinkingLevel}
@@ -680,19 +720,19 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               canSteer={!controller.backend || Boolean(controller.runtimeState?.backendCapabilities?.steer)}
               streamingInputBehavior={streamingInputBehavior}
               sessions={sessions}
-              projects={controller.snapshot?.projects ?? []}
+              projects={projects}
               workingDirectory={controller.workingDirectory}
               toolPreset={controller.toolPreset}
               slashCommands={controller.slashCommands}
-              onSend={(text, behavior, images) => send(text, behavior, images, (sessionId) => drafts.move(draftKey, composerDraftKey(sessionId, "")))}
+              onSend={onComposerSend}
               onAbort={controller.abort}
               onModelChange={controller.setModel}
               onThinkingLevelChange={controller.setThinkingLevel}
               onProjectChange={controller.setWorkingDirectory}
-              onInspectUploadTargets={(directory, fileNames) => client.inspectUploadTargets(directory, fileNames)}
-              onUploadFiles={(directory, files, strategy) => client.uploadFiles(directory, files, strategy)}
+              onInspectUploadTargets={inspectUploadTargets}
+              onUploadFiles={uploadFiles}
               onPreviewFile={openFile}
-              onFilesUploaded={() => setFileRefreshKey((value) => value + 1)}
+              onFilesUploaded={onFilesUploaded}
             />
           ))}
           {!controller.error && !controller.busy && controller.runtimeState?.stopReason === "cancelled" && (

@@ -34,6 +34,7 @@ export class ResourceCache {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly pins = new Map<string, number>();
   private bytes = 0;
+  private lastTouchedKey = "";
   readonly budget: number;
 
   constructor(budget = 48 * 1024 * 1024) { this.budget = budget; }
@@ -45,7 +46,7 @@ export class ResourceCache {
   peek<T>(key: string): T | undefined {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    this.touch(key, entry);
+    if (!this.pins.has(key)) this.touch(key, entry);
     return entry.value as T | undefined;
   }
 
@@ -106,6 +107,7 @@ export class ResourceCache {
       entry.revision++;
       this.bytes -= entry.bytes;
       this.entries.delete(key);
+      if (this.lastTouchedKey === key) this.lastTouchedKey = "";
     }
   }
 
@@ -144,7 +146,9 @@ export class ResourceCache {
         continue;
       }
       // Preserve the entry object for other waiters of this same flight.
-      const size = retainedBytes(value) + 128 + key.length * 2;
+      const size = result.unchanged && captured.value !== undefined
+        ? captured.bytes
+        : retainedBytes(value) + 128 + key.length * 2;
       this.bytes += size - captured.bytes;
       Object.assign(captured, { value, token: result.token, cursor: result.cursor, dirty: false, checkedAt: Date.now(), bytes: size });
       this.touch(key, captured);
@@ -155,8 +159,10 @@ export class ResourceCache {
   }
 
   private touch(key: string, entry: CacheEntry): void {
+    if (this.lastTouchedKey === key && this.entries.get(key) === entry) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
+    this.lastTouchedKey = key;
   }
 
   private evict(): void {
@@ -165,6 +171,7 @@ export class ResourceCache {
       if (this.pins.has(key) || entry.flight) continue;
       entry.revision++;
       this.entries.delete(key);
+      if (this.lastTouchedKey === key) this.lastTouchedKey = "";
       this.bytes -= entry.bytes;
     }
   }

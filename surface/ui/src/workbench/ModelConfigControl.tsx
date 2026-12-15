@@ -1,5 +1,6 @@
 import {
   type KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -61,7 +62,7 @@ function channelLabel(model: ModelListItem): string {
   return model.providerName?.trim() || model.provider;
 }
 
-export function ModelConfigControl(props: ModelConfigControlProps) {
+export const ModelConfigControl = memo(function ModelConfigControl(props: ModelConfigControlProps) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<ConfigPage>("root");
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -368,4 +369,4 @@ export function ModelConfigControl(props: ModelConfigControlProps) {
       </AnchoredPopover>
     </>
   );
-}
+});
