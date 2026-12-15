@@ -121,12 +121,106 @@ const PROJECTS: ProjectInfo[] = [
 ];
 
 function entryTextPreview(message: AgentMessage): string {
-  if (typeof message.content === "string") return message.content.slice(0, 120);
+  if (typeof message.content === "string") return message.content.slice(0, 160);
   if (Array.isArray(message.content)) {
     const firstText = message.content.find((block) => block.type === "text" && typeof block.text === "string");
-    if (firstText?.text) return firstText.text.slice(0, 120);
+    if (firstText?.text) return firstText.text.slice(0, 160);
   }
   return message.role ?? "entry";
+}
+
+const RULER_QA_CORPUS: { ask: string; answer: string }[] = [
+  {
+    ask: "先梳理一下当前 PPTX 转换引擎从 TS 迁移到 Rust 后的测试覆盖缺口。",
+    answer: "盘点了现有 27 个转换基准场景：文本段落、表格边框和主题色映射均已覆盖，主要缺口集中在嵌套分组图形的 XML 命名空间继承、SmartArt 回退路径以及 16 并发下的峰值内存断言。",
+  },
+  {
+    ask: "为什么嵌套图形在并发导出时会偶发丢掉 r:embed 引用？",
+    answer: "定位到 `oxml/slide_writer.rs` 在复用线程局部 XML buffer 时只清空了字节缓冲，没有重置自定义前缀表，导致第二张幻灯片误认为 `xmlns:r` 已在根节点声明。每次写入前重置 namespace stack 即可根治。",
+  },
+  {
+    ask: "修一下，顺便补一组回归用例。",
+    answer: "已在 `slide_writer.rs` 抽离独立的 `NamespaceScope::reset()`，并新增 6 组跨页图文混排回归测试，连续跑 200 次并发转换不再复现引用丢失。",
+  },
+  {
+    ask: "跑一下 1 并发和 16 并发的压测对比看看？",
+    answer: "12 页新能源汽车样稿实测：1 并发整批耗时从 TS 的 4.72 秒降至 Rust 的 1.34 秒，峰值 RSS 从 171 MiB 降至 27 MiB；16 并发整批耗时 0.29 秒（TS 为 1.55 秒），吞吐提升约 5.3 倍。",
+  },
+  {
+    ask: "16 并发的时候 RSS 到 424 MiB，主要花在哪了？",
+    answer: "采样火焰图显示 78% 的堆内存来自每个 worker 各自解压整份原始メディア ZIP 包。如果把只读 ZIP 索引改成 `Arc<MappedArchive>` 跨线程共享，16 并发峰值 RSS 可以压到 110 MiB 以内。",
+  },
+  {
+    ask: "好，改成共享只读索引试试。",
+    answer: "已完成 `MappedArchive` 改造并验证线程安全性：16 并发峰值 RSS 从 424 MiB 降到 96 MiB，整批耗时进一步缩短到 0.25 秒，所有字节级快照哈希完全一致。",
+  },
+  {
+    ask: "回到最开始的目的，当前的测试框架是否有利于后续 Rust 的导入、导出重写？",
+    answer: "是的。针对后续 Rust 的导入、导出重写，当前框架已经能提供实际的回归保护。六个已发现的主缺陷，也已经沉淀成 Rust 可以复用的转换测试。但 TS 单元测试里的内部 mock 断言不需要硬搬，保留端到端原件金标比对更有长期价值。",
+  },
+  {
+    ask: "继续，看看表格合并单元格跨行拆分时还有没有边界问题。",
+    answer: "检查了 `vMerge` 与 `gridSpan` 同时出现的复杂财务表：当被合并的末行高度为自适应时，行高累加漏算了纵向内边距 `marT + marB`，导致转换后底部文字紧贴边线。已按 OpenXML 规范补齐内边距折算。",
+  },
+  {
+    ask: "字体回退链路在 Linux 无头容器里表现正常吗？",
+    answer: "在不含微软雅黑的最小化 Alpine 容器里验证通过：`fontdb` 会按语言标签自动回退到 Noto Sans CJK SC，字宽度量误差控制在 1.4% 以内，没有出现意外折行或文本框溢出。",
+  },
+  {
+    ask: "那渐进式流式导航索引在超长会话下会不会一次性拉太多消息正文？",
+    answer: "不会。导航刻度走 `runs?metadataOnly=true` 只读轻量索引，服务端直接从内存 `ReadIndex` 返回每轮提问与最终回答的 160 字摘要，完全不触发 JSONL 正文反序列化；只有真正点击某个远端刻度跳转时才按需加载对应那一页正文。",
+  },
+  {
+    ask: "检查一下增量追加新轮次时，上一轮刚生成的助手摘要能不能自动刷新到导航里。",
+    answer: "核对了 `ReadRuns` 的 `AfterID` 游标边界：只要某轮的 `span.end > after + 1`，服务端就会重新发出该轮完整的 `HistoryRun` 元数据，前端 `byID` Map 会用最新的 `result.preview` 原地更新对应锚点。",
+  },
+  {
+    ask: "整理一下这一阶段的提交检查清单，跑完所有测试。",
+    answer: "命名空间缺陷、只读归档共享、表格内边距与长会话导航索引均已验证，112 项核心单测与 27 个端到端转换场景全部通过（含 `-race`），工作区干净。",
+  },
+];
+
+function buildMultiTurnSession(prefix: string, turnCount: number, baseIsoMs: number): MockTurnDef[] {
+  const turns: MockTurnDef[] = [];
+  let parentId: string | null = null;
+  for (let i = 0; i < turnCount; i++) {
+    const sample = RULER_QA_CORPUS[i % RULER_QA_CORPUS.length]!;
+    const cycle = Math.floor(i / RULER_QA_CORPUS.length);
+    const suffix = cycle > 0 ? `（阶段 ${cycle + 1} · 验证项 ${String((i % RULER_QA_CORPUS.length) + 1)}）` : "";
+    const userId = `${prefix}-u-${i + 1}`;
+    const assistantId = `${prefix}-a-${i + 1}`;
+    const tUser = new Date(baseIsoMs + i * 90_000).toISOString();
+    const tAssistant = new Date(baseIsoMs + i * 90_000 + 28_000).toISOString();
+
+    const userEntry = makeEntry(userId, parentId, tUser, {
+      role: "user",
+      content: `${sample.ask}${suffix}`,
+      timestamp: Date.parse(tUser),
+    });
+    const assistantEntry = makeEntry(assistantId, userId, tAssistant, {
+      role: "assistant",
+      timestamp: Date.parse(tAssistant),
+      content: [
+        {
+          type: "thinking",
+          thinking: `检查第 ${i + 1} 轮相关模块状态与回归断言，确认边界条件与性能指标。`,
+        },
+        {
+          type: "text",
+          text: `${sample.answer}\n\n本轮复核指标：构造耗时 ${(0.24 + (i % 7) * 0.03).toFixed(2)}s，内存基线平稳，所有断言与快照比对一致。`,
+        },
+      ],
+      stopReason: "stop",
+    });
+    parentId = assistantId;
+    turns.push({
+      id: userId,
+      entries: [userEntry, assistantEntry],
+      resultEntryId: assistantId,
+      stopReason: "stop",
+    });
+  }
+  return turns;
 }
 
 function makeEntry(
@@ -847,6 +941,46 @@ function buildMockSessions(): Map<string, MockSessionData> {
     turns: [{ id: "qa-e1", entries: qaTurn1, resultEntryId: "qa-e2", stopReason: "stop" }],
   });
 
+  const ruler36Turns = buildMultiTurnSession("r36", 36, Date.parse("2026-11-21T07:00:00Z"));
+  sessions.set("mock-ruler-36", {
+    info: {
+      id: "mock-ruler-36",
+      path: `${p1}/.pi/sessions/mock-ruler-36.jsonl`,
+      cwd: p1,
+      projectRoot: p1,
+      name: "梳理测试策略与业务价值（36 轮）",
+      created: "2026-11-21T07:00:00Z",
+      modified: "2026-11-21T08:15:00Z",
+      messageCount: ruler36Turns.length * 2,
+      firstMessage: RULER_QA_CORPUS[0]!.ask,
+    },
+    generation: "gen-ruler-36",
+    model: { provider: "openai", modelId: "gpt-5.4", name: "GPT-5.4" },
+    thinkingLevel: "high",
+    contextUsage: { percent: 46, contextWindow: 200000, tokens: 92400 },
+    turns: ruler36Turns,
+  });
+
+  const ruler108Turns = buildMultiTurnSession("r108", 108, Date.parse("2026-11-21T08:30:00Z"));
+  sessions.set("mock-ruler-108", {
+    info: {
+      id: "mock-ruler-108",
+      path: `${p1}/.pi/sessions/mock-ruler-108.jsonl`,
+      cwd: p1,
+      projectRoot: p1,
+      name: "超长架构演进与压测排查（108 轮）",
+      created: "2026-11-21T08:30:00Z",
+      modified: "2026-11-21T11:20:00Z",
+      messageCount: ruler108Turns.length * 2,
+      firstMessage: RULER_QA_CORPUS[0]!.ask,
+    },
+    generation: "gen-ruler-108",
+    model: { provider: "anthropic", modelId: "claude-opus-4-6", name: "Claude Opus 4.6" },
+    thinkingLevel: "high",
+    contextUsage: { percent: 78, contextWindow: 200000, tokens: 156800 },
+    turns: ruler108Turns,
+  });
+
   return sessions;
 }
 
@@ -894,7 +1028,13 @@ const MOCK_PREVIEW_CONTENT: Record<string, { language: string; content: string }
   "README.md": {
     language: "markdown",
     content:
-      "# pi-go\n\nGo 编写的编程 Agent 运行时，桌面、Web 与移动端共用一套工作台体验。\n\n## 核心原则\n\n- 圆润、宽松、低视觉噪音\n- 工具过程默认折叠，异常清晰可见\n- 核心状态由 Go 统一持有\n",
+      "# pi-go\n\nGo 编写的编程 Agent 运行时，桌面、Web 与移动端共用一套工作台体验。\n\n" +
+      "## 核心原则\n\n- 圆润、宽松、低视觉噪音\n- 工具过程默认折叠，异常清晰可见\n- 核心状态由 Go 统一持有\n\n" +
+      "## 架构分层\n\n### Runtime 与 AgentSession\n\n统一持有重试、压缩、动态配置与有序持久化，不依赖具体传输编码。\n\n" +
+      "### SessionManager 与 ReadIndex\n\n维护分支树、上下文截断以及轻量元数据分页游标，支持超长会话零正文开销生成侧边刻度摘要。\n\n" +
+      "### Surface 工作台\n\nWeb、桌面与移动端共享同一套组件原语，桌面端左侧刻度尺与移动端右侧手势刻度尺复用统一导航契约。\n\n" +
+      "## 日常开发与验收\n\n### 本地热重载\n\n使用 `make dev SURFACE=web` 启动开发面板，配合 `?mock=1` 快速预览多轮会话与极端边界。\n\n" +
+      "### 自动化测试\n\n每次改动同步覆盖类型检查、单测与端到端契约回归。\n",
   },
   "styles.css": {
     language: "css",

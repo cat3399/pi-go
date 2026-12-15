@@ -35,7 +35,7 @@ export interface HistoryWindow {
 export interface NavigationIndex {
   version: SessionVersion;
   leafId: string;
-  items: { id: string; label: string; position: number; runId: string }[];
+  items: { id: string; label: string; summary?: string; position: number; runId: string }[];
 }
 
 export interface RunDetailWindow {
@@ -1096,7 +1096,16 @@ export class ApplicationDataStore {
       do {
         const page = await this.runs(id, { metadataOnly: true, limit: 256,
           ...(cursor ? { cursor } : { at: head, direction: "newer", leafId, ...(afterId ? { afterId } : {}) }) });
-        items.push(...page.runs.flatMap((run) => run.anchors.map((node) => ({ id: node.id, label: node.preview, position: node.position ?? 0, runId: run.id }))));
+        items.push(...page.runs.flatMap((run) => {
+          const summary = run.result?.preview?.trim() || undefined;
+          return run.anchors.map((node) => ({
+            id: node.id,
+            label: node.preview,
+            ...(summary && run.result?.id !== node.id ? { summary } : {}),
+            position: node.position ?? 0,
+            runId: run.id,
+          }));
+        }));
         connected = page.connected;
         cursor = page.newer;
         if (lifecycle !== this.lifecycle) return { items: [], connected: false };

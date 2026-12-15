@@ -488,6 +488,13 @@ test("full navigation is metadata-only, appends only its tail, and distant jumps
   assert.equal(client.calls.filter((call) => call.kind === "runs" && !call.query.metadataOnly).length, bodyReads + 1);
   assert.equal(client.calls.filter((call) => call.kind === "runs" && !call.query.metadataOnly).at(-1).query.aroundId, "n21");
   assert.equal(store.navigation("one").items.length, 3001, "paging never renumbers the full navigation index");
+  assert.equal(store.navigation("one").items[0].summary, "entry 4", "navigation items include the assistant result preview");
+  assert.equal(store.navigation("one").items[3000].summary, "entry 12004", "appended tail run includes its result summary");
+  client.setLog(12005); await store.loadSession("one", true);
+  await until(() => store.navigation("one")?.items.length === 3002);
+  assert.equal(store.navigation("one").items[3001].summary, undefined, "unanswered user turn omits summary until a result arrives");
+  client.setLog(12008); await store.loadSession("one", true);
+  await until(() => store.navigation("one")?.items[3001]?.summary === "entry 12008");
   store.stop();
 });
 

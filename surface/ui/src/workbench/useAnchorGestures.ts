@@ -14,15 +14,19 @@ interface AnchorGesture {
   startY: number;
   lastY: number;
   engaged: boolean;
+  detached: boolean;
   hasSelection: boolean;
   insideHitRegion: boolean;
   index: number;
   trackMetrics: AnchorTrackMetrics | null;
   stageTop: number;
   stageBottom: number;
+  stageRight: number;
 }
 
 const MOBILE_EDGE_SIZE = 44;
+const MOBILE_DETACH_DISTANCE = 176;
+const MOBILE_REATTACH_DISTANCE = 156;
 const TOUCH_SLOP = 8;
 const ANCHOR_PREVIEW_DWELL_MS = 160;
 
@@ -105,6 +109,7 @@ export function useAnchorGestures({ navigatorRef, mobile, enabled, itemCount, ac
       const gesture = gestureRef.current;
       if (
         !gesture?.engaged
+        || gesture.detached
         || !gesture.hasSelection
         || !gesture.insideHitRegion
         || gesture.index !== index
@@ -133,12 +138,14 @@ export function useAnchorGestures({ navigatorRef, mobile, enabled, itemCount, ac
       startY: event.clientY,
       lastY: event.clientY,
       engaged: false,
+      detached: false,
       hasSelection: false,
       insideHitRegion: false,
       index: activeIndex,
       trackMetrics: null,
       stageTop: bounds.top,
       stageBottom: bounds.bottom,
+      stageRight: bounds.right,
     };
   };
 
@@ -163,6 +170,21 @@ export function useAnchorGestures({ navigatorRef, mobile, enabled, itemCount, ac
       setOpen(true);
     }
     event.preventDefault();
+    const distanceFromRight = gesture.stageRight - event.clientX;
+    const nextDetached = gesture.detached
+      ? distanceFromRight > MOBILE_REATTACH_DISTANCE
+      : distanceFromRight > MOBILE_DETACH_DISTANCE;
+    if (nextDetached !== gesture.detached) {
+      gesture.detached = nextDetached;
+      if (nextDetached) {
+        gesture.insideHitRegion = false;
+        navigatorRef.current?.setGestureIndex(null);
+        hideAnchorPreview();
+        return;
+      }
+    }
+    if (gesture.detached) return;
+
     const index = anchorIndexAtY(event.clientY, gesture);
     if (index === null) {
       gesture.insideHitRegion = false;
@@ -191,12 +213,13 @@ export function useAnchorGestures({ navigatorRef, mobile, enabled, itemCount, ac
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const releasedIndex = anchorIndexAtY(event.clientY, gesture);
+    const wasDetached = gesture.detached;
+    const releasedIndex = wasDetached ? null : anchorIndexAtY(event.clientY, gesture);
     if (releasedIndex !== null) {
       gesture.hasSelection = true;
       gesture.index = releasedIndex;
     }
-    const selected = gesture.hasSelection ? gesture.index : null;
+    const selected = !wasDetached && gesture.hasSelection ? gesture.index : null;
     gestureRef.current = null;
     navigatorRef.current?.setGestureIndex(null);
     hideAnchorPreview();
