@@ -15,8 +15,8 @@ import (
 // TurnRef identifies a locally observed turn. Supplementary data is optional:
 // a missing or ambiguous match cannot change the ACP conversation.
 type TurnRef struct {
-	InputHash, TextHash, Model string
-	Started, Ended             time.Time
+	InputHash, Model string
+	Started, Ended   time.Time
 }
 
 func (t TurnRef) matches(text string, start time.Time, precision time.Duration) bool {
@@ -25,8 +25,7 @@ func (t TurnRef) matches(text string, start time.Time, precision time.Duration) 
 		return false
 	}
 	hash := sha256.Sum256([]byte(text))
-	got := hex.EncodeToString(hash[:])
-	return t.InputHash == got || (t.TextHash != "" && t.TextHash == got)
+	return t.InputHash == hex.EncodeToString(hash[:])
 }
 
 type SearchRef struct {
@@ -79,9 +78,10 @@ func HashNormalizedUserText(text string) string {
 // Readers are bound to a specific Agent session and executable at open time.
 // There is no client-supplied file path or query in a lookup.
 type LocalSession struct {
-	SearchOutput func(context.Context, SearchRef) string
-	Measure      func(context.Context, TurnRef, uint64) Measurement
-	Compactions  func(context.Context) []CompactionRecord
+	SearchOutput  func(context.Context, SearchRef) string
+	LatestRequest func(context.Context) *RequestTiming
+	Measure       func(context.Context, TurnRef, uint64) Measurement
+	Compactions   func(context.Context) []CompactionRecord
 }
 
 func (a Adapter) LocalSession(p Program, cwd, id string) LocalSession {

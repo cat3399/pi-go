@@ -12,9 +12,8 @@ import { AnchoredPopover } from "./AnchoredPopover";
 
 interface ContextUsageIndicatorProps {
   usage: ContextUsage | null;
-  latestUsage: TokenUsageInfo | null;
-  latestTokensPerSecond: number | null;
   sessionStats: SessionStatsInfo | null;
+  onOpen?: () => void;
 }
 
 function formatTokens(value: number): string {
@@ -57,9 +56,8 @@ function DetailRows(props: { rows: Array<[string, string]> }) {
 
 export const ContextUsageIndicator = memo(function ContextUsageIndicator({
   usage,
-  latestUsage: messageUsage,
-  latestTokensPerSecond: messageSpeed,
   sessionStats,
+  onOpen,
 }: ContextUsageIndicatorProps) {
   const rawPercent = usage?.percent;
   const percent = typeof rawPercent === "number" && Number.isFinite(rawPercent)
@@ -83,11 +81,13 @@ export const ContextUsageIndicator = memo(function ContextUsageIndicator({
     clearOpenTimer();
     if (immediate) {
       setOpen(true);
+      onOpen?.();
       return;
     }
     openTimerRef.current = window.setTimeout(() => {
       openTimerRef.current = null;
       setOpen(true);
+      onOpen?.();
     }, 140);
   };
 
@@ -101,7 +101,7 @@ export const ContextUsageIndicator = memo(function ContextUsageIndicator({
   const contextDetail = usage?.contextWindow
     ? `${usage.tokens === null ? "—" : formatTokens(usage.tokens)} / ${formatTokens(usage.contextWindow)} · ${typeof rawPercent === "number" ? `${rawPercent.toFixed(1)}%` : "未知"}`
     : "尚无数据";
-  const { latestUsage, latestTokensPerSecond, total } = reportedUsage(sessionStats, messageUsage, messageSpeed);
+  const { latestUsage, latestTokensPerSecond, total } = reportedUsage(sessionStats);
   const latestRows: Array<[string, string]> = [
     ["输入", latestUsage ? formatTokens(promptTokens(latestUsage)) : "—"],
     ["缓存", latestUsage ? cacheRate(latestUsage) : "—"],

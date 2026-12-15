@@ -18,7 +18,7 @@ func emptyToolData(data json.RawMessage) bool {
 }
 
 func (r backendReceipt) ref() acp.TurnRef {
-	return acp.TurnRef{InputHash: r.InputHash, TextHash: r.TextHash, Started: r.Started, Ended: r.Ended, Model: r.Model}
+	return acp.TurnRef{InputHash: r.InputHash, Started: r.Started, Ended: r.Ended, Model: r.Model}
 }
 
 // Keep only references in the volatile projection. Wait until the prompt

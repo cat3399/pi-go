@@ -592,6 +592,11 @@ export interface SessionStatsInfo {
   cost: number | null;
   costCurrency?: string;
   usageCoverage?: { reported: number; turns: number };
+  latestRequest?: {
+    usage: TokenUsageInfo | null;
+    generationSeconds: number | null;
+    tokensPerSecond: number | null;
+  } | null;
   latestTurn?: {
     usage: TokenUsageInfo | null;
     tokensPerSecond: number | null;

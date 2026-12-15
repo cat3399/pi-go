@@ -39,3 +39,23 @@ func TestStatsWireSeparatesRequestUsageFromTurnAggregate(t *testing.T) {
 		t.Fatal("unknown usage must be null, not the turn aggregate", result)
 	}
 }
+
+func TestStatsWireEncodesUnifiedLatestRequest(t *testing.T) {
+	gen := 500 * time.Millisecond
+	tps := 100.0
+	result := statsWire(application.GetSessionStatsResult{
+		LatestRequest: &application.LatestRequestStats{
+			Usage:           &agent.SessionTokenTotals{Input: 100, Output: 50, CacheRead: 400, Total: 550},
+			Generation:      &gen,
+			TokensPerSecond: &tps,
+		},
+	})
+	lr := result["latestRequest"].(map[string]any)
+	u := lr["usage"].(map[string]uint64)
+	if u["input"] != 100 || u["output"] != 50 || u["cacheRead"] != 400 || u["totalTokens"] != 550 {
+		t.Fatalf("unexpected latestRequest usage: %+v", lr)
+	}
+	if lr["generationSeconds"] != 0.5 || *(lr["tokensPerSecond"].(*float64)) != 100.0 {
+		t.Fatalf("unexpected latestRequest timing: %+v", lr)
+	}
+}
