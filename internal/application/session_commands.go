@@ -321,6 +321,9 @@ func (s *ApplicationSession) dispatchGetSessionStats() (CommandResult, error) {
 		return nil, err
 	}
 	result := GetSessionStatsResult{Stats: stats}
+	if latest := session.LatestUsage(); latest != nil {
+		result.LatestRequest = latestRequestFromUsage(latest.Usage)
+	}
 	if name, ok := session.SessionName(); ok {
 		result.SessionName = stringPointer(name)
 	}

@@ -79,6 +79,19 @@ func (s *AgentSession) GetUserMessagesForForking() []UserMessageForForking {
 	return result
 }
 
+// LatestUsage returns the latest successful, nonzero assistant usage on the
+// active branch, independent of compaction and history paging.
+func (s *AgentSession) LatestUsage() *session.AssistantUsage {
+	if s == nil || s.sessionManager == nil {
+		return nil
+	}
+	snapshot, err := s.sessionManager.ReadSnapshot(session.SnapshotOptions{})
+	if err != nil {
+		return nil
+	}
+	return snapshot.LatestUsage
+}
+
 // GetSessionStats aggregates usage over the complete append-only entry log.
 // It returns an error only when fixed-width Go accounting cannot represent a
 // total that JavaScript's number arithmetic would otherwise make imprecise.

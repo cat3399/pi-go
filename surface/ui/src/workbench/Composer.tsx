@@ -9,7 +9,6 @@ import type {
   SessionInfo,
   SessionStatsInfo,
   SlashCommandInfo,
-  TokenUsageInfo,
   UploadConflictStrategy,
   UploadResult,
   UploadTargetInspection,
@@ -48,9 +47,8 @@ interface ComposerProps {
   model: SelectedModel | null;
   thinkingLevel: string;
   contextUsage: ContextUsage | null;
-  latestUsage: TokenUsageInfo | null;
-  latestTokensPerSecond: number | null;
   sessionStats: SessionStatsInfo | null;
+  onRefreshStats?: () => void;
   busy: boolean;
   canSteer?: boolean;
   streamingInputBehavior: StreamingInputBehavior;
@@ -800,9 +798,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             {props.active && (
               <ContextUsageIndicator
                 usage={props.contextUsage}
-                latestUsage={props.latestUsage}
-                latestTokensPerSecond={props.latestTokensPerSecond}
                 sessionStats={props.sessionStats}
+                onOpen={props.onRefreshStats}
               />
             )}
             <ModelConfigControl

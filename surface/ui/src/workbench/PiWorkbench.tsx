@@ -212,12 +212,6 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     () => activeTitle(controller.activeSessionId, sessions),
     [controller.activeSessionId, sessions],
   );
-  const latestUsageInfo = controller.latestUsageInfo;
-  const latestUsage = latestUsageInfo?.usage ?? null;
-  const latestTokensPerSecond = latestUsageInfo?.responseKey
-    && latestUsageInfo.responseKey === controller.latestGenerationSpeed?.responseKey
-    ? controller.latestGenerationSpeed.tokensPerSecond
-    : null;
   const empty = controller.messages.length === 0 && !controller.hasStreaming;
   const externalForkLeaf = controller.backend
     ? (controller.runtimeState?.backendCapabilities?.fork ? (controller.sessionView?.leafId ?? null) : null)
@@ -713,9 +707,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               model={controller.selectedModel}
               thinkingLevel={controller.thinkingLevel}
               contextUsage={controller.runtimeState?.contextUsage ?? controller.sessionStats?.contextUsage ?? null}
-              latestUsage={controller.backend ? null : latestUsage}
-              latestTokensPerSecond={controller.backend ? null : latestTokensPerSecond}
               sessionStats={controller.sessionStats}
+              onRefreshStats={controller.refreshSessionStats}
               busy={controller.busy}
               canSteer={!controller.backend || Boolean(controller.runtimeState?.backendCapabilities?.steer)}
               streamingInputBehavior={streamingInputBehavior}

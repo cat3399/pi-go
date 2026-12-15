@@ -21,6 +21,7 @@ type UsageSpec struct {
 	CacheWrite   uint64
 	Reasoning    *uint64
 	CacheWrite1h *uint64
+	GenerationMs *uint64
 	// Cost may be omitted while parsing provider token accounting. The resulting
 	// Usage still carries pi's mandatory cost object, initialized to zero until
 	// the selected Model applies its rates.
@@ -44,6 +45,8 @@ type Usage struct {
 	hasReasoning    bool
 	cacheWrite1h    uint64
 	hasCacheWrite1h bool
+	generationMs    uint64
+	hasGenerationMs bool
 	cost            Cost
 }
 
@@ -92,6 +95,10 @@ func NewUsage(spec UsageSpec) (Usage, error) {
 		usage.cacheWrite1h = *spec.CacheWrite1h
 		usage.hasCacheWrite1h = true
 	}
+	if spec.GenerationMs != nil && *spec.GenerationMs > 0 {
+		usage.generationMs = *spec.GenerationMs
+		usage.hasGenerationMs = true
+	}
 	if spec.Cost != nil {
 		usage.cost = *spec.Cost
 	}
@@ -127,12 +134,14 @@ func (u Usage) CacheWrite1h() (uint64, bool) {
 	return u.cacheWrite1h, u.hasCacheWrite1h
 }
 
+func (u Usage) GenerationMs() (uint64, bool) {
+	return u.generationMs, u.hasGenerationMs
+}
+
 func (u Usage) Cost() Cost { return u.cost }
 
-// WithCost returns the same normalized token accounting with a calculated
-// model-bound cost. It is the terminal provider/session boundary: adapters
-// must not invent pricing while parsing wire events.
-func (u Usage) WithCost(cost Cost) (Usage, error) {
+func (u Usage) toSpec() UsageSpec {
+	cost := u.cost
 	spec := UsageSpec{Input: u.input, Output: u.output, CacheRead: u.cacheRead, CacheWrite: u.cacheWrite, Cost: &cost}
 	if u.hasReasoning {
 		value := u.reasoning
@@ -141,6 +150,30 @@ func (u Usage) WithCost(cost Cost) (Usage, error) {
 	if u.hasCacheWrite1h {
 		value := u.cacheWrite1h
 		spec.CacheWrite1h = &value
+	}
+	if u.hasGenerationMs {
+		value := u.generationMs
+		spec.GenerationMs = &value
+	}
+	return spec
+}
+
+// WithCost returns the same normalized token accounting with a calculated
+// model-bound cost. It is the terminal provider/session boundary: adapters
+// must not invent pricing while parsing wire events.
+func (u Usage) WithCost(cost Cost) (Usage, error) {
+	spec := u.toSpec()
+	spec.Cost = &cost
+	return NewUsage(spec)
+}
+
+// WithGenerationMs attaches positive streaming generation duration in milliseconds.
+func (u Usage) WithGenerationMs(ms uint64) (Usage, error) {
+	spec := u.toSpec()
+	if ms > 0 {
+		spec.GenerationMs = &ms
+	} else {
+		spec.GenerationMs = nil
 	}
 	return NewUsage(spec)
 }

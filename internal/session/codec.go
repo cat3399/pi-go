@@ -1780,9 +1780,19 @@ func decodeUsage(raw []byte) (llm.Usage, error) {
 		}
 		cacheWrite1h = &decoded
 	}
+	var generationMs *uint64
+	if value, exists := object["generationMs"]; exists {
+		decoded, err := decodeUint64(value)
+		if err != nil {
+			return llm.Usage{}, fmt.Errorf("invalid usage generationMs")
+		}
+		if decoded > 0 {
+			generationMs = &decoded
+		}
+	}
 	usage, err := llm.NewUsage(llm.UsageSpec{
 		Input: input, Output: output, CacheRead: cacheRead, CacheWrite: cacheWrite,
-		Reasoning: reasoning, CacheWrite1h: cacheWrite1h,
+		Reasoning: reasoning, CacheWrite1h: cacheWrite1h, GenerationMs: generationMs,
 	})
 	if err != nil {
 		return llm.Usage{}, err

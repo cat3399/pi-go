@@ -133,3 +133,35 @@ func TestNewUsageAcceptsEqualAndPresentZeroSubsets(t *testing.T) {
 func uint64Pointer(value uint64) *uint64 {
 	return &value
 }
+
+func TestUsageGenerationMsPreservedAcrossWithCost(t *testing.T) {
+	ms := uint64(1250)
+	u, err := llm.NewUsage(llm.UsageSpec{Input: 100, Output: 50, GenerationMs: &ms})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := u.GenerationMs(); !ok || got != 1250 {
+		t.Fatalf("GenerationMs = (%d, %v), want (1250, true)", got, ok)
+	}
+	priced, err := u.WithCost(llm.Cost{Total: 0.01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := priced.GenerationMs(); !ok || got != 1250 {
+		t.Fatalf("WithCost dropped GenerationMs: (%d, %v)", got, ok)
+	}
+	updated, err := priced.WithGenerationMs(2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := updated.GenerationMs(); !ok || got != 2000 {
+		t.Fatalf("WithGenerationMs = (%d, %v), want (2000, true)", got, ok)
+	}
+	zero, err := updated.WithGenerationMs(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := zero.GenerationMs(); ok {
+		t.Fatal("zero GenerationMs should be omitted")
+	}
+}
