@@ -503,6 +503,7 @@ func (l *AgentLoop) streamAssistant(ctx context.Context, invocation *agentLoopIn
 	}()
 	collector := &llm.StreamCollector{}
 	started := false
+	var firstOutputAt time.Time
 	for {
 		event, nextErr := stream.Next()
 		if errors.Is(nextErr, io.EOF) {
@@ -522,6 +523,9 @@ func (l *AgentLoop) streamAssistant(ctx context.Context, invocation *agentLoopIn
 		if err := collector.Accept(event); err != nil {
 			blocks, failureErr := agentLoopCollectorFailure(collector, err)
 			return l.emitProviderFailure(ctx, turn, current, request.Model(), "Provider stream failed", failureErr, blocks, started)
+		}
+		if firstOutputAt.IsZero() && hasEffectiveStreamOutput(event) {
+			firstOutputAt = time.Now()
 		}
 		if _, terminal := event.(llm.DoneEvent); terminal {
 			continue
@@ -559,6 +563,17 @@ func (l *AgentLoop) streamAssistant(ctx context.Context, invocation *agentLoopIn
 	if err != nil {
 		blocks, failureErr := agentLoopCollectorFailure(collector, err)
 		return l.emitProviderFailure(ctx, turn, current, request.Model(), "Provider stream failed", failureErr, blocks, started)
+	}
+	if !firstOutputAt.IsZero() && terminal.Usage().Output() > 0 {
+		if _, has := terminal.Usage().GenerationMs(); !has {
+			if ms := uint64(time.Since(firstOutputAt).Milliseconds()); ms > 0 {
+				if timedUsage, uErr := terminal.Usage().WithGenerationMs(ms); uErr == nil {
+					if timedTerminal, mErr := llm.WithAssistantUsage(terminal, timedUsage); mErr == nil {
+						terminal = timedTerminal
+					}
+				}
+			}
+		}
 	}
 	// Pi retains the provider-returned assistant provenance. A backend may
 	// report a resolved model identity that differs from the requested alias;
@@ -1096,4 +1111,17 @@ func cloneAgentLoopTurnUpdate(value *AgentLoopTurnUpdate) *AgentLoopTurnUpdate {
 		cloned.Stream = &stream
 	}
 	return cloned
+}
+
+func hasEffectiveStreamOutput(event llm.StreamEvent) bool {
+	switch e := event.(type) {
+	case llm.TextDeltaEvent:
+		return e.Delta() != ""
+	case llm.ThinkingDeltaEvent:
+		return e.Delta() != ""
+	case llm.ToolCallDeltaEvent:
+		return len(e.Delta()) > 0
+	default:
+		return false
+	}
 }

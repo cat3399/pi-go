@@ -643,6 +643,22 @@ func formatSessionStats(result application.GetSessionStatsResult) string {
 	if stats.SessionFile != nil && strings.TrimSpace(*stats.SessionFile) != "" {
 		lines = append(lines, "file: "+strings.TrimSpace(*stats.SessionFile))
 	}
+	if lr := result.LatestRequest; lr != nil {
+		parts := []string{}
+		if u := lr.Usage; u != nil {
+			prompt := u.Input + u.CacheRead + u.CacheWrite
+			parts = append(parts, fmt.Sprintf("%d input · %d output", prompt, u.Output))
+			if prompt > 0 && u.CacheRead > 0 {
+				parts = append(parts, fmt.Sprintf("%.1f%% cache", float64(u.CacheRead)/float64(prompt)*100))
+			}
+		}
+		if lr.TokensPerSecond != nil && *lr.TokensPerSecond > 0 {
+			parts = append(parts, fmt.Sprintf("%.1f token/s", *lr.TokensPerSecond))
+		}
+		if len(parts) > 0 {
+			lines = append(lines, "latest request: "+strings.Join(parts, " · "))
+		}
+	}
 	if stats.ContextUsage != nil {
 		context := "context: unknown"
 		if stats.ContextUsage.Tokens != nil {

@@ -118,7 +118,7 @@ func TestRequestUsageReconciliation(t *testing.T) {
 	}
 }
 
-func TestExternalStatsExcludeInFlightPromptFromSettledTurns(t *testing.T) {
+func TestExternalStatsLatestRequestWorksLiveWithoutReceipts(t *testing.T) {
 	s, _ := fixtureBackend(t)
 	ctx := t.Context()
 	st, err := s.NewSession(ctx, NewSessionOptions{Backend: "opencode", CWD: s.DefaultCWD()})
@@ -134,25 +134,11 @@ func TestExternalStatsExcludeInFlightPromptFromSettledTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	x := m.external
-	yes := true
 	x.mu.Lock()
-	x.view.history.counts.UserMessages = 2 // 1 settled turn + 1 in-flight prompt
-	x.view.history.receipts = []backendReceipt{{
-		Started:       time.Unix(1, 0),
-		Ended:         time.Unix(4, 0),
-		Usage:         llm.UsageSpec{Input: 5, CacheRead: 15, Output: 3},
-		UsageReported: &yes,
-	}}
-	x.view.measurement = nil
-	x.view.history.local.Measure = func(_ context.Context, _ acp.TurnRef, output uint64) acp.Measurement {
-		return acp.Measurement{
-			Generation: time.Second / 2,
-			Requests:   []acp.RequestTiming{{Output: output, Generation: time.Second / 2, Usage: &u}},
-		}
-	}
-	x.active = &externalRun{
-		view:    x.view,
-		prompts: []*externalPromptCall{{committed: true}},
+	x.view.history.counts.UserMessages = 1
+	x.view.history.receipts = nil // turn still running, no receipt yet
+	x.view.history.local.LatestRequest = func(_ context.Context) *acp.RequestTiming {
+		return &acp.RequestTiming{Output: 3, Generation: time.Second / 2, Usage: &u}
 	}
 	x.mu.Unlock()
 
@@ -160,14 +146,25 @@ func TestExternalStatsExcludeInFlightPromptFromSettledTurns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Stats.UserMessages != 2 {
-		t.Fatalf("expected raw UserMessages=2, got %d", result.Stats.UserMessages)
+	if result.LatestRequest == nil || result.LatestRequest.Usage == nil || result.LatestRequest.Usage.Input != 5 ||
+		result.LatestRequest.Usage.CacheRead != 15 || result.LatestRequest.Usage.Output != 3 ||
+		result.LatestRequest.TokensPerSecond == nil || *result.LatestRequest.TokensPerSecond != 6 {
+		t.Fatalf("missing live LatestRequest: %+v", result.LatestRequest)
 	}
-	if result.Accounting == nil || result.Accounting.Reported != 1 || result.Accounting.Turns != 1 {
-		t.Fatalf("in-flight prompt inflated settled turns: %+v", result.Accounting)
+}
+
+func TestNativeStatsPopulateUnifiedLatestRequest(t *testing.T) {
+	ms := uint64(500)
+	u, err := llm.NewUsage(llm.UsageSpec{Input: 120, Output: 40, CacheRead: 380, GenerationMs: &ms})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(result.Accounting.Requests) != 1 || result.Accounting.Requests[0].TokensPerSecond == nil || *result.Accounting.Requests[0].TokensPerSecond != 6 {
-		t.Fatalf("missing last settled request timing while active: %+v", result.Accounting)
+	got := latestRequestFromUsage(u)
+	if got == nil || got.Usage == nil || got.Usage.Input != 120 || got.Usage.CacheRead != 380 || got.Usage.Output != 40 || got.Usage.Total != 540 {
+		t.Fatalf("unexpected LatestRequest usage: %+v", got)
+	}
+	if got.Generation == nil || *got.Generation != 500*time.Millisecond || got.TokensPerSecond == nil || *got.TokensPerSecond != 80 {
+		t.Fatalf("unexpected LatestRequest timing: %+v", got)
 	}
 }
 
@@ -303,6 +300,29 @@ func TestExternalContextWindowBudgetLiveModelSwitchAndStats(t *testing.T) {
 	if cu == nil || cu.ContextWindow != 512_000 || cu.Tokens == nil || *cu.Tokens != 256_000 ||
 		cu.Percent == nil || math.Abs(*cu.Percent-50.0) >= 0.01 {
 		t.Fatalf("stats() did not apply Measurement.ContextWindow: %+v", cu)
+	}
+
+	// 6) Delayed stats() with LatestRequest (Antigravity path) resolves uncached ContextWindow.
+	x.mu.Lock()
+	v.contextBudgets = nil
+	v.reportedUsage = newContextUsage(420_000, 1_000_000)
+	v.usage = cloneContextUsage(v.reportedUsage)
+	v.history.local.LatestRequest = func(_ context.Context) *acp.RequestTiming {
+		return &acp.RequestTiming{Output: 3, Generation: time.Second / 2, Usage: &u}
+	}
+	x.mu.Unlock()
+
+	statsRes, err = x.stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cu = statsRes.Stats.ContextUsage
+	if cu == nil || cu.ContextWindow != 840_000 || cu.Tokens == nil || *cu.Tokens != 420_000 ||
+		cu.Percent == nil || math.Abs(*cu.Percent-50.0) >= 0.01 {
+		t.Fatalf("stats() with LatestRequest did not resolve ContextWindow: %+v", cu)
+	}
+	if statsRes.LatestRequest == nil || statsRes.LatestRequest.TokensPerSecond == nil || *statsRes.LatestRequest.TokensPerSecond != 6 {
+		t.Fatalf("stats() lost LatestRequest when resolving ContextWindow: %+v", statsRes.LatestRequest)
 	}
 }
 

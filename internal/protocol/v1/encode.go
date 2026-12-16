@@ -343,6 +343,20 @@ func statsWire(value application.GetSessionStatsResult) map[string]any {
 	if value.SessionName != nil {
 		result["sessionName"] = *value.SessionName
 	}
+	if lr := value.LatestRequest; lr != nil {
+		req := map[string]any{"usage": nil, "generationSeconds": nil, "tokensPerSecond": lr.TokensPerSecond}
+		if u := lr.Usage; u != nil {
+			req["usage"] = map[string]uint64{
+				"input": u.Input, "output": u.Output,
+				"cacheRead": u.CacheRead, "cacheWrite": u.CacheWrite,
+				"totalTokens": u.Total,
+			}
+		}
+		if lr.Generation != nil {
+			req["generationSeconds"] = lr.Generation.Seconds()
+		}
+		result["latestRequest"] = req
+	}
 	if stats.ContextUsage != nil {
 		result["contextUsage"] = contextUsageWire(*stats.ContextUsage)
 	}

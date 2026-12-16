@@ -2,7 +2,6 @@ package acp
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"math"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -89,307 +87,92 @@ func (db agyDB) searchStep(data []byte, ref SearchRef) string {
 	return agySummary(step.msg(140).msg(2).text(1), ref.Query)
 }
 
-// Query only the newest user step, response/checkpoint steps and their
-// generation metadata in one snapshot. One extra record detects duplicates.
-const latestAGY = `WITH
- u AS (SELECT idx,step_payload FROM steps WHERE step_type=14 ORDER BY idx DESC LIMIT 1),
- p AS (SELECT idx,status FROM steps WHERE step_type=15 AND idx>(SELECT idx FROM u)),
- c AS (SELECT idx,step_payload FROM steps WHERE step_type=23 AND idx>(SELECT idx FROM u))
-SELECT 'u',idx,hex(step_payload) FROM u
-UNION ALL SELECT 'p',idx,status FROM p
-UNION ALL SELECT 'c',idx,hex(step_payload) FROM c
-UNION ALL SELECT 'g',idx,hex(data) FROM (
- SELECT idx,data FROM gen_metadata ORDER BY idx DESC LIMIT (SELECT count(*)+1 FROM p)
-)`
+// Query the newest completed generation record and checkpoint in one read-only
+// snapshot. The higher step index wins so both normal turns (including active
+// multi-step turns) and /compact report the latest completed LLM request.
+const latestRequestAGY = `SELECT 'g',idx,hex(data) FROM (SELECT idx,data FROM gen_metadata ORDER BY idx DESC LIMIT 4)
+UNION ALL SELECT 'c',idx,hex(step_payload) FROM (SELECT idx,step_payload FROM steps WHERE step_type=23 AND status IN (3,5) ORDER BY idx DESC LIMIT 1)`
 
-const recentUsersAGY = `SELECT idx,hex(step_payload) FROM steps WHERE step_type=14 ORDER BY idx DESC LIMIT 16`
-
-func turnQueryAGY(userIdx, nextUserIdx int) string {
-	u := strconv.Itoa(userIdx)
-	upper := ""
-	if nextUserIdx >= 0 {
-		upper = " AND idx<" + strconv.Itoa(nextUserIdx)
+func (db agyDB) latestRequest(ctx context.Context) *RequestTiming {
+	rows, ok := db.query(ctx, latestRequestAGY)
+	if !ok || rows == "" {
+		return nil
 	}
-	return "WITH" +
-		" u AS (SELECT idx,step_payload FROM steps WHERE idx=" + u + " AND step_type=14)," +
-		" p AS (SELECT idx,status FROM steps WHERE step_type=15 AND idx>" + u + upper + ")," +
-		" c AS (SELECT idx,step_payload FROM steps WHERE step_type=23 AND idx>" + u + upper + ")" +
-		" SELECT 'u',idx,hex(step_payload) FROM u" +
-		" UNION ALL SELECT 'p',idx,status FROM p" +
-		" UNION ALL SELECT 'c',idx,hex(step_payload) FROM c" +
-		" UNION ALL SELECT 'g',idx,hex(data) FROM (" +
-		" SELECT idx,data FROM gen_metadata ORDER BY idx DESC LIMIT (SELECT count(*)+2 FROM steps WHERE step_type=15 AND idx>" + u + ")" +
-		")"
+	return db.latestRequestRows(rows)
 }
 
-func agyModelMatches(got, want string) bool {
-	if got == "" || want == "" {
-		return false
-	}
-	if got == want {
-		return true
-	}
-	if !strings.HasPrefix(got, want+"-") {
-		return false
-	}
-	switch got[len(want)+1:] {
-	case "r", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "thinking":
-		return true
-	default:
-		return false
-	}
-}
-
-func (db agyDB) matchUserStep(m agyMessage, t TurnRef) bool {
-	md := m.msg(5)
-	ts := md.msg(1)
-	if !ts.validTime() || m.number(1) != 14 || m.number(4) != 3 || md.msg(20).text(4) != db.id {
-		return false
-	}
-	start := time.Unix(int64(ts.number(1)), int64(ts.number(2)))
-	user := m.msg(19)
-	if t.matches(user.text(2), start, time.Microsecond) {
-		return true
-	}
-	if len(user[9]) == 0 {
-		return false
-	}
-	if t.Started.IsZero() || !t.Ended.After(t.Started) ||
-		start.Before(t.Started.Truncate(time.Microsecond)) || start.After(t.Ended) {
-		return false
-	}
-	h := sha256.New()
-	h.Write(user.bytes(2))
-	for _, f := range user[9] {
-		if f.kind != protowire.BytesType {
-			return false
-		}
-		media := parseAGY(f.data)
-		mime, data := media.bytes(1), media.bytes(2)
-		if len(mime) == 0 || len(data) == 0 {
-			return false
-		}
-		h.Write([]byte{0})
-		h.Write(mime)
-		h.Write(data)
-	}
-	return t.InputHash == hex.EncodeToString(h.Sum(nil))
-}
-
-func (db agyDB) latestUserAfterTurn(rows string, t TurnRef) bool {
-	if t.Ended.IsZero() {
-		return false
-	}
+func (db agyDB) latestRequestRows(rows string) *RequestTiming {
+	bestStep := -1
+	var best *RequestTiming
 	for row := range strings.SplitSeq(rows, "\n") {
-		fields := strings.SplitN(strings.TrimSpace(row), "|", 3)
-		if len(fields) != 3 || fields[0] != "u" {
+		row = strings.TrimSpace(row)
+		if row == "" {
 			continue
 		}
-		data, err := hex.DecodeString(fields[2])
-		if err != nil {
-			return false
-		}
-		m := parseAGY(data)
-		md := m.msg(5)
-		ts := md.msg(1)
-		if !ts.validTime() || m.number(1) != 14 || md.msg(20).text(4) != db.id {
-			return false
-		}
-		start := time.Unix(int64(ts.number(1)), int64(ts.number(2)))
-		return start.After(t.Ended)
-	}
-	return false
-}
-
-func (db agyDB) measure(ctx context.Context, t TurnRef, output uint64) Measurement {
-	if output == 0 {
-		return Measurement{}
-	}
-	rows, ok := db.query(ctx, latestAGY)
-	if !ok {
-		return Measurement{}
-	}
-	if m := db.measureRows(rows, t, output); m.Generation > 0 {
-		return m
-	}
-	if !db.latestUserAfterTurn(rows, t) {
-		return Measurement{}
-	}
-	return db.measureHistorical(ctx, t, output)
-}
-
-func (db agyDB) measureHistorical(ctx context.Context, t TurnRef, output uint64) Measurement {
-	users, ok := db.query(ctx, recentUsersAGY)
-	if !ok || users == "" {
-		return Measurement{}
-	}
-	matchedIdx, nextUserIdx, prevIdx := -1, -1, -1
-	for row := range strings.SplitSeq(users, "\n") {
-		fields := strings.SplitN(strings.TrimSpace(row), "|", 2)
-		if len(fields) != 2 {
-			return Measurement{}
-		}
-		idx, err := strconv.Atoi(fields[0])
-		if err != nil || idx < 0 {
-			return Measurement{}
-		}
-		data, err := hex.DecodeString(fields[1])
-		if err != nil {
-			return Measurement{}
-		}
-		if db.matchUserStep(parseAGY(data), t) {
-			if matchedIdx >= 0 {
-				return Measurement{}
-			}
-			matchedIdx = idx
-			nextUserIdx = prevIdx
-		}
-		prevIdx = idx
-	}
-	if matchedIdx < 0 {
-		return Measurement{}
-	}
-	rows, ok := db.query(ctx, turnQueryAGY(matchedIdx, nextUserIdx))
-	if !ok {
-		return Measurement{}
-	}
-	return db.measureRowsBounded(rows, t, output, nextUserIdx)
-}
-
-func (db agyDB) measureRows(rows string, t TurnRef, output uint64) Measurement {
-	return db.measureRowsBounded(rows, t, output, -1)
-}
-
-func (db agyDB) measureRowsBounded(rows string, t TurnRef, output uint64, nextUser int) Measurement {
-	type stepExpect struct {
-		idx      int
-		optional bool // cancelled planner steps may settle before gen_metadata is written
-	}
-	user := -1
-	var steps []stepExpect
-	seenSteps := map[int]bool{}
-	requests := map[int]RequestTiming{}
-	var budgets map[int]uint64
-	remaining := output
-	var total time.Duration
-	for row := range strings.SplitSeq(rows, "\n") {
-		fields := strings.SplitN(strings.TrimSpace(row), "|", 3)
+		fields := strings.SplitN(row, "|", 3)
 		if len(fields) != 3 {
-			return Measurement{}
+			return nil
 		}
 		idx, err := strconv.Atoi(fields[1])
 		if err != nil || idx < 0 {
-			return Measurement{}
-		}
-		if fields[0] == "p" {
-			if (fields[2] != "3" && fields[2] != "6") || idx <= user || (nextUser >= 0 && idx >= nextUser) || seenSteps[idx] {
-				return Measurement{}
-			}
-			seenSteps[idx] = true
-			steps = append(steps, stepExpect{idx: idx, optional: fields[2] == "6"})
-			continue
+			return nil
 		}
 		data, err := hex.DecodeString(fields[2])
 		if err != nil {
-			return Measurement{}
+			return nil
 		}
 		m := parseAGY(data)
 		switch fields[0] {
-		case "u":
-			if user >= 0 || !db.matchUserStep(m, t) {
-				return Measurement{}
+		case "g":
+			chat := m.msg(1)
+			if chat.key("cascade_id") != db.id {
+				continue
 			}
-			user = idx
+			prev, err := strconv.Atoi(chat.key("last_step_index"))
+			if err != nil || prev < 0 {
+				continue
+			}
+			dur := chat.msg(12)
+			secs, nanos := dur.number(1), dur.number(2)
+			u := agyRequestUsage(chat.msg(4))
+			if u == nil || u.Output() == 0 || !dur.validTime() || secs > 86400 {
+				continue
+			}
+			d := time.Duration(secs)*time.Second + time.Duration(nanos)
+			if d <= 0 {
+				continue
+			}
+			if stepIdx := prev + 1; stepIdx > bestStep {
+				bestStep = stepIdx
+				best = &RequestTiming{Output: u.Output(), Generation: d, Usage: u}
+			}
 		case "c":
-			if user < 0 || idx <= user || (nextUser >= 0 && idx >= nextUser) || seenSteps[idx] {
-				return Measurement{}
-			}
 			st := m.number(4)
 			if m.number(1) != 23 || (st != 3 && st != 5) {
-				return Measurement{}
+				continue
 			}
 			md := m.msg(5)
 			if md.msg(20).text(4) != db.id {
-				return Measurement{}
+				continue
 			}
 			u := agyRequestUsage(md.msg(9))
-			if u == nil || u.Output() == 0 {
-				continue
-			}
-			count := u.Output()
 			c1, c8 := md.msg(1), md.msg(8)
-			if !c1.validTime() || !c8.validTime() || count > remaining {
-				return Measurement{}
-			}
-			created := time.Unix(int64(c1.number(1)), int64(c1.number(2)))
-			completed := time.Unix(int64(c8.number(1)), int64(c8.number(2)))
-			d := completed.Sub(created)
-			if _, exists := requests[idx]; exists || d <= 0 || d > t.Ended.Sub(t.Started)-total {
-				return Measurement{}
-			}
-			seenSteps[idx] = true
-			steps = append(steps, stepExpect{idx: idx})
-			requests[idx] = RequestTiming{Output: count, Generation: d, Usage: u}
-			remaining -= count
-			total += d
-		case "g":
-			chat := m.msg(1)
-			prev, err := strconv.Atoi(chat.key("last_step_index"))
-			if err != nil || user < 0 {
-				return Measurement{}
-			}
-			if prev < user || (nextUser >= 0 && prev >= nextUser) {
+			if u == nil || u.Output() == 0 || !c1.validTime() || !c8.validTime() {
 				continue
 			}
-			// last_step_index is the last input step before the response.
-			dur := chat.msg(12)
-			secs, nanos := dur.number(1), dur.number(2)
-			count := chat.msg(4).number(3)
-			if chat.key("cascade_id") != db.id || (!agyModelMatches(chat.text(19), t.Model) && !agyModelMatches(m.msg(3).text(28), t.Model)) ||
-				!dur.validTime() || secs > 86400 || count == 0 || count > remaining {
-				return Measurement{}
+			d := time.Unix(int64(c8.number(1)), int64(c8.number(2))).Sub(time.Unix(int64(c1.number(1)), int64(c1.number(2))))
+			if d <= 0 || d > 24*time.Hour {
+				continue
 			}
-			d := time.Duration(secs)*time.Second + time.Duration(nanos)
-			if _, exists := requests[prev+1]; exists || d <= 0 || d > t.Ended.Sub(t.Started)-total {
-				return Measurement{}
+			if idx > bestStep {
+				bestStep = idx
+				best = &RequestTiming{Output: u.Output(), Generation: d, Usage: u}
 			}
-			requests[prev+1] = RequestTiming{Output: count, Generation: d, Usage: agyRequestUsage(chat.msg(4))}
-			if budget := agyContextBudget(chat); budget > 0 {
-				if budgets == nil {
-					budgets = make(map[int]uint64)
-				}
-				budgets[prev+1] = budget
-			}
-			remaining -= count
-			total += d
 		default:
-			return Measurement{}
+			return nil
 		}
 	}
-	if remaining != 0 || total <= 0 {
-		return Measurement{}
-	}
-	sort.Slice(steps, func(i, j int) bool { return steps[i].idx < steps[j].idx })
-	result := Measurement{Generation: total}
-	matched := 0
-	for _, s := range steps {
-		r, ok := requests[s.idx]
-		if !ok {
-			if s.optional {
-				continue
-			}
-			return Measurement{}
-		}
-		matched++
-		result.Requests = append(result.Requests, r)
-		if budget := budgets[s.idx]; budget > 0 {
-			result.ContextWindow = budget
-		}
-	}
-	if matched != len(requests) {
-		return Measurement{}
-	}
-	return result
+	return best
 }
 
 // Query USER_INPUT (14) and CHECKPOINT (23) rows only when at least one
@@ -483,6 +266,24 @@ const (
 	latestGenMetadataAGY      = `SELECT hex(data) FROM gen_metadata ORDER BY idx DESC LIMIT 1`
 	latestExecutorMetadataAGY = `SELECT 'm',cascade_id FROM trajectory_meta UNION ALL SELECT 'e',hex(data) FROM (SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1)`
 )
+
+func agyModelMatches(got, want string) bool {
+	if got == "" || want == "" {
+		return false
+	}
+	if got == want {
+		return true
+	}
+	if !strings.HasPrefix(got, want+"-") {
+		return false
+	}
+	switch got[len(want)+1:] {
+	case "r", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "thinking":
+		return true
+	default:
+		return false
+	}
+}
 
 func agyValidBudget(v uint64) uint64 {
 	if v == 0 || v > math.MaxInt64 {

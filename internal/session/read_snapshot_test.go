@@ -122,6 +122,9 @@ func TestReadSnapshotVersionsPreserveDelayedPersistence(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := OpenSessionManager(file, dir, "")
 	if err != nil {
 		t.Fatal(err)
@@ -251,4 +254,47 @@ func mustReadSnapshot(t *testing.T, m *SessionManager, options SnapshotOptions) 
 		t.Fatal(err)
 	}
 	return value
+}
+
+func TestLatestUsagePersistsGenerationMsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	m, err := CreateSessionManager(dir, dir, NewSessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	ms := uint64(800)
+	usage, err := llm.NewUsage(llm.UsageSpec{Input: 50, Output: 40, CacheRead: 150, GenerationMs: &ms})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := llm.NewTextBlock("ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := newAssistantTextMessage([]llm.TextBlock{text}, llm.FinishStop, usage, time.UnixMilli(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendLLMMessage(context.Background(), msg); err != nil {
+		t.Fatal(err)
+	}
+	file, ok := m.SessionFile()
+	if !ok {
+		t.Fatal("missing session file")
+	}
+	index, err := OpenReadIndex(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := index.ReadSnapshot(SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.LatestUsage == nil {
+		t.Fatal("missing LatestUsage after reopen")
+	}
+	if got, ok := snap.LatestUsage.Usage.GenerationMs(); !ok || got != 800 {
+		t.Fatalf("GenerationMs after reopen = (%d, %v), want (800, true)", got, ok)
+	}
 }

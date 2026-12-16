@@ -56,7 +56,7 @@ func antigravitySession(p Program, id string) LocalSession {
 	root := filepath.Join(app, "brain", id)
 	db := agyDB{id: id, path: filepath.Join(app, "conversations", id+".db")}
 	return LocalSession{
-		Measure:       db.measure,
+		LatestRequest: db.latestRequest,
 		ContextWindow: db.contextWindow,
 		Compactions: func(ctx context.Context) []CompactionRecord {
 			if ctx.Err() != nil {

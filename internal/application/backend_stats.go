@@ -32,20 +32,46 @@ func rate(output uint64, d time.Duration) *float64 {
 	return &speed
 }
 
+func tokenTotals(u llm.Usage) *agent.SessionTokenTotals {
+	return &agent.SessionTokenTotals{
+		Input:      u.Input(),
+		Output:     u.Output(),
+		CacheRead:  u.CacheRead(),
+		CacheWrite: u.CacheWrite(),
+		Total:      u.TotalTokens(),
+	}
+}
+
+func latestRequestFromUsage(u llm.Usage) *LatestRequestStats {
+	req := &LatestRequestStats{Usage: tokenTotals(u)}
+	if ms, ok := u.GenerationMs(); ok && ms > 0 {
+		d := time.Duration(ms) * time.Millisecond
+		req.Generation = &d
+		req.TokensPerSecond = rate(u.Output(), d)
+	}
+	return req
+}
+
+func latestRequestFromTiming(req acp.RequestTiming) *LatestRequestStats {
+	out := &LatestRequestStats{}
+	if req.Usage != nil {
+		out.Usage = tokenTotals(*req.Usage)
+	}
+	if req.Generation > 0 {
+		d := req.Generation
+		out.Generation = &d
+		out.TokensPerSecond = rate(req.Output, d)
+	}
+	if out.Usage == nil && out.TokensPerSecond == nil {
+		return nil
+	}
+	return out
+}
+
 // Count each locally observed prompt once, even if session/load splits an
 // answer across messages or omits the assistant after cancellation.
 func account(receipts []backendReceipt, stats *agent.SessionStats) (*SessionAccounting, error) {
-	return accountSettled(receipts, stats, 0)
-}
-
-func accountSettled(receipts []backendReceipt, stats *agent.SessionStats, inFlightUsers uint64) (*SessionAccounting, error) {
-	settledUsers := stats.UserMessages
-	if inFlightUsers >= settledUsers {
-		settledUsers = 0
-	} else {
-		settledUsers -= inFlightUsers
-	}
-	a := &SessionAccounting{Turns: max(len(receipts), int(settledUsers))}
+	a := &SessionAccounting{Turns: max(len(receipts), int(stats.UserMessages))}
 	for i, r := range receipts {
 		u, err := llm.NewUsage(r.Usage)
 		if err != nil {
@@ -65,7 +91,7 @@ func accountSettled(receipts []backendReceipt, stats *agent.SessionStats, inFlig
 		stats.Tokens.CacheWrite += u.CacheWrite()
 		stats.Tokens.Total += u.TotalTokens()
 		if i == len(receipts)-1 {
-			a.Latest = &agent.SessionTokenTotals{Input: u.Input(), Output: u.Output(), CacheRead: u.CacheRead(), CacheWrite: u.CacheWrite(), Total: u.TotalTokens()}
+			a.Latest = tokenTotals(u)
 			if !r.Started.IsZero() {
 				a.TurnTPS = rate(u.Output(), r.Ended.Sub(r.Started))
 			}
@@ -74,9 +100,8 @@ func accountSettled(receipts []backendReceipt, stats *agent.SessionStats, inFlig
 	return a, nil
 }
 
-// Supplementary per-request usage is usable only when it agrees with the
-// authoritative ACP receipt for the entire turn. This also detects changes in
-// version-dependent local storage without affecting timing or total accounting.
+// Supplementary per-request usage from full-turn measurements is usable only
+// when it agrees with the authoritative ACP receipt for the entire turn.
 func requestUsageMatches(requests []acp.RequestTiming, total agent.SessionTokenTotals) bool {
 	if len(requests) == 0 {
 		return false
@@ -109,28 +134,37 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 	stats.SessionID, stats.ContextUsage = x.id, v.usage
 	stats.TotalMessages = stats.UserMessages + stats.AssistantMessages + stats.ToolResults
 	name, cost := v.binding.Info.Name, v.cost
-	var inFlightUsers uint64
-	if x.active != nil && x.active.view == v && !x.active.settling {
-		for _, p := range x.active.prompts {
-			if p.committed && p.err == nil {
-				inFlightUsers++
-			}
-		}
-	}
 	// Settled receipts are append-only.
-	receipts, measure := v.history.receipts, v.history.local.Measure
+	receipts := v.history.receipts
+	latestRequest, measure := v.history.local.LatestRequest, v.history.local.Measure
+	currentModel := v.config.Option("model").Current()
+	var readBudget func(context.Context, string) uint64
+	if v.reportedUsage != nil && currentModel != "" && v.contextBudgetLocked(currentModel) == 0 {
+		readBudget = v.history.local.ContextWindow
+	}
 	if v.measurement == nil {
 		v.measurement = &turnMeasurement{}
 	}
 	cached := v.measurement
 	x.mu.Unlock()
 
-	a, err := accountSettled(receipts, &stats, inFlightUsers)
+	a, err := account(receipts, &stats)
 	if err != nil {
 		return GetSessionStatsResult{}, err
 	}
 	a.Cost = cost
-	if n := len(receipts); n > 0 && measure != nil {
+	var latest *LatestRequestStats
+	if latestRequest != nil && ctx.Err() == nil {
+		if req := latestRequest(ctx); req != nil {
+			latest = latestRequestFromTiming(*req)
+			a.Requests = []RequestTiming{{
+				Output:          req.Output,
+				Generation:      req.Generation,
+				TokensPerSecond: rate(req.Output, req.Generation),
+				Usage:           req.Usage,
+			}}
+		}
+	} else if n := len(receipts); n > 0 && measure != nil {
 		last := receipts[n-1]
 		cached.mu.Lock()
 		m := cached.value
@@ -168,16 +202,46 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 					}
 					a.Requests = append(a.Requests, r)
 				}
+				if len(a.Requests) > 0 {
+					lastReq := a.Requests[len(a.Requests)-1]
+					latest = latestRequestFromTiming(acp.RequestTiming{Output: lastReq.Output, Generation: lastReq.Generation, Usage: lastReq.Usage})
+				}
 			}
 			if a.Cost == nil && m.SessionUSD != nil {
 				a.Cost = &SessionCost{Amount: *m.SessionUSD, Currency: "USD"}
 			}
 		}
 	}
+	if readBudget != nil && ctx.Err() == nil {
+		x.mu.Lock()
+		needBudget := false
+		if x.view == v && !x.closed && v.config.Option("model").Current() == currentModel {
+			if v.usage != nil {
+				stats.ContextUsage = v.usage
+			}
+			needBudget = v.reportedUsage != nil && v.contextBudgetLocked(currentModel) == 0
+		}
+		x.mu.Unlock()
+		if needBudget {
+			if budget := readBudget(ctx, currentModel); budget > 0 {
+				x.mu.Lock()
+				if x.view == v && !x.closed {
+					changed := v.setContextBudgetLocked(currentModel, budget)
+					if v.config.Option("model").Current() == currentModel && v.usage != nil {
+						stats.ContextUsage = v.usage
+					}
+					if changed {
+						x.changedLocked()
+					}
+				}
+				x.mu.Unlock()
+			}
+		}
+	}
 	if a.Cost != nil && a.Cost.Currency == "USD" {
 		stats.Cost = a.Cost.Amount
 	}
-	result := GetSessionStatsResult{Stats: stats, Accounting: a}
+	result := GetSessionStatsResult{Stats: stats, Accounting: a, LatestRequest: latest}
 	if name != "" {
 		result.SessionName = &name
 	}

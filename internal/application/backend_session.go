@@ -906,7 +906,7 @@ func (x *externalSession) commitPendingSteersLocked(v *externalView, flushUsage 
 		if call.model != "" {
 			v.history.provenance.Model = call.model
 		}
-		v.history.receipt = backendReceipt{Started: call.started, InputHash: inputHash(call.blocks), TextHash: textHash(call.blocks), Model: call.model}
+		v.history.receipt = backendReceipt{Started: call.started, InputHash: inputHash(call.blocks), Model: call.model}
 		err := v.history.append(call.userMessage, nil)
 		if err == nil {
 			err = x.saveLocked()
@@ -1457,7 +1457,7 @@ func (x *externalSession) dispatchSteerLocked(ctx context.Context, message strin
 					if prep.model != "" {
 						v.history.provenance.Model = prep.model
 					}
-					v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), TextHash: textHash(prep.blocks), Model: prep.model}
+					v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), Model: prep.model}
 					appendErr = errors.Join(flushErr, v.history.append(prep.userMessage, nil))
 					if appendErr == nil {
 						appendErr = x.saveLocked()
@@ -1487,7 +1487,6 @@ func (x *externalSession) dispatchSteerLocked(ctx context.Context, message strin
 						Started:       prep.started,
 						Ended:         call.ended,
 						InputHash:     inputHash(prep.blocks),
-						TextHash:      textHash(prep.blocks),
 						Model:         prep.model,
 						StopReason:    v.stopReason,
 						UsageReported: &rep,
@@ -1624,7 +1623,7 @@ func (x *externalSession) dispatchPromptLocked(message string, images []llm.Imag
 	if prep.model != "" {
 		v.history.provenance.Model = prep.model
 	}
-	v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), TextHash: textHash(prep.blocks), Model: prep.model}
+	v.history.receipt = backendReceipt{Started: prep.started, InputHash: inputHash(prep.blocks), Model: prep.model}
 	firstErr := v.history.append(prep.userMessage, nil)
 	if firstErr == nil {
 		firstErr = x.saveLocked()
@@ -1830,7 +1829,6 @@ func (x *externalSession) settleRun(run *externalRun) {
 						Started:       p.started,
 						Ended:         ended,
 						InputHash:     inputHash(p.blocks),
-						TextHash:      textHash(p.blocks),
 						Model:         p.model,
 						StopReason:    stop,
 						Usage:         p.usage,

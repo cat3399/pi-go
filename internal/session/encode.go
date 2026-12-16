@@ -229,6 +229,10 @@ func encodePortableUsage(usage llm.Usage) (json.RawMessage, error) {
 		encoded = append(encoded, `,"cacheWrite1h":`...)
 		encoded = strconv.AppendUint(encoded, cacheWrite1h, 10)
 	}
+	if generationMs, ok := usage.GenerationMs(); ok {
+		encoded = append(encoded, `,"generationMs":`...)
+		encoded = strconv.AppendUint(encoded, generationMs, 10)
+	}
 	encoded = append(encoded, `,"totalTokens":`...)
 	encoded = strconv.AppendUint(encoded, usage.TotalTokens(), 10)
 	cost := usage.Cost()
@@ -630,6 +634,10 @@ func encodeCompactionUsage(value CompactionUsage) (json.RawMessage, error) {
 		encoded = append(encoded, `,"cacheWrite1h":`...)
 		encoded = strconv.AppendUint(encoded, cacheWrite1h, 10)
 	}
+	if generationMs, ok := usage.GenerationMs(); ok {
+		encoded = append(encoded, `,"generationMs":`...)
+		encoded = strconv.AppendUint(encoded, generationMs, 10)
+	}
 	encoded = append(encoded, `,"totalTokens":`...)
 	encoded = strconv.AppendUint(encoded, usage.TotalTokens(), 10)
 	cost, err := json.Marshal(value.Cost)
@@ -789,6 +797,9 @@ func encodeUsage(usage llm.Usage, cost UsageCost) usageWire {
 	if value, ok := usage.CacheWrite1h(); ok {
 		wire.CacheWrite1h = &value
 	}
+	if value, ok := usage.GenerationMs(); ok {
+		wire.GenerationMs = &value
+	}
 	return wire
 }
 
@@ -840,6 +851,7 @@ type usageWire struct {
 	CacheWrite   uint64    `json:"cacheWrite"`
 	Reasoning    *uint64   `json:"reasoning,omitempty"`
 	CacheWrite1h *uint64   `json:"cacheWrite1h,omitempty"`
+	GenerationMs *uint64   `json:"generationMs,omitempty"`
 	TotalTokens  uint64    `json:"totalTokens"`
 	Cost         UsageCost `json:"cost"`
 }

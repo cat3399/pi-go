@@ -259,10 +259,16 @@ type SessionAccounting struct {
 	Latest                 *agent.SessionTokenTotals
 	GenerationTPS, TurnTPS *float64
 }
+type LatestRequestStats struct {
+	Usage           *agent.SessionTokenTotals
+	Generation      *time.Duration
+	TokensPerSecond *float64
+}
 type GetSessionStatsResult struct {
-	Accounting  *SessionAccounting
-	Stats       agent.SessionStats
-	SessionName *string
+	Accounting    *SessionAccounting
+	LatestRequest *LatestRequestStats
+	Stats         agent.SessionStats
+	SessionName   *string
 }
 type GetLastAssistantTextResult struct{ Text *string }
 type SetAutoCompactionResult struct{}

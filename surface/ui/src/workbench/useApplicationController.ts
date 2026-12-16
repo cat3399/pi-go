@@ -25,10 +25,8 @@ import {
   type ToolPreset,
 } from "../tool-presets";
 import { backendModels, externalCommand } from "./backend-models";
-import { assistantResponseKey, assistantUsage, type LatestAssistantUsageInfo } from "./message";
 import { isThinkingLevel, modelThinkingChoices, sessionDraftThinking } from "./model-thinking";
 import { SessionImageCache } from "./session-images";
-import { needsExternalMeasurementRetry } from "../primitives/session-usage";
 import { RefreshScheduler } from "./refresh-scheduler";
 import { applicationDataFor, type ApplicationDataStore, type DirectoryWindow, type HistoryWindow } from "./application-data";
 
@@ -83,8 +81,6 @@ export interface ApplicationController {
   pendingMessages: AgentMessage[];
   hasStreaming: boolean;
   dataRevision: number;
-  latestGenerationSpeed: AssistantGenerationSpeed | null;
-  latestUsageInfo: LatestAssistantUsageInfo | null;
   busy: boolean;
   login(password: string): Promise<void>;
   selectSession(sessionId: string): Promise<void>;
@@ -107,6 +103,7 @@ export interface ApplicationController {
   editAndResend(entryId: string, text: string): Promise<void>;
   clone(): Promise<void>;
   navigateTree(entryId: string): Promise<void>;
+  refreshSessionStats(): void;
   openSessionStats(): Promise<void>;
   closeSessionStats(): void;
   renameSession(sessionId: string, name: string): Promise<void>;
@@ -122,32 +119,6 @@ function errorMessage(error: unknown): string {
 const emptyQueue: QueuedMessages = { steering: [], followUp: [] };
 const emptyTools: LiveSnapshot["toolsRunning"] = [];
 const emptyPendingMessages: AgentMessage[] = [];
-
-export interface AssistantGenerationSpeed {
-  responseKey: string;
-  tokensPerSecond: number;
-}
-
-interface ActiveGenerationTiming {
-  sessionId: string;
-  firstOutputAt: number | null;
-}
-
-function generationClockNow(): number {
-  return globalThis.performance?.now?.() ?? Date.now();
-}
-
-function hasEffectiveAssistantDelta(event: ApplicationEventEnvelope["event"]): boolean {
-  const value = event.assistantMessageEvent;
-  if (!value || typeof value !== "object") return false;
-  const update = value as Record<string, unknown>;
-  const type = update.type;
-  return (
-    type === "text_delta"
-    || type === "thinking_delta"
-    || type === "toolcall_delta"
-  ) && typeof update.delta === "string" && update.delta.length > 0;
-}
 
 function defaultModel(models: ModelsView | null): SelectedModel | null {
   if (models?.defaultModel) return models.defaultModel;
@@ -204,7 +175,6 @@ export function useApplicationController(client: ApplicationClient): Application
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [hasStreaming, setHasStreaming] = useState(false);
   const [dataRevision, setDataRevision] = useState(0);
-  const [latestGenerationSpeed, setLatestGenerationSpeed] = useState<AssistantGenerationSpeed | null>(null);
   const [busy, setBusy] = useState(false);
 
   const activeSessionRef = useRef<string | null>(null);
@@ -212,7 +182,6 @@ export function useApplicationController(client: ApplicationClient): Application
   const selection = selectionRef.current;
   const generationRef = useRef(0);
   const sessionStatsOpenRef = useRef(false);
-  const activeGenerationTimingRef = useRef<ActiveGenerationTiming | null>(null);
   const modelsRequestRef = useRef(0);
   const modelsCwdRef = useRef("");
   const configurationRevisionRef = useRef(data.configurationVersion);
@@ -303,34 +272,20 @@ export function useApplicationController(client: ApplicationClient): Application
     return value;
   }, [client, data]);
 
-  // A versioned read projection can settle without a native turn_end event.
-  // Also load settled stats while a turn is running (e.g. after switching back
-  // to a busy external session) and briefly retry if a local DB writer has not
-  // committed per-request timings yet.
+  // Keep session stats aligned with settled revisions for both native and
+  // external sessions (including when switching back into a running session).
   useEffect(() => {
     if (!activeSessionId || runtimeState?.statsRevision === undefined) return;
-    let cancelled = false;
-    let timer: number | null = null;
-    const generation = generationRef.current;
-    const retryDelays = [400, 1200];
-    const load = async (attempt: number) => {
-      const value = await loadSessionStats(activeSessionId, generation, attempt > 0);
-      if (cancelled || busy || !value || attempt >= retryDelays.length || !needsExternalMeasurementRetry(value)) return;
-      timer = window.setTimeout(() => {
-        timer = null;
-        void load(attempt + 1).catch((error) => {
-          if (!cancelled && activeSessionRef.current === activeSessionId) setError(errorMessage(error));
-        });
-      }, retryDelays[attempt]);
-    };
-    void load(0).catch((error) => {
-      if (!cancelled && activeSessionRef.current === activeSessionId) setError(errorMessage(error));
+    void loadSessionStats(activeSessionId).catch((error) => {
+      if (activeSessionRef.current === activeSessionId) setError(errorMessage(error));
     });
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
   }, [activeSessionId, runtimeState?.statsRevision, historyWindow?.version.generation, busy, loadSessionStats]);
+
+  const refreshSessionStats = useCallback(() => {
+    const sessionID = activeSessionRef.current;
+    if (!sessionID) return;
+    void loadSessionStats(sessionID, generationRef.current, true).catch(() => undefined);
+  }, [loadSessionStats]);
 
   const loadSessionCapabilities = useCallback(async (id: string, retryReadOnly = false) => {
     const generation = generationRef.current;
@@ -442,7 +397,7 @@ export function useApplicationController(client: ApplicationClient): Application
       setActiveSessionId(null);
       setSessionView(null); setRuntimeState(null); setHistoryWindow(null);
       setMessages([]); appliedSessionRef.current = null; setHasStreaming(false); setBusy(false); setSessionLoading(false);
-      setSlashCommands([]); setSessionStats(null); setLatestGenerationSpeed(null);
+      setSlashCommands([]); setSessionStats(null);
       sessionStatsOpenRef.current = false; setSessionStatsOpen(false);
     } else if (activeId) applyCachedSession(activeId);
     const previousError = storeErrorRef.current;
@@ -496,26 +451,14 @@ export function useApplicationController(client: ApplicationClient): Application
       imageCache.associate(envelope.sessionId, event.messageId, event.entryId, event.generation);
     }
     if (envelope.sessionId !== activeSessionRef.current) return;
-    if (event.type === "message_start" && (event.message as AgentMessage | undefined)?.role === "assistant") {
-      activeGenerationTimingRef.current = { sessionId: envelope.sessionId, firstOutputAt: null };
-    } else if (event.type === "message_update" && hasEffectiveAssistantDelta(event)) {
-      const timing = activeGenerationTimingRef.current;
-      if (!timing || timing.sessionId !== envelope.sessionId) activeGenerationTimingRef.current = { sessionId: envelope.sessionId, firstOutputAt: generationClockNow() };
-      else if (timing.firstOutputAt === null) timing.firstOutputAt = generationClockNow();
-    } else if (event.type === "message_end" && (event.message as AgentMessage | undefined)?.role === "assistant") {
-      const message = event.message as AgentMessage, timing = activeGenerationTimingRef.current;
-      activeGenerationTimingRef.current = null;
-      const usage = assistantUsage(message), responseKey = assistantResponseKey(message);
-      if (timing?.sessionId === envelope.sessionId && timing.firstOutputAt !== null && usage && responseKey && usage.output > 0) {
-        const duration = generationClockNow() - timing.firstOutputAt;
-        if (duration > 0) setLatestGenerationSpeed({ responseKey, tokensPerSecond: usage.output * 1000 / duration });
-      }
+    if (event.type === "message_end" && (event.message as AgentMessage | undefined)?.role === "assistant") {
+      void loadSessionStats(envelope.sessionId, generationRef.current, true).catch(() => undefined);
     } else if (event.type === "turn_end" || event.type === "agent_settled" || event.type === "compaction_end" || (event.type === "operation" && event.status === "completed")) {
       eventRefreshes.request({ generation: generationRef.current, sessionId: envelope.sessionId, turn: true });
     } else if (event.type === "operation" && event.status === "failed") {
       setError(typeof event.errorMessage === "string" ? event.errorMessage : "指令执行失败");
     }
-  }, [eventRefreshes, imageCache]);
+  }, [eventRefreshes, imageCache, loadSessionStats]);
 
   useEffect(() => data.observeEvents(handleEvent), [data, handleEvent]);
 
@@ -546,8 +489,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionStatsOpen(false);
     setMessages([]);
     appliedSessionRef.current = null; setHasStreaming(false);
-    activeGenerationTimingRef.current = null;
-    setLatestGenerationSpeed(null);
     setBusy(false);
     try {
       const auth = await client.authStatus();
@@ -619,8 +560,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionStats(null);
     sessionStatsOpenRef.current = false;
     setSessionStatsOpen(false);
-    activeGenerationTimingRef.current = null;
-    setLatestGenerationSpeed(null);
     setError("");
     try {
       if (refreshing) await data.refreshSession(sessionId);
@@ -672,8 +611,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setToolPresetState("default");
     setMessages([]);
     appliedSessionRef.current = null; setHasStreaming(false);
-    activeGenerationTimingRef.current = null;
-    setLatestGenerationSpeed(null);
     setBusy(false);
     setError("");
     if (nextCwd) {
@@ -1336,8 +1273,6 @@ export function useApplicationController(client: ApplicationClient): Application
     pendingMessages,
     hasStreaming,
     dataRevision,
-    latestGenerationSpeed,
-    latestUsageInfo: activeSessionId ? data.latestUsage(activeSessionId) : null,
     busy,
     login,
     selectSession,
@@ -1360,6 +1295,7 @@ export function useApplicationController(client: ApplicationClient): Application
     editAndResend,
     clone,
     navigateTree,
+    refreshSessionStats,
     openSessionStats,
     closeSessionStats,
     renameSession,
