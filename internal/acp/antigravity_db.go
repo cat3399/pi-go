@@ -269,6 +269,7 @@ func (db agyDB) measureRowsBounded(rows string, t TurnRef, output uint64, nextUs
 	var steps []stepExpect
 	seenSteps := map[int]bool{}
 	requests := map[int]RequestTiming{}
+	var budgets map[int]uint64
 	remaining := output
 	var total time.Duration
 	for row := range strings.SplitSeq(rows, "\n") {
@@ -353,6 +354,12 @@ func (db agyDB) measureRowsBounded(rows string, t TurnRef, output uint64, nextUs
 				return Measurement{}
 			}
 			requests[prev+1] = RequestTiming{Output: count, Generation: d, Usage: agyRequestUsage(chat.msg(4))}
+			if budget := agyContextBudget(chat); budget > 0 {
+				if budgets == nil {
+					budgets = make(map[int]uint64)
+				}
+				budgets[prev+1] = budget
+			}
 			remaining -= count
 			total += d
 		default:
@@ -375,6 +382,9 @@ func (db agyDB) measureRowsBounded(rows string, t TurnRef, output uint64, nextUs
 		}
 		matched++
 		result.Requests = append(result.Requests, r)
+		if budget := budgets[s.idx]; budget > 0 {
+			result.ContextWindow = budget
+		}
 	}
 	if matched != len(requests) {
 		return Measurement{}
@@ -464,6 +474,108 @@ func agyCheckpointTokens(m agyMessage) uint64 {
 		return 0
 	}
 	return in + cache
+}
+
+// Generation metadata records the effective per-request/compaction budget at
+// chat(1).chat_start(9).context_window_metadata(10).max_context_tokens(4).
+// Executor metadata mirrors the same ceiling at config(10).compaction(2).limit(5).
+const (
+	latestGenMetadataAGY      = `SELECT hex(data) FROM gen_metadata ORDER BY idx DESC LIMIT 1`
+	latestExecutorMetadataAGY = `SELECT 'm',cascade_id FROM trajectory_meta UNION ALL SELECT 'e',hex(data) FROM (SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1)`
+)
+
+func agyValidBudget(v uint64) uint64 {
+	if v == 0 || v > math.MaxInt64 {
+		return 0
+	}
+	return v
+}
+
+func agyContextBudget(chat agyMessage) uint64 {
+	cwm := chat.msg(9).msg(10)
+	if !cwm.validVarints(4) {
+		return 0
+	}
+	return agyValidBudget(cwm.number(4))
+}
+
+func (db agyDB) contextWindow(ctx context.Context, model string) uint64 {
+	if model == "" || ctx.Err() != nil {
+		return 0
+	}
+	if row, ok := db.query(ctx, latestGenMetadataAGY); ok && row != "" {
+		if budget := db.genMetadataContextWindow(row, model); budget > 0 {
+			return budget
+		}
+	}
+	if ctx.Err() != nil {
+		return 0
+	}
+	if rows, ok := db.query(ctx, latestExecutorMetadataAGY); ok && rows != "" {
+		return db.executorMetadataContextWindow(rows, model)
+	}
+	return 0
+}
+
+func (db agyDB) genMetadataContextWindow(hexRow, model string) uint64 {
+	data, err := hex.DecodeString(strings.TrimSpace(hexRow))
+	if err != nil {
+		return 0
+	}
+	m := parseAGY(data)
+	if m == nil {
+		return 0
+	}
+	chat := m.msg(1)
+	if chat.key("cascade_id") != db.id || (!agyModelMatches(chat.text(19), model) && !agyModelMatches(m.msg(3).text(28), model)) {
+		return 0
+	}
+	return agyContextBudget(chat)
+}
+
+func (db agyDB) executorMetadataContextWindow(rows, model string) uint64 {
+	matchedID := false
+	var budget uint64
+	for row := range strings.SplitSeq(rows, "\n") {
+		row = strings.TrimSpace(row)
+		if row == "" {
+			continue
+		}
+		fields := strings.SplitN(row, "|", 2)
+		if len(fields) != 2 {
+			return 0
+		}
+		switch fields[0] {
+		case "m":
+			if fields[1] == db.id {
+				matchedID = true
+			}
+		case "e":
+			data, err := hex.DecodeString(fields[1])
+			if err != nil {
+				return 0
+			}
+			m := parseAGY(data)
+			if m == nil {
+				return 0
+			}
+			cfg := m.msg(10)
+			if !agyModelMatches(cfg.msg(1).text(28), model) {
+				return 0
+			}
+			compaction := cfg.msg(2)
+			if !compaction.validVarints(5) {
+				return 0
+			}
+			budget = agyValidBudget(compaction.number(5))
+		default:
+			return 0
+		}
+	}
+	if !matchedID {
+		return 0
+	}
+	return budget
 }
 
 // Generation metadata stores non-cached input (2), output including thinking

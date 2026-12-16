@@ -145,6 +145,19 @@ func (x *externalSession) stats(ctx context.Context) (GetSessionStatsResult, err
 		}
 		cached.mu.Unlock()
 		if m != nil {
+			if m.ContextWindow > 0 && last.Model != "" {
+				x.mu.Lock()
+				if x.view == v && !x.closed {
+					changed := v.setContextBudgetLocked(last.Model, m.ContextWindow)
+					if v.config.Option("model").Current() == last.Model && v.usage != nil {
+						stats.ContextUsage = v.usage
+					}
+					if changed {
+						x.changedLocked()
+					}
+				}
+				x.mu.Unlock()
+			}
 			if a.Latest != nil {
 				a.GenerationTPS = rate(a.Latest.Output, m.Generation)
 				usageMatches := requestUsageMatches(m.Requests, *a.Latest)

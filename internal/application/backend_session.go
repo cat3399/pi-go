@@ -161,6 +161,9 @@ type externalView struct {
 	config                acp.Config
 	commands              []SlashCommandInfo
 	usage                 *agent.ContextUsage
+	reportedUsage         *agent.ContextUsage
+	contextBudgets        map[string]uint64
+	budgetFetching        string
 	cost                  *SessionCost
 	measurement           *turnMeasurement
 	version               uint64
@@ -185,6 +188,134 @@ func currentContextTokens(u *agent.ContextUsage) uint64 {
 		return 0
 	}
 	return *u.Tokens
+}
+
+func newContextUsage(used, size uint64) *agent.ContextUsage {
+	if size == 0 {
+		return nil
+	}
+	tokens := used
+	percent := float64(used) / float64(size) * 100
+	return &agent.ContextUsage{Tokens: &tokens, ContextWindow: size, Percent: &percent}
+}
+
+func cloneContextUsage(u *agent.ContextUsage) *agent.ContextUsage {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.Tokens != nil {
+		t := *u.Tokens
+		cp.Tokens = &t
+	}
+	if u.Percent != nil {
+		p := *u.Percent
+		cp.Percent = &p
+	}
+	return &cp
+}
+
+func applyContextBudget(raw *agent.ContextUsage, budget uint64) *agent.ContextUsage {
+	if raw == nil {
+		return nil
+	}
+	out := cloneContextUsage(raw)
+	if budget > 0 && (out.ContextWindow == 0 || budget < out.ContextWindow) {
+		out.ContextWindow = budget
+		if out.Tokens != nil {
+			p := float64(*out.Tokens) / float64(budget) * 100
+			out.Percent = &p
+		} else {
+			out.Percent = nil
+		}
+	}
+	return out
+}
+
+func sameContextUsage(a, b *agent.ContextUsage) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.ContextWindow != b.ContextWindow {
+		return false
+	}
+	if (a.Tokens == nil) != (b.Tokens == nil) {
+		return false
+	}
+	if a.Tokens != nil && *a.Tokens != *b.Tokens {
+		return false
+	}
+	if (a.Percent == nil) != (b.Percent == nil) {
+		return false
+	}
+	if a.Percent != nil && *a.Percent != *b.Percent {
+		return false
+	}
+	return true
+}
+
+func (v *externalView) contextBudgetLocked(model string) uint64 {
+	if v == nil || model == "" || v.contextBudgets == nil {
+		return 0
+	}
+	return v.contextBudgets[model]
+}
+
+func (v *externalView) setContextBudgetLocked(model string, budget uint64) bool {
+	if v == nil || model == "" || budget == 0 {
+		return false
+	}
+	if v.contextBudgets == nil {
+		v.contextBudgets = map[string]uint64{}
+	}
+	v.contextBudgets[model] = budget
+	if v.config.Option("model").Current() != model {
+		return false
+	}
+	base := v.reportedUsage
+	if base == nil {
+		base = v.usage
+	}
+	if base == nil {
+		return false
+	}
+	updated := applyContextBudget(base, budget)
+	if sameContextUsage(v.usage, updated) {
+		return false
+	}
+	v.usage = updated
+	return true
+}
+
+func (x *externalSession) scheduleContextBudgetLookupLocked(v *externalView, model string) {
+	if x.closed || x.view != v || model == "" || v.history == nil || v.history.local.ContextWindow == nil {
+		return
+	}
+	if v.contextBudgetLocked(model) > 0 || v.budgetFetching == model {
+		return
+	}
+	readBudget := v.history.local.ContextWindow
+	v.budgetFetching = model
+	baseCtx := x.service.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		lookupCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+		budget := readBudget(lookupCtx, model)
+		cancel()
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if v.budgetFetching == model {
+			v.budgetFetching = ""
+		}
+		if x.closed || x.view != v || budget == 0 {
+			return
+		}
+		if v.setContextBudgetLocked(model, budget) {
+			x.changedLocked()
+		}
+	}()
 }
 
 func isCompactCommandText(message string) bool {
@@ -536,14 +667,33 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 		}
 	}
 	x.mu.Lock()
+	currentModel := v.config.Option("model").Current()
+	readBudget := history.local.ContextWindow
+	x.mu.Unlock()
+	var initialBudget uint64
+	if b.RemoteID != "" && currentModel != "" && readBudget != nil && ctx.Err() == nil {
+		readCtx, readCancel := context.WithTimeout(ctx, 3*time.Second)
+		initialBudget = readBudget(readCtx, currentModel)
+		readCancel()
+	}
+	x.mu.Lock()
+	if initialBudget > 0 {
+		if v.contextBudgets == nil {
+			v.contextBudgets = map[string]uint64{}
+		}
+		v.contextBudgets[currentModel] = initialBudget
+	}
 	if n := len(history.receipts); n > 0 {
 		last := history.receipts[n-1]
-		if v.usage == nil && last.Model == v.config.Option("model").Current() {
-			v.usage = last.Context
+		if v.reportedUsage == nil && last.Model == v.config.Option("model").Current() && last.Context != nil {
+			v.reportedUsage = cloneContextUsage(last.Context)
 		}
 		if v.cost == nil {
 			v.cost = last.SessionCost
 		}
+	}
+	if v.reportedUsage != nil {
+		v.usage = applyContextBudget(v.reportedUsage, v.contextBudgetLocked(v.config.Option("model").Current()))
 	}
 	old := x.view
 	x.view = v
@@ -591,6 +741,7 @@ func (x *externalSession) selectOption(ctx context.Context, v *externalView, cat
 	defer x.mu.Unlock()
 	if category == "model" && opt.Current() != value && v.config.Option("model").Current() != value {
 		v.usage = nil
+		v.reportedUsage = nil
 	}
 	v.config.ConfigOptions = cfg.ConfigOptions
 	if v.config.Option(category).Current() != value {
@@ -632,6 +783,7 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 		v.config.ConfigOptions = u.ConfigOptions
 		if old != "" && v.config.Option("model").Current() != old {
 			v.usage = nil
+			v.reportedUsage = nil
 		}
 	case "available_commands_update":
 		v.commands = nil
@@ -662,8 +814,14 @@ func (x *externalSession) update(v *externalView, id string, u acp.Update) error
 			v.cost = cost
 		}
 		if u.Size > 0 {
-			percent := float64(u.Used) / float64(u.Size) * 100
-			v.usage = &agent.ContextUsage{Tokens: &u.Used, ContextWindow: u.Size, Percent: &percent}
+			raw := newContextUsage(u.Used, u.Size)
+			v.reportedUsage = raw
+			model := v.config.Option("model").Current()
+			budget := v.contextBudgetLocked(model)
+			v.usage = applyContextBudget(raw, budget)
+			if !replay && budget == 0 {
+				x.scheduleContextBudgetLookupLocked(v, model)
+			}
 		}
 	default:
 		if !replay {
@@ -1701,16 +1859,44 @@ func (x *externalSession) settleRun(run *externalRun) {
 				compactCall = p
 			}
 		}
-		if runErr == nil && finalStopReason != "cancelled" && v.history.local.Compactions != nil && !x.closed && x.service.ctx.Err() == nil {
-			readCompactions := v.history.local.Compactions
+		currentModel := v.config.Option("model").Current()
+		needCompactions := runErr == nil && finalStopReason != "cancelled" && v.history.local.Compactions != nil
+		needBudget := runErr == nil && v.reportedUsage != nil && currentModel != "" && v.contextBudgetLocked(currentModel) == 0 && v.history.local.ContextWindow != nil
+		if (needCompactions || needBudget) && !x.closed && x.service.ctx.Err() == nil {
+			var readCompactions func(context.Context) []acp.CompactionRecord
+			var readBudget func(context.Context, string) uint64
+			if needCompactions {
+				readCompactions = v.history.local.Compactions
+			}
+			if needBudget {
+				readBudget = v.history.local.ContextWindow
+			}
 			run.settling = true
 			x.mu.Unlock()
 			syncCtx, syncCancel := context.WithTimeout(x.service.ctx, 3*time.Second)
-			records := readCompactions(syncCtx)
+			var records []acp.CompactionRecord
+			if readCompactions != nil {
+				records = readCompactions(syncCtx)
+			}
+			var budget uint64
+			if readBudget != nil {
+				budget = readBudget(syncCtx, currentModel)
+			}
 			syncCancel()
 			x.mu.Lock()
 			run.settling = false
 			if x.view == v {
+				if budget > 0 {
+					v.setContextBudgetLocked(currentModel, budget)
+				}
+				if len(v.history.receipts) > 0 && v.usage != nil {
+					lastIdx := len(v.history.receipts) - 1
+					if v.history.receipts[lastIdx].Model == currentModel && !sameContextUsage(v.history.receipts[lastIdx].Context, v.usage) {
+						v.history.receipts[lastIdx].Context = v.usage
+						v.history.receipt.Context = v.usage
+						runErr = errors.Join(runErr, saveBackendJSON(x.service.bindingPath(x.id)+".receipts", v.history.receipts))
+					}
+				}
 				for _, cp := range records {
 					if _, seen := v.history.seenCompactions[cp.ID]; seen {
 						continue

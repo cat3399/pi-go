@@ -405,3 +405,130 @@ INSERT INTO gen_metadata VALUES(0,x'%x'),(1,x'%x'),(2,x'%x');`,
 		t.Fatalf("failed to measure previous settled turn while newer turn is running: %+v", m)
 	}
 }
+
+func TestAntigravityContextWindowBudget(t *testing.T) {
+	cli, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("SQLite CLI unavailable")
+	}
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	gemini := t.TempDir()
+	appDir := filepath.Join(gemini, "antigravity-budget-test")
+	if err := os.MkdirAll(filepath.Join(appDir, "conversations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(appDir, "conversations", id+".db")
+	db := agyDB{id: id, path: dbPath}
+
+	var p agyProto
+	makeGenMeta := func(cascadeID, stepIdx, respModel, plannerModel string, output, ns, budget uint64) agyProto {
+		chat := p.b(4, p.n(2, 1000).n(3, output).n(5, 2000)).
+			b(12, p.n(2, ns)).
+			b(20, p.s(1, "last_step_index").s(2, stepIdx)).
+			b(20, p.s(1, "cascade_id").s(2, cascadeID))
+		if respModel != "" {
+			chat = chat.s(19, respModel)
+		}
+		if budget > 0 {
+			chat = chat.b(9, p.b(10, p.n(1, 3000).n(4, budget)))
+		}
+		msg := p.b(1, chat)
+		if plannerModel != "" {
+			msg = msg.b(3, p.s(28, plannerModel))
+		}
+		return msg
+	}
+	makeExecMeta := func(plannerModel string, budget uint64) agyProto {
+		cfg := p.b(1, p.s(28, plannerModel)).b(2, p.n(1, 50000).n(5, budget))
+		return p.b(10, cfg)
+	}
+
+	// 1) measureRows populates Measurement.ContextWindow from latest matched request.
+	scope := p.s(4, id)
+	md := p.b(1, p.n(1, 1).n(2, 20000000)).b(20, scope)
+	u := p.n(1, 14).n(4, 3).b(5, md).b(19, p.s(2, "ask"))
+	g1 := makeGenMeta(id, "0", "gemini-4-neon-r", "", 16, 100_000_000, 512_000)
+	g2 := makeGenMeta(id, "2", "gemini-4-neon-r", "gemini-4-neon-xhigh", 24, 400_000_000, 512_000)
+	turn := testTurn()
+	turn.Model = "gemini-4-neon"
+	rows := fmt.Sprintf("u|0|%x\np|1|3\np|3|3\ng|1|%x\ng|0|%x", u, g2, g1)
+	if m := db.measureRows(rows, turn, 40); m.Generation != time.Second/2 || m.ContextWindow != 512_000 {
+		t.Fatalf("measureRows ContextWindow = %+v, want 512000", m)
+	}
+
+	// Negative / sign-extended protobuf int32 (-1) and non-varint budget must be rejected.
+	badNeg := p.b(9, p.b(10, p.n(4, math.MaxUint64)))
+	if got := agyContextBudget(parseAGY(badNeg)); got != 0 {
+		t.Fatalf("accepted negative sign-extended budget: %d", got)
+	}
+	badType := p.b(9, p.b(10, p.s(4, "512000")))
+	if got := agyContextBudget(parseAGY(badType)); got != 0 {
+		t.Fatalf("accepted string-typed budget: %d", got)
+	}
+
+	// 2) Live LocalSession.ContextWindow reads gen_metadata and follows model switches.
+	emGemini := makeExecMeta("gemini-4-neon-xhigh", 512_000)
+	stmt := fmt.Sprintf(`CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT);
+INSERT INTO trajectory_meta VALUES('traj-1', '%s');
+CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+INSERT INTO gen_metadata VALUES(0, x'%x'), (1, x'%x');
+CREATE TABLE executor_metadata(idx INTEGER PRIMARY KEY, data BLOB);
+INSERT INTO executor_metadata VALUES(0, x'%x');`, id, g1, g2, emGemini)
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath, stmt).Run(); err != nil {
+		t.Fatal(err)
+	}
+	ls := Adapter{ID: "antigravity"}.LocalSession(Program{Args: []string{"acp", "--gemini-dir", gemini, "--app-data-dir", appDir}}, "", id)
+	if ls.ContextWindow == nil {
+		t.Fatal("LocalSession.ContextWindow is nil")
+	}
+	if got := ls.ContextWindow(t.Context(), "gemini-4-neon"); got != 512_000 {
+		t.Fatalf("ContextWindow(gemini-4-neon) = %d, want 512000", got)
+	}
+	if got := ls.ContextWindow(t.Context(), "claude-opus-5-5"); got != 0 {
+		t.Fatalf("mismatched model accepted budget = %d", got)
+	}
+	if got := ls.ContextWindow(t.Context(), ""); got != 0 {
+		t.Fatalf("empty model accepted budget = %d", got)
+	}
+
+	// 3a) Mid-turn after switching to Claude: executor_metadata is already Claude (840k)
+	// while gen_metadata still holds the previous Gemini turn (512k).
+	emClaude := makeExecMeta("claude-opus-5-5-high", 840_000)
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath, fmt.Sprintf("INSERT INTO executor_metadata VALUES(1, x'%x');", emClaude)).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ls.ContextWindow(t.Context(), "claude-opus-5-5"); got != 840_000 {
+		t.Fatalf("mid-switch executor_metadata ContextWindow(claude-opus-5-5) = %d, want 840000", got)
+	}
+
+	// 3b) Once Claude gen_metadata commits, both latest rows are Claude; stale Gemini returns 0.
+	gClaude := makeGenMeta(id, "4", "claude-opus-5-5-high", "claude-opus-5-5-high", 20, 200_000_000, 840_000)
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath, fmt.Sprintf("INSERT INTO gen_metadata VALUES(2, x'%x');", gClaude)).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ls.ContextWindow(t.Context(), "claude-opus-5-5"); got != 840_000 {
+		t.Fatalf("ContextWindow(claude-opus-5-5) = %d, want 840000", got)
+	}
+	if got := ls.ContextWindow(t.Context(), "gemini-4-neon"); got != 0 {
+		t.Fatalf("stale model accepted new model's budget = %d", got)
+	}
+
+	// 4) Fallback to executor_metadata when latest gen_metadata has empty/cleared model (e.g. cancelled request).
+	gEmptyModel := makeGenMeta(id, "6", "", "", 1, 100_000_000, 840_000)
+	emSonnet := makeExecMeta("claude-sonnet-5-5-medium", 840_000)
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath,
+		fmt.Sprintf("INSERT INTO gen_metadata VALUES(3, x'%x'); INSERT INTO executor_metadata VALUES(2, x'%x');", gEmptyModel, emSonnet)).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ls.ContextWindow(t.Context(), "claude-sonnet-5-5"); got != 840_000 {
+		t.Fatalf("executor_metadata fallback ContextWindow = %d, want 840000", got)
+	}
+
+	// 5) executor_metadata fallback must reject mismatched trajectory_meta.cascade_id.
+	if err := exec.Command(cli, "-init", os.DevNull, dbPath, "UPDATE trajectory_meta SET cascade_id='other-id';").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ls.ContextWindow(t.Context(), "claude-sonnet-5-5"); got != 0 {
+		t.Fatalf("executor_metadata fallback accepted mismatched cascade_id = %d", got)
+	}
+}

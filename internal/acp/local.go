@@ -43,9 +43,10 @@ type RequestTiming struct {
 	Usage *llm.Usage
 }
 type Measurement struct {
-	Requests   []RequestTiming
-	Generation time.Duration // total time streaming model responses, excluding tool execution
-	SessionUSD *float64
+	Requests      []RequestTiming
+	Generation    time.Duration // total time streaming model responses, excluding tool execution
+	SessionUSD    *float64
+	ContextWindow uint64 // optional effective per-request/compaction budget from local storage
 }
 
 // CompactionRecord is a locally observed compaction checkpoint read from an
@@ -79,9 +80,10 @@ func HashNormalizedUserText(text string) string {
 // Readers are bound to a specific Agent session and executable at open time.
 // There is no client-supplied file path or query in a lookup.
 type LocalSession struct {
-	SearchOutput func(context.Context, SearchRef) string
-	Measure      func(context.Context, TurnRef, uint64) Measurement
-	Compactions  func(context.Context) []CompactionRecord
+	SearchOutput  func(context.Context, SearchRef) string
+	Measure       func(context.Context, TurnRef, uint64) Measurement
+	Compactions   func(context.Context) []CompactionRecord
+	ContextWindow func(context.Context, string) uint64
 }
 
 func (a Adapter) LocalSession(p Program, cwd, id string) LocalSession {
