@@ -14,7 +14,7 @@ import (
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
-const envHelp = `Usage: pi env <command> [args...]
+const envHelp = `Usage: pi-go env <command> [args...]
 
 Commands:
   list [--json]                                         List configured environments (no network I/O)
@@ -33,15 +33,15 @@ Commands:
 Run any subcommand with --help for details.
 `
 
-const envUseHelp = `Usage: pi env use <id> [cwd] [--cwd <dir>] [--json]
+const envUseHelp = `Usage: pi-go env use <id> [cwd] [--cwd <dir>] [--json]
 
 Switches the active execution environment and working directory for subsequent
-tool calls. When invoked during an active agent turn, the change is accepted
-immediately and takes effect on the next turn after the current tool batch
-completes.
+tool calls (read/bash/edit/write/terminal/grep/find/ls). Any sibling tool calls
+issued in the same parallel batch still run in the previous environment; all
+subsequent tool calls run in the target environment.
 `
 
-const envExecHelp = `Usage: pi env exec <id> [--cwd <dir>] [--] <cmd...>
+const envExecHelp = `Usage: pi-go env exec <id> [--cwd <dir>] [--] <cmd...>
 
 Runs a stateless one-shot command on the target environment without switching
 the session's active environment. Core host environment variables are never
@@ -94,7 +94,7 @@ func executeEnvList(deps Deps, args []string) (string, error) {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env list [--json]\n", nil
+			return "Usage: pi-go env list [--json]\n", nil
 		}
 		return "", err
 	}
@@ -147,7 +147,7 @@ func executeEnvInfo(deps Deps, args []string) (string, error) {
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env info <id> [--json]\n", nil
+			return "Usage: pi-go env info <id> [--json]\n", nil
 		}
 		return "", err
 	}
@@ -235,9 +235,9 @@ func executeEnvUse(ctx context.Context, deps Deps, args []string) (string, error
 	switch result.State {
 	case "accepted":
 		if result.CWD != "" {
-			return fmt.Sprintf("Environment switch to %s (cwd: %s) accepted; it will take effect on the next turn after the current tool batch finishes.", result.EnvironmentID, result.CWD), nil
+			return fmt.Sprintf("Switched active environment to %s (cwd: %s). Subsequent tool calls now run in %s (any sibling tool calls in the same batch ran in the previous environment).", result.EnvironmentID, result.CWD, result.EnvironmentID), nil
 		}
-		return fmt.Sprintf("Environment switch to %s accepted; it will take effect on the next turn after the current tool batch finishes.", result.EnvironmentID), nil
+		return fmt.Sprintf("Switched active environment to %s. Subsequent tool calls now run in %s (any sibling tool calls in the same batch ran in the previous environment).", result.EnvironmentID, result.EnvironmentID), nil
 	case "completed":
 		return fmt.Sprintf("Active environment switched to %s (cwd: %s).", result.EnvironmentID, result.CWD), nil
 	default:
@@ -396,7 +396,7 @@ func executeEnvRead(ctx context.Context, deps Deps, args []string) (string, erro
 	limit := fs.Int("limit", 0, "maximum lines to read")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env read <id> <path> [--offset N] [--limit N]\n", nil
+			return "Usage: pi-go env read <id> <path> [--offset N] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -428,7 +428,7 @@ func executeEnvWrite(ctx context.Context, deps Deps, args []string, stdin string
 	contentFlag := fs.String("content", "", "file content (defaults to stdin)")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env write <id> <path> [--content TEXT]\n(Reads content from stdin when --content is omitted.)\n", nil
+			return "Usage: pi-go env write <id> <path> [--content TEXT]\n(Reads content from stdin when --content is omitted.)\n", nil
 		}
 		return "", err
 	}
@@ -456,7 +456,7 @@ func executeEnvEdit(ctx context.Context, deps Deps, args []string) (string, erro
 	newText := fs.String("new", "", "replacement text")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env edit <id> <path> --old TEXT --new TEXT\n", nil
+			return "Usage: pi-go env edit <id> <path> --old TEXT --new TEXT\n", nil
 		}
 		return "", err
 	}
@@ -485,7 +485,7 @@ func executeEnvLs(ctx context.Context, deps Deps, args []string) (string, error)
 	limit := fs.Int("limit", 0, "maximum number of entries")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env ls <id> [path] [--limit N]\n", nil
+			return "Usage: pi-go env ls <id> [path] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -522,7 +522,7 @@ func executeEnvGrep(ctx context.Context, deps Deps, args []string) (string, erro
 	limit := fs.Int("limit", 0, "maximum matches")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env grep <id> <pattern> [path] [--glob G] [-i] [--literal] [--context N] [--limit N]\n", nil
+			return "Usage: pi-go env grep <id> <pattern> [path] [--glob G] [-i] [--literal] [--context N] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -570,7 +570,7 @@ func executeEnvFind(ctx context.Context, deps Deps, args []string) (string, erro
 	limit := fs.Int("limit", 0, "maximum results")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi env find <id> <pattern> [path] [--limit N]\n", nil
+			return "Usage: pi-go env find <id> <pattern> [path] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -599,7 +599,7 @@ func executeEnvFind(ctx context.Context, deps Deps, args []string) (string, erro
 
 func executeEnvCopy(ctx context.Context, deps Deps, args []string) (string, error) {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		return "Usage: pi env cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>\n", nil
+		return "Usage: pi-go env cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>\n", nil
 	}
 	if len(args) != 2 {
 		return "", fmt.Errorf("env cp requires <srcEnv>:<srcPath> <dstEnv>:<dstPath>")

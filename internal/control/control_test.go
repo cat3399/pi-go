@@ -315,7 +315,7 @@ func TestControlEnvCommands(t *testing.T) {
 		t.Fatalf("env info missing = %v, want ErrNotFound", err)
 	}
 
-	// 3. env use (accepted during active run mentions next turn)
+	// 3. env use (mid-run accepted switch returns clear present-tense guidance for subsequent tool calls)
 	useOut, err := control.Execute(ctx, deps, []string{"env", "use", "gpu-1", remoteDir}, "", nil)
 	if err != nil {
 		t.Fatalf("env use: %v", err)
@@ -323,8 +323,17 @@ func TestControlEnvCommands(t *testing.T) {
 	if lastSwitch.envID != "gpu-1" || lastSwitch.cwd != remoteDir {
 		t.Fatalf("switch args = %+v", lastSwitch)
 	}
-	if !strings.Contains(strings.ToLower(useOut), "next turn") {
-		t.Fatalf("env use accepted message must state switch takes effect on next turn: %q", useOut)
+	wantUse := "Switched active environment to gpu-1 (cwd: " + remoteDir + "). Subsequent tool calls now run in gpu-1"
+	if !strings.Contains(useOut, wantUse) || strings.Contains(strings.ToLower(useOut), "next turn") {
+		t.Fatalf("env use output = %q, want %q without confusing 'next turn'", useOut, wantUse)
+	}
+	useJSONOut, err := control.Execute(ctx, deps, []string{"env", "use", "gpu-1", remoteDir, "--json"}, "", nil)
+	if err != nil {
+		t.Fatalf("env use --json: %v", err)
+	}
+	var useRes agent.EnvironmentChangeResult
+	if err := json.Unmarshal([]byte(useJSONOut), &useRes); err != nil || useRes.State != "accepted" || useRes.EnvironmentID != "gpu-1" || useRes.CWD != remoteDir {
+		t.Fatalf("env use --json = %q (parsed=%+v err=%v)", useJSONOut, useRes, err)
 	}
 	if _, err := control.Execute(ctx, deps, []string{"env", "use", "does-not-exist"}, "", nil); !errors.Is(err, env.ErrNotFound) {
 		t.Fatalf("env use nonexistent = %v, want ErrNotFound", err)

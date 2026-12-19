@@ -731,9 +731,9 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 		}
 		return targetDriver, normalizedID, resolvedCWD, nil
 	}
-	envPreflight := func(preflightCtx context.Context, targetEnvID, targetCWD string) error {
-		_, _, _, err := resolveAndValidateEnvTarget(preflightCtx, targetEnvID, targetCWD)
-		return err
+	envPreflight := func(preflightCtx context.Context, targetEnvID, targetCWD string) (string, error) {
+		_, _, resolvedCWD, err := resolveAndValidateEnvTarget(preflightCtx, targetEnvID, targetCWD)
+		return resolvedCWD, err
 	}
 	envSwitcher := func(switchCtx context.Context, targetEnvID, targetCWD string) (agent.EnvironmentSwitchTarget, error) {
 		targetDriver, normalizedID, resolvedCWD, valErr := resolveAndValidateEnvTarget(switchCtx, targetEnvID, targetCWD)

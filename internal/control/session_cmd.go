@@ -11,7 +11,7 @@ import (
 	"github.com/cat3399/pi-go/internal/session"
 )
 
-const sessionHelp = `Usage: pi session <command> [options]
+const sessionHelp = `Usage: pi-go session <command> [options]
 
 Commands:
   info [--json]            Show live metadata, environment, model, and thinking level
@@ -23,7 +23,7 @@ Accepted context changes run after the current tool batch at the next settled
 turn boundary; ` + "`session context status`" + ` reports completion.
 `
 
-const sessionHistoryHelp = `Usage: pi session history <read|search|windows> [options]
+const sessionHistoryHelp = `Usage: pi-go session history <read|search|windows> [options]
 
   read [--id ID] [--view dialogue|raw] [--entry ID ...]
   search [QUERY | --query QUERY] [--id ID] [--view dialogue|raw] [--case-sensitive]
@@ -33,7 +33,7 @@ Range options: --window initial|current|ID, --leaf ID, --from ID, --to ID,
 --limit N (complete matching records; 0 means all), --json.
 `
 
-const sessionContextHelp = `Usage: pi session context <status|new|compact> [options]
+const sessionContextHelp = `Usage: pi-go session context <status|new|compact> [options]
 
   status [--json]
   new (--handoff-stdin | --handoff TEXT | --handoff-file PATH) [--request-id ID] [--json]
@@ -94,7 +94,7 @@ func executeSessionInfo(deps Deps, args []string, defaultJSON bool) (string, err
 	jsonOut := fs.Bool("json", defaultJSON, "JSON output")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi session info [--json]\n", nil
+			return "Usage: pi-go session info [--json]\n", nil
 		}
 		return "", err
 	}
@@ -147,7 +147,7 @@ func executeSessionList(deps Deps, args []string, defaultJSON bool) (string, err
 	jsonOut := fs.Bool("json", defaultJSON, "JSON output")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi session list [--json]\n", nil
+			return "Usage: pi-go session list [--json]\n", nil
 		}
 		return "", err
 	}
@@ -200,7 +200,7 @@ func executeSessionContext(ctx context.Context, deps Deps, args []string, stdin 
 		jsonOut := fs.Bool("json", defaultJSON, "JSON output")
 		if err := parseInterleavedFlags(fs, args[1:]); err != nil {
 			if isHelpErr(err) {
-				return "Usage: pi session context status [--json]\n", nil
+				return "Usage: pi-go session context status [--json]\n", nil
 			}
 			return "", err
 		}

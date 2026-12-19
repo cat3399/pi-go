@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const rootHelp = `Usage: pi <command> [args...]
+const rootHelp = `Usage: pi-go <command> [args...]
 
 Commands:
   env --help       Inspect, switch, and operate across execution environments

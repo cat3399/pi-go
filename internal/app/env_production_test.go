@@ -380,12 +380,13 @@ func TestProductionAssemblyWithRemoteWorkerControlToolEnvSwitchSecurityAndArtifa
 		}
 	}
 
-	// 2. Turn 1: env list worked, env use returned accepted/next turn, same-batch bash stayed local.
+	// 2. Turn 1: env list worked, env use returned clear switch confirmation with resolved cwd, same-batch bash stayed local.
 	if !strings.Contains(outputsCopy["call_list"], "remote-box") {
 		t.Fatalf("call_list = %q", outputsCopy["call_list"])
 	}
-	if !strings.Contains(strings.ToLower(outputsCopy["call_use"]), "next turn") {
-		t.Fatalf("call_use = %q", outputsCopy["call_use"])
+	wantUseOut := "Switched active environment to remote-box (cwd: " + realWorkerDir + "). Subsequent tool calls now run in remote-box"
+	if !strings.Contains(outputsCopy["call_use"], wantUseOut) {
+		t.Fatalf("call_use = %q, want substring %q", outputsCopy["call_use"], wantUseOut)
 	}
 	if !strings.Contains(outputsCopy["call_same_batch"], "pwd="+realLocalDir) || !strings.Contains(outputsCopy["call_same_batch"], "worker=\n") {
 		t.Fatalf("same-batch bash should have stayed on local env: %q", outputsCopy["call_same_batch"])
@@ -843,9 +844,9 @@ func TestProductionPreflightMidTurnAndNavigateTreeOfflineFailClosed(t *testing.T
 		case "offline_nav":
 			switch curTurn {
 			case 1:
-				// P0-3: workspace bash MUST fail closed (never touch local!) while pi env use local recovers!
+				// P0-3: workspace bash MUST fail closed (never touch local!) while pi-go env use local (without explicit cwd) recovers and reports the resolved default cwd!
 				bashArgs, _ := json.Marshal(map[string]any{"command": `touch ` + filepath.Join(realLocalDir, "MUST_NOT_EXIST")})
-				recoverArgs, _ := json.Marshal(map[string]any{"args": []string{"env", "use", "local", realLocalDir}})
+				recoverArgs, _ := json.Marshal(map[string]any{"args": []string{"env", "use", "local"}})
 				emitToolCallsSSE(t, w,
 					struct{ id, name, args string }{"call_offline_bash", "bash", string(bashArgs)},
 					struct{ id, name, args string }{"call_pi_recover_local", "pi-go", string(recoverArgs)},
@@ -960,8 +961,12 @@ func TestProductionPreflightMidTurnAndNavigateTreeOfflineFailClosed(t *testing.T
 	}
 	mu.Lock()
 	offlineBashOut := allToolOutputs["call_offline_bash"]
+	recoverOut := allToolOutputs["call_pi_recover_local"]
 	recoveredBashOut := allToolOutputs["call_recovered_bash"]
 	mu.Unlock()
+	if wantRecover := "Switched active environment to local (cwd: " + realLocalDir + ")"; !strings.Contains(recoverOut, wantRecover) {
+		t.Fatalf("call_pi_recover_local = %q, want resolved cwd confirmation %q", recoverOut, wantRecover)
+	}
 	if !strings.Contains(strings.ToLower(offlineBashOut), "offline") {
 		t.Fatalf("call_offline_bash = %q, want offline error", offlineBashOut)
 	}

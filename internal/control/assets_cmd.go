@@ -15,7 +15,7 @@ import (
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
-const docsHelp = `Usage: pi docs <command> [args...]
+const docsHelp = `Usage: pi-go docs <command> [args...]
 
 Commands:
   list [subdir]                          List Core pi-go documentation files
@@ -23,7 +23,7 @@ Commands:
                                          Read a Core documentation file (e.g. README.md or usage.md)
 `
 
-const skillHelp = `Usage: pi skill <command> [args...]
+const skillHelp = `Usage: pi-go skill <command> [args...]
 
 Commands:
   list                                   List Core global skills
@@ -31,7 +31,7 @@ Commands:
                                          Read a Core global skill's SKILL.md or a supporting file
 `
 
-const artifactHelp = `Usage: pi artifact <command> [args...]
+const artifactHelp = `Usage: pi-go artifact <command> [args...]
 
 Commands:
   read <ref> [--offset N] [--limit N] [--json]
@@ -62,7 +62,7 @@ func executeDocsList(assets CoreAssetAccess, args []string) (string, error) {
 	fs := newSilentFlagSet("docs list")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi docs list [subdir]\n", nil
+			return "Usage: pi-go docs list [subdir]\n", nil
 		}
 		return "", err
 	}
@@ -139,7 +139,7 @@ func executeDocsRead(assets CoreAssetAccess, args []string) (string, error) {
 	limit := fs.Int("limit", tool.DefaultFilesystemMaxLines, "maximum lines to read")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi docs read <relpath> [--offset N] [--limit N]\n", nil
+			return "Usage: pi-go docs read <relpath> [--offset N] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -228,7 +228,7 @@ func executeSkillList(assets CoreAssetAccess, args []string) (string, error) {
 	fs := newSilentFlagSet("skill list")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi skill list\n", nil
+			return "Usage: pi-go skill list\n", nil
 		}
 		return "", err
 	}
@@ -259,7 +259,7 @@ func executeSkillRead(assets CoreAssetAccess, args []string) (string, error) {
 	limit := fs.Int("limit", tool.DefaultFilesystemMaxLines, "maximum lines to read")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi skill read <name> [relpath] [--offset N] [--limit N]\n", nil
+			return "Usage: pi-go skill read <name> [relpath] [--offset N] [--limit N]\n", nil
 		}
 		return "", err
 	}
@@ -505,7 +505,7 @@ func executeArtifact(ctx context.Context, deps Deps, args []string) (string, err
 	jsonOut := fs.Bool("json", false, "JSON output")
 	if err := parseInterleavedFlags(fs, args[1:]); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi artifact read <ref> [--offset N] [--limit N] [--json]\n", nil
+			return "Usage: pi-go artifact read <ref> [--offset N] [--limit N] [--json]\n", nil
 		}
 		return "", err
 	}

@@ -694,7 +694,7 @@ func TestAgentSessionNavigateTreeOfflineFailClosedAndRecovery(t *testing.T) {
 	foundPi := false
 	foundRecovered := false
 	for _, c := range gotCalls {
-		if c == "local:pi:call-pi-recover" {
+		if c == "local:pi-go:call-pi-recover" {
 			foundPi = true
 		}
 		if c == "local:work:call-work-recovered" {
@@ -780,12 +780,15 @@ func TestAgentSessionSwitchEnvironmentOnCommitDeferredAndPreflightFailInTool(t *
 		Model:          model,
 		Tool:           toolExec,
 		Tools:          []provider.ToolDefinition{piDef, workDef},
-		EnvironmentPreflight: func(_ context.Context, envID, cwd string) error {
+		EnvironmentPreflight: func(_ context.Context, envID, cwd string) (string, error) {
 			preflightCalls.Add(1)
 			if envID == "offline-target" {
-				return env.ErrOffline
+				return "", env.ErrOffline
 			}
-			return nil
+			if cwd == "" {
+				return "/resolved/default", nil
+			}
+			return cwd, nil
 		},
 		EnvironmentSwitcher: func(_ context.Context, envID, cwd string) (agent.EnvironmentSwitchTarget, error) {
 			if cancelInsideSwitcher.Load() {
@@ -840,4 +843,88 @@ func TestAgentSessionSwitchEnvironmentOnCommitDeferredAndPreflightFailInTool(t *
 		t.Fatalf("OnCommit count = %d, want 1", commitCount.Load())
 	}
 	_ = localExec
+}
+
+func TestAgentSessionMidTurnSwitchPropagatesPreflightResolvedCWD(t *testing.T) {
+	ctx := context.Background()
+	manager := newSessionManager(t)
+	model, err := newAgentModel(provider.ModelSpec{Provider: "scripted", API: "scripted", ID: "scripted-1", ContextWindow: 128000, MaxTokens: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	piDef, _ := provider.NewToolDefinition("pi-go", "pi-go", false, []byte(`{"type":"object"}`))
+	workDef, _ := provider.NewToolDefinition("work", "work", false, []byte(`{"type":"object"}`))
+
+	piCall, _ := llm.NewToolCallBlock("call-pi-use", "pi-go", []byte(`{}`))
+	turn1, err := newAssistantToolUseMessage([]llm.AssistantBlock{piCall}, mustUsage(t, 100, 20), agentTestEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workCall, _ := llm.NewToolCallBlock("call-work-remote", "work", []byte(`{}`))
+	turn2, err := newAssistantToolUseMessage([]llm.AssistantBlock{workCall}, mustUsage(t, 120, 20), agentTestEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted := newScriptedProvider(t, turn1, turn2, mustTextTerminal(t, "done on remote"))
+
+	var s *agent.AgentSession
+	var midTurnResult agent.EnvironmentChangeResult
+	var switcherCWD string
+	remoteExec := &taggedNamedTool{tag: "remote"}
+	toolExec := &taggedNamedTool{
+		tag: "local",
+		fn: func(callCtx context.Context, _, name string, _ []byte) (agent.ToolOutput, error) {
+			if name == "pi-go" {
+				var switchErr error
+				midTurnResult, switchErr = s.SwitchEnvironment(callCtx, "oci", "")
+				if switchErr != nil {
+					return agent.ToolOutput{}, switchErr
+				}
+				return agent.ToolOutput{Text: "switched:" + midTurnResult.CWD}, nil
+			}
+			return agent.ToolOutput{Text: "unexpected local"}, nil
+		},
+	}
+
+	s, err = agent.NewSession(agent.SessionConfig{
+		Provider:       scripted,
+		SessionManager: manager,
+		Model:          model,
+		Tool:           toolExec,
+		Tools:          []provider.ToolDefinition{piDef, workDef},
+		EnvironmentPreflight: func(_ context.Context, envID, cwd string) (string, error) {
+			if envID == "oci" && cwd == "" {
+				return "/root/workspace", nil
+			}
+			return cwd, nil
+		},
+		EnvironmentSwitcher: func(_ context.Context, envID, cwd string) (agent.EnvironmentSwitchTarget, error) {
+			switcherCWD = cwd
+			return agent.EnvironmentSwitchTarget{
+				EnvironmentID: envID,
+				CWD:           cwd,
+				PathStyle:     env.PathStylePOSIX,
+				Executor:      remoteExec,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+
+	res, err := s.Run(ctx, "switch to oci without explicit cwd")
+	if err != nil || !res.Succeeded() {
+		t.Fatalf("Run failed: res=%#v err=%v", res, err)
+	}
+	if midTurnResult.State != "accepted" || midTurnResult.EnvironmentID != "oci" || midTurnResult.CWD != "/root/workspace" {
+		t.Fatalf("midTurnResult = %+v, want accepted oci /root/workspace", midTurnResult)
+	}
+	if switcherCWD != "/root/workspace" {
+		t.Fatalf("EnvironmentSwitcher received cwd=%q, want /root/workspace", switcherCWD)
+	}
+	activeEnv, activeCWD := s.ActiveEnvironment()
+	if activeEnv != "oci" || activeCWD != "/root/workspace" {
+		t.Fatalf("ActiveEnvironment = (%q, %q), want (oci, /root/workspace)", activeEnv, activeCWD)
+	}
 }

@@ -41,8 +41,9 @@ type EnvironmentSwitchTarget struct {
 type EnvironmentSwitcher func(ctx context.Context, envID, cwd string) (EnvironmentSwitchTarget, error)
 
 // EnvironmentPreflight validates that a target environment and working
-// directory are reachable and valid before queuing a mid-turn switch.
-type EnvironmentPreflight func(ctx context.Context, envID, cwd string) error
+// directory are reachable and valid before queuing a mid-turn switch,
+// returning the resolved working directory when available.
+type EnvironmentPreflight func(ctx context.Context, envID, cwd string) (resolvedCWD string, err error)
 
 type pendingEnvironmentChange struct {
 	envID   string
@@ -145,15 +146,16 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 	}
 	if pending := s.pendingEnvChange; pending != nil {
 		s.unlockLifecycle()
-		if pending.envID == normalizedID && pending.cwd == cwd {
+		if pending.envID == normalizedID && (pending.cwd == cwd || cwd == "") {
 			return EnvironmentChangeResult{
 				State:         "accepted",
 				EnvironmentID: normalizedID,
-				CWD:           cwd,
+				CWD:           pending.cwd,
 			}, nil
 		}
 		return EnvironmentChangeResult{}, fmt.Errorf("%w: another environment change is pending", ErrBusy)
 	}
+	effectiveCWD := cwd
 	if run := s.run; run != nil {
 		if !run.agentPipeline || !run.acceptingQueues || context.Cause(run.ctx) != nil {
 			s.unlockLifecycle()
@@ -164,7 +166,8 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 			// so offline/invalid switches fail inside the tool call rather than
 			// aborting AgentLoop at the turn boundary.
 			s.unlockLifecycle()
-			if err := preflight(ctx, normalizedID, cwd); err != nil {
+			resolvedCWD, err := preflight(ctx, normalizedID, cwd)
+			if err != nil {
 				state := "failed"
 				if context.Cause(ctx) != nil {
 					state = "cancelled"
@@ -176,6 +179,9 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 					Error:         err.Error(),
 				}, err
 			}
+			if strings.TrimSpace(resolvedCWD) != "" {
+				effectiveCWD = resolvedCWD
+			}
 			s.lifecycleMu.Lock()
 			if s.closed || s.closing {
 				s.unlockLifecycle()
@@ -183,11 +189,11 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 			}
 			if pending := s.pendingEnvChange; pending != nil {
 				s.unlockLifecycle()
-				if pending.envID == normalizedID && pending.cwd == cwd {
+				if pending.envID == normalizedID && (pending.cwd == cwd || pending.cwd == effectiveCWD || cwd == "") {
 					return EnvironmentChangeResult{
 						State:         "accepted",
 						EnvironmentID: normalizedID,
-						CWD:           cwd,
+						CWD:           pending.cwd,
 					}, nil
 				}
 				return EnvironmentChangeResult{}, fmt.Errorf("%w: another environment change is pending", ErrBusy)
@@ -199,28 +205,28 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 				}
 				s.pendingEnvChange = &pendingEnvironmentChange{
 					envID: normalizedID,
-					cwd:   cwd,
+					cwd:   effectiveCWD,
 					run:   curRun,
 				}
 				s.unlockLifecycle()
 				return EnvironmentChangeResult{
 					State:         "accepted",
 					EnvironmentID: normalizedID,
-					CWD:           cwd,
+					CWD:           effectiveCWD,
 				}, nil
 			}
 			// Run finished while preflight was executing; fall through to idle execution.
 		} else {
 			s.pendingEnvChange = &pendingEnvironmentChange{
 				envID: normalizedID,
-				cwd:   cwd,
+				cwd:   effectiveCWD,
 				run:   run,
 			}
 			s.unlockLifecycle()
 			return EnvironmentChangeResult{
 				State:         "accepted",
 				EnvironmentID: normalizedID,
-				CWD:           cwd,
+				CWD:           effectiveCWD,
 			}, nil
 		}
 	}
@@ -231,7 +237,7 @@ func (s *AgentSession) SwitchEnvironment(ctx context.Context, envID, cwd string)
 	run := s.admitSessionRunLocked(ctx, false)
 	pending := &pendingEnvironmentChange{
 		envID:   normalizedID,
-		cwd:     cwd,
+		cwd:     effectiveCWD,
 		run:     run,
 		started: true,
 	}

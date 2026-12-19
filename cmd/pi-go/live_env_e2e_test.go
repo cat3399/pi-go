@@ -137,8 +137,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			toolName = "pi-go"
 			args = map[string]any{"args": []string{"env", "use", "oci-live", remoteRoot}}
 		case 4:
-			if !strings.Contains(lastContent, "accepted") {
-				t.Errorf("expected accepted on in-run env use, got: %s", lastContent)
+			if !strings.Contains(lastContent, "Switched active environment to oci-live") {
+				t.Errorf("expected switched confirmation on in-run env use, got: %s", lastContent)
 			}
 			// Now active on oci-live! Use native edit tool on remote file.
 			toolName = "edit"
