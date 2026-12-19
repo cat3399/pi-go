@@ -269,10 +269,10 @@ export function useApplicationController(client: ApplicationClient): Application
 
   const modelsCwdFor = useCallback((cwd: string, environmentId?: string) => {
     if (isRemoteEnvironment(environmentId)) {
-      return data.snapshot?.defaultCwd || snapshot?.defaultCwd || "";
+      return data.snapshot?.defaultCwd || "";
     }
-    return cwd || data.snapshot?.defaultCwd || snapshot?.defaultCwd || "";
-  }, [data, snapshot?.defaultCwd]);
+    return cwd || data.snapshot?.defaultCwd || "";
+  }, [data]);
 
   const loadModels = useCallback(async (cwd: string, generation = generationRef.current, environmentId?: string) => {
     const resolvedCwd = modelsCwdFor(cwd, environmentId);
