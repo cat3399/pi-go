@@ -39,7 +39,7 @@ func TestGitStatusDiffAndFileIndexContracts(t *testing.T) {
 	}
 	service := newFileTestService(t, repository)
 
-	status, err := service.GetGitStatus(context.Background(), repository)
+	status, err := service.GetGitStatus(context.Background(), "", repository)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestGitStatusDiffAndFileIndexContracts(t *testing.T) {
 	if statusByName["tracked.txt"].Status != GitStatusModified || statusByName["untracked.txt"].Status != GitStatusUntracked {
 		t.Fatalf("git files = %#v", status.Files)
 	}
-	diff, err := service.GetGitFileDiff(context.Background(), repository, filepath.Join(repository, "untracked.txt"))
+	diff, err := service.GetGitFileDiff(context.Background(), "", repository, filepath.Join(repository, "untracked.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestGitStatusDiffAndFileIndexContracts(t *testing.T) {
 		t.Fatalf("untracked diff = %#v", diff)
 	}
 
-	index, err := service.QueryFileIndex(context.Background(), repository, "")
+	index, err := service.QueryFileIndex(context.Background(), "", repository, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestGitStatusDiffAndFileIndexContracts(t *testing.T) {
 	if !files["tracked.txt"] || !files["untracked.txt"] || !files["components/ChatInput.tsx"] || files["ignored.log"] {
 		t.Fatalf("file index = %#v", index)
 	}
-	query, err := service.QueryFileIndex(context.Background(), repository, "chinp")
+	query, err := service.QueryFileIndex(context.Background(), "", repository, "chinp")
 	if err != nil {
 		t.Fatal(err)
 	}

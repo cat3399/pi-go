@@ -28,6 +28,7 @@ type Status string
 
 const (
 	StatusOnline     Status = "online"
+	StatusReady      Status = "ready"
 	StatusOffline    Status = "offline"
 	StatusConnecting Status = "connecting"
 	StatusError      Status = "error"
@@ -175,6 +176,9 @@ func (c Config) Validate() error {
 		if c.Docker == nil || strings.TrimSpace(c.Docker.Container) == "" {
 			return fmt.Errorf("%w: docker container is required", ErrInvalidConfig)
 		}
+		if !isValidDockerContainerName(c.Docker.Container) {
+			return fmt.Errorf("%w: invalid docker container %q", ErrInvalidConfig, c.Docker.Container)
+		}
 	case DriverWorker:
 		if id == LocalID {
 			return fmt.Errorf("%w: %q is reserved for the local driver", ErrInvalidConfig, LocalID)
@@ -191,6 +195,30 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// isValidDockerContainerName validates container names/IDs against
+// ^[A-Za-z0-9][A-Za-z0-9_.-]*$ to prevent docker CLI option injection.
+func isValidDockerContainerName(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && ch != '_' && ch != '.' && ch != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 type Info struct {

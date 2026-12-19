@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	agentruntime "github.com/cat3399/pi-go/internal/runtime"
 	"github.com/cat3399/pi-go/internal/session"
@@ -72,6 +73,11 @@ func runApplication(
 		flushOne(stderr)
 		return ExitFailure
 	}
+	defer func() {
+		if runtime.closeOwned != nil {
+			_ = runtime.closeOwned()
+		}
+	}()
 	runContext, signals := startSignalController(ctx)
 	defer func() {
 		if signalCode, caught := signals.stopAndExitCode(); caught {
@@ -102,7 +108,7 @@ func runApplication(
 		writeDiagnostic(stderr, err)
 		return ExitFailure
 	}
-	sessionManager, err := openOrCreateSessionManager(runContext, sessionPath, runtime)
+	sessionManager, existed, err := openOrCreateSessionManager(runContext, sessionPath, runtime)
 	if err != nil {
 		if signalCode, caught := signals.exitCode(); caught {
 			return signalCode
@@ -141,6 +147,13 @@ func runApplication(
 			exitCode = ExitFailure
 		}
 	}()
+	if err := applyExplicitSessionEnvironment(runContext, productRuntime, runtime, existed); err != nil {
+		if signalCode, caught := signals.exitCode(); caught {
+			return signalCode
+		}
+		writeDiagnostic(stderr, err)
+		return ExitFailure
+	}
 	coordinator := productRuntime.Session()
 	if reportRuntimeDiagnostics(stderr, productRuntime.Diagnostics()) {
 		return ExitFailure
@@ -222,28 +235,28 @@ func openOrCreateSessionManager(
 	ctx context.Context,
 	path string,
 	runtime runtimeDependencies,
-) (*session.SessionManager, error) {
+) (*session.SessionManager, bool, error) {
 	if cause := context.Cause(ctx); cause != nil {
-		return nil, fmt.Errorf("open session %s: %w", path, cause)
+		return nil, false, fmt.Errorf("open session %s: %w", path, cause)
 	}
 	info, statErr := os.Stat(path)
 	switch {
 	case statErr == nil:
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("open session %s: path is not a regular file", path)
+			return nil, false, fmt.Errorf("open session %s: path is not a regular file", path)
 		}
 		manager, err := session.OpenSessionManagerWithOptions(path, filepath.Dir(path), "", session.ManagerOptions{Now: runtime.sessionNow, NewEntryID: runtime.newSessionEntryID})
 		if err != nil {
-			return nil, fmt.Errorf("open session %s: %w", path, err)
+			return nil, false, fmt.Errorf("open session %s: %w", path, err)
 		}
-		return manager, nil
+		return manager, true, nil
 	case errors.Is(statErr, os.ErrNotExist):
 		parent := filepath.Dir(path)
 		if err := os.MkdirAll(parent, 0o700); err != nil {
-			return nil, fmt.Errorf("prepare session directory %s: %w", parent, err)
+			return nil, false, fmt.Errorf("prepare session directory %s: %w", parent, err)
 		}
 		if cause := context.Cause(ctx); cause != nil {
-			return nil, fmt.Errorf("create session %s: %w", path, cause)
+			return nil, false, fmt.Errorf("create session %s: %w", path, cause)
 		}
 		createClock := runtime.sessionNow
 		if !runtime.sessionCreateTime.IsZero() {
@@ -261,12 +274,51 @@ func openOrCreateSessionManager(
 			NewEntryID: runtime.newSessionEntryID,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create session %s: %w", path, err)
+			return nil, false, fmt.Errorf("create session %s: %w", path, err)
 		}
-		return manager, nil
+		return manager, false, nil
 	default:
-		return nil, fmt.Errorf("inspect session %s: %w", path, statErr)
+		return nil, false, fmt.Errorf("inspect session %s: %w", path, statErr)
 	}
+}
+
+func applyExplicitSessionEnvironment(
+	ctx context.Context,
+	productRuntime *agentruntime.Runtime,
+	deps runtimeDependencies,
+	existed bool,
+) error {
+	if !existed || deps.explicitEnvironmentID == "" || productRuntime == nil || productRuntime.Session() == nil {
+		return nil
+	}
+	targetEnvID := env.NormalizeID(deps.explicitEnvironmentID)
+	targetCWD := strings.TrimSpace(deps.explicitWorkingDir)
+	if targetEnvID == env.LocalID && targetCWD != "" && deps.workingDir != "" {
+		targetCWD = deps.workingDir
+	}
+	current := productRuntime.Session()
+	curEnvID, curCWD := current.ActiveEnvironment()
+	curEnvID = env.NormalizeID(curEnvID)
+	sameEnv := curEnvID == targetEnvID
+	sameCWD := targetCWD == "" || targetCWD == curCWD
+	if sameEnv && !sameCWD && targetEnvID != env.LocalID && deps.pathStyle != "" {
+		sameCWD = env.CleanPath(deps.pathStyle, targetCWD) == env.CleanPath(deps.pathStyle, curCWD)
+	}
+	if sameEnv && sameCWD {
+		return nil
+	}
+	result, err := current.SwitchEnvironmentWithSource(ctx, targetEnvID, targetCWD, "user")
+	if err != nil {
+		return fmt.Errorf("switch session environment to %q: %w", targetEnvID, err)
+	}
+	if result.State == "failed" || result.State == "cancelled" {
+		msg := strings.TrimSpace(result.Error)
+		if msg == "" {
+			msg = fmt.Sprintf("environment switch to %q %s", targetEnvID, result.State)
+		}
+		return errors.New(msg)
+	}
+	return nil
 }
 
 func renderTerminal(terminal llm.AssistantTerminal, stdout, stderr io.Writer) int {

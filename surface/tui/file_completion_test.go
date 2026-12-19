@@ -16,7 +16,7 @@ type fileCompletionTestAPI struct {
 	query  string
 }
 
-func (a *fileCompletionTestAPI) QueryFileIndexInEnv(_ context.Context, envID, cwd, query string) (application.FileIndexResult, error) {
+func (a *fileCompletionTestAPI) QueryFileIndex(_ context.Context, envID, cwd, query string) (application.FileIndexResult, error) {
 	a.envID, a.cwd, a.query = envID, cwd, query
 	return a.result, a.err
 }

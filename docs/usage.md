@@ -4,13 +4,14 @@
 pi-go --version
 pi-go --help
 pi-go run --model openai/gpt-4.1 -p "检查当前项目的构建配置"
+pi-go run --env dev-linux --model openai/gpt-4.1 -p "检查远端构建日志"
 pi-go tui --cwd /path/to/project
-pi-go rpc --cwd /path/to/project
+pi-go tui --env dev-linux --cwd /srv/app
+pi-go rpc --cwd /path/to/project --env dev-linux
 ```
 
 模型需要有可用的[认证](providers.md)。`run` 要求显式提供 `-p`，结束后退出；`tui` 提供
-持续交互；`rpc` 提供 JSONL 命令与事件。CLI 用 `--session /path/to/session.jsonl` 打开或建立
-指定会话。TUI 用 `--session <session-id>` 打开已有会话，也可以使用 `/resume`。
+持续交互；`rpc` 提供 JSONL 命令与事件。原生 `run`、`rpc` 与 `tui` 均支持 `--env <id>` 指定目标执行环境（默认 `local`），新建会话与打开已有会话时均可生效（在已有会话上同时传 `--env` 会在打开时切换活跃环境）；CLI `run` / `rpc` 用 `--session /path/to/session.jsonl` 打开或建立指定会话，TUI 用 `--session <session-id>` 打开已有会话，也可以使用 `/resume`。
 
 Web 入口需要带 Web UI 的构建：
 
@@ -53,7 +54,7 @@ Web、桌面和移动端默认使用原生 pi-go，也可通过 ACP 接入 Antig
 3. 在新对话的模型菜单里选择后端和模型。首次发送即锁定后端，之后仍可切换该后端支持的模型和推理强度。
 
 关闭「用于新对话」不影响已有会话。完整对话由外部 Agent 保存，pi-go 只保存会话索引和统计。
-启动外部 Agent 时，pi-go 会通过追加指令提供宿主说明、本地文档路径、多环境入口指引与受信任的 `APPEND_SYSTEM.md`（不覆盖基础提示，也不重复注入项目 `AGENTS.md`）；当会话指向远端执行环境时，外部 Agent 在控制面本地隔离 scratch 目录启动，通过 `"$PI_EXECUTABLE" env ...` 跨环境操作目标机器。变量与实时状态查询见[版本、运行状态与本地源码](self-knowledge.md)和[执行环境与多机协作](environments.md)。
+启动外部 Agent 时，pi-go 会通过追加指令提供宿主说明、本地文档路径、多环境入口指引与受信任的 `APPEND_SYSTEM.md`（不覆盖基础提示，也不重复注入项目 `AGENTS.md`）；当会话指向远端执行环境时，外部 Agent 在控制面本地隔离 scratch 目录启动。外部会话不持有可切换的会话级活跃执行环境，始终按需通过 `"$PI_EXECUTABLE" env ...` 跨环境操作目标机器。变量与实时状态查询见[版本、运行状态与本地源码](self-knowledge.md)和[执行环境与多机协作](environments.md)。
 删除会话时，若外部 Agent 握手声明支持 `session/delete`（如 OpenCode），会同步删除远端会话；否则界面显示“从 pi-go 移除”，仅删除本地绑定。
 运行期间继续发送消息遵循「设置 → 输入 → 任务运行时发送」的设置：支持运行中插话的外部 Agent（如 Antigravity 1.5+、OpenCode 2.4+）可直接插入当前运行，否则自动排入 Follow-up 队列在当前轮结束后顺序发送（支持 `/clear-queue` 清空等待队列）。
 外部会话在对话末尾且服务端声明 `session/fork` 时支持直接分支（含 `/clone`），不支持从历史消息中间分支。
@@ -73,23 +74,24 @@ pi-go run --resume "$SESSION_ID" -p "继续修复"
 ```sh
 pi-go env list
 pi-go env add --id dev-linux --driver ssh --host dev.example.com --user ubuntu --cwd /srv/app
+pi-go env test dev-linux
 pi-go env exec dev-linux -- uname -a
 pi-go env cp local:./README.md dev-linux:/tmp/README.md
 pi-go worker --hub https://hub.example.com --token "$PI_WORKER_TOKEN" --id mac-box
 ```
 
-完整的多机接入、零预装 SSH/Docker 驱动、反向 Worker 配对及单会话跨环境切换见[执行环境与多机协作](environments.md)。
+`pi-go env test <id> [--json]` 支持独立探测已配置环境，在外部 ACP 会话内则自动通过控制面 loopback 桥探测实时连接池与在线 Worker。完整的多机接入、状态语义、零预装 SSH/Docker 驱动、反向 Worker 配对及单会话跨环境切换见[执行环境与多机协作](environments.md)。
 
 ## 上下文与历史
 
 ```sh
-pi-go session list
-pi-go session --id <session-id> info
+pi-go session list --json
+pi-go session info --id <session-id> --json
 pi-go session --id <session-id> history read --view dialogue
 pi-go session --file /path/to/session.jsonl history search '关键词'
 ```
 
-原生会话中的模型通过内置 `pi-go` 控制工具查询当前会话、提交短交接后换窗，或请求当前 Agent 准备并提交交接（外部 ACP 会话通过 `"$PI_EXECUTABLE" session`）。新窗口保留最新交接和未处理输入，原始历史仍可按 entry ID 读取。
+`pi-go session info` 与 `list` 支持将 `--json`、`--id`、`--agent-dir` 放在子命令前或后（例如 `pi-go session --json list` 或 `pi-go session list --json`）；CLI `pi-go session info --id <id>` 可检查任意已保存会话，而原生会话中内置 `pi-go` 控制工具的 `session info` 仅检查当前活跃会话（拒绝其他会话 `--id`）。原生会话中的模型通过内置 `pi-go` 控制工具查询当前会话、提交短交接后换窗，或请求当前 Agent 准备并提交交接（外部 ACP 会话通过 `"$PI_EXECUTABLE" session`）。新窗口保留最新交接和未处理输入，原始历史仍可按 entry ID 读取。
 运行中的请求先返回 accepted，交接提交在工具批次落盘后生效；通过 `context status` 检查结果。完整命令与语义见
 [上下文管理与历史读取](context-management.md)。
 

@@ -1,16 +1,18 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/hexops/gotextdiff/myers"
 	"golang.org/x/text/unicode/norm"
 )
@@ -30,56 +32,146 @@ func (s *FilesystemSuite) Edit(ctx context.Context, input EditInput) (ToolResult
 			return inputError(fmt.Errorf("%w: edits[%d] must be valid UTF-8", ErrInvalidFilesystemInput, index))
 		}
 	}
-	if s.isRemote() {
-		return s.editRemote(ctx, input)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	path, err := resolveToolPath(s.workingDir, input.Path)
+	fio, err := driverFileIO(driver)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
+	}
+	baseDir, err := s.workingDirForDriver(driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	key, err := s.localMutationKey(path)
+	targetPath, err := resolveToolPathForDriver(ctx, driver, baseDir, input.Path)
 	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
 		return ToolResult{}, err
 	}
+	key, _, err := resolveMutationKeyForDriver(ctx, driver, targetPath)
+	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
+		return ToolResult{}, err
+	}
+
+	remote := isRemoteEnv(driver)
+	maxEditBytes := s.effectiveMaxEditBytes()
+
 	var outcome ToolResult
 	err = s.mutations.with(ctx, key, func() error {
-		currentKey, err := s.localMutationKey(path)
+		currentKey, readPath, err := resolveMutationKeyForDriver(ctx, driver, targetPath)
 		if err != nil {
 			return err
 		}
 		if currentKey != key {
 			return fmt.Errorf("%w: edit target changed before read", ErrFilesystemPath)
 		}
-		readPath, err := resolveMutationDestination(path)
+		rc, info, err := fio.OpenRead(ctx, readPath)
 		if err != nil {
-			return err
-		}
-		data, err := os.ReadFile(readPath)
-		if err != nil {
+			if errors.Is(err, env.ErrNotRegularFile) {
+				return fmt.Errorf("could not edit file %s: %w: %v", input.Path, ErrUnsupportedFilesystemFeature, err)
+			}
+			if failure := contextFailure(ctx); failure != nil {
+				return failure
+			}
 			return fmt.Errorf("could not edit file %s: %w", input.Path, err)
 		}
-		if err := context.Cause(ctx); err != nil {
-			return errors.Join(ErrOperationCancelled, err)
+		if info.IsDir || !info.IsRegular {
+			_ = rc.Close()
+			return fmt.Errorf("could not edit file %s: %w: not a regular file", input.Path, ErrUnsupportedFilesystemFeature)
+		}
+		if maxEditBytes > 0 && info.Size > maxEditBytes {
+			_ = rc.Close()
+			return fmt.Errorf("could not edit file %s: %w: file size %d exceeds %d byte edit limit", input.Path, ErrFilesystemReadTooLarge, info.Size, maxEditBytes)
+		}
+
+		stopCancellation := watchReadCancellation(ctx, rc)
+		data, readErr := readBoundedWithContext(ctx, rc, maxEditBytes)
+		stopCancellation()
+		_ = rc.Close()
+		if readErr != nil {
+			if failure := contextFailure(ctx); failure != nil {
+				return failure
+			}
+			return fmt.Errorf("could not edit file %s: %w", input.Path, readErr)
+		}
+		if err := contextFailure(ctx); err != nil {
+			return err
 		}
 		before := strings.ToValidUTF8(string(data), "�")
 		after, baseContent, newContent, edits, _, err := applyEditsDetailed(before, input.Edits, input.Path)
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(path, []byte(after), 0o666); err != nil {
+
+		if !remote {
+			if permErr := checkLocalFileWritable(readPath); permErr != nil {
+				return fmt.Errorf("write edited file: %w", permErr)
+			}
+		}
+
+		perm := info.Mode.Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		if err := fio.WriteAtomic(ctx, readPath, strings.NewReader(after), perm); err != nil {
+			if failure := contextFailure(ctx); failure != nil {
+				return failure
+			}
 			return fmt.Errorf("write edited file: %w", err)
 		}
-		if err := context.Cause(ctx); err != nil {
-			return errors.Join(ErrOperationCancelled, err)
+		if err := contextFailure(ctx); err != nil {
+			return err
 		}
+
 		diff, patch, firstChanged := makeEditDiff(input.Path, baseContent, newContent)
-		outcome = ToolResult{Text: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), input.Path), Details: map[string]any{"diff": diff, "patch": patch, "firstChangedLine": firstChanged}}
+		outcome = ToolResult{
+			Text: fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), input.Path),
+			Details: map[string]any{
+				"diff":             diff,
+				"patch":            patch,
+				"firstChangedLine": firstChanged,
+			},
+		}
 		return nil
 	})
 	if err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
 	return outcome, nil
+}
+
+func readBoundedWithContext(ctx context.Context, r io.Reader, maxBytes int64) ([]byte, error) {
+	var out bytes.Buffer
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		if err := contextFailure(ctx); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if maxBytes > 0 && total > maxBytes {
+				return nil, fmt.Errorf("%w: file exceeds %d byte edit limit", ErrFilesystemReadTooLarge, maxBytes)
+			}
+			out.Write(buf[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
 }
 
 type resolvedEdit struct {

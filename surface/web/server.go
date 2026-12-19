@@ -17,11 +17,12 @@ import (
 )
 
 type Options struct {
-	Version      string
-	Assets       fs.FS
-	Application  application.API
-	AllowedHosts []string
-	Password     string
+	Version         string
+	Assets          fs.FS
+	Application     application.API
+	WorkerWebSocket http.HandlerFunc
+	AllowedHosts    []string
+	Password        string
 }
 
 type Server struct {
@@ -44,7 +45,7 @@ func New(options Options) (*Server, error) {
 		writeJSON(writer, http.StatusOK, map[string]any{"capabilities": Capabilities()})
 	})
 	auth.registerRoutes(mux)
-	registerAPIRoutes(mux, options.Application)
+	registerAPIRoutesWithWorkerWS(mux, options.Application, options.WorkerWebSocket)
 	mux.HandleFunc("/api/v1/", unsupportedAPI)
 	mux.HandleFunc("/api/", unsupportedAPI)
 	if options.Assets == nil {

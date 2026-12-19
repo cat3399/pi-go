@@ -864,7 +864,7 @@ func (m *Model) slashArgumentCompletions() map[string][]slashCommand {
 		if len(envs) > 0 {
 			envArgs := make([]slashCommand, 0, len(envs))
 			for _, info := range envs {
-				descParts := []string{string(info.Driver), string(info.Status)}
+				descParts := []string{string(info.Driver), formatEnvironmentStatusLabel(info)}
 				if info.DefaultCWD != "" {
 					descParts = append(descParts, info.DefaultCWD)
 				}
@@ -921,18 +921,49 @@ func (m *Model) activeEnvironment() (envID, cwd string) {
 	return envID, cwd
 }
 
+func resolveEnvironmentStatus(info env.Info) env.Status {
+	if info.Status != "" {
+		return info.Status
+	}
+	if info.Driver == env.DriverLocal || env.NormalizeID(info.ID) == env.LocalID {
+		return env.StatusOnline
+	}
+	if info.Driver == env.DriverWorker {
+		return env.StatusOffline
+	}
+	return env.StatusReady
+}
+
+func formatEnvironmentStatusLabel(info env.Info) string {
+	switch status := resolveEnvironmentStatus(info); status {
+	case env.StatusOnline:
+		return "online"
+	case env.StatusReady:
+		return "ready (on-demand)"
+	case env.StatusConnecting:
+		return "connecting"
+	case env.StatusOffline:
+		return "offline"
+	case env.StatusError:
+		return "error"
+	default:
+		return string(status)
+	}
+}
+
 func (m *Model) showEnvironmentsNotice() {
 	activeEnvID, activeCWD := m.activeEnvironment()
 	var infos []env.Info
 	if m.api != nil {
 		infos = m.api.ListEnvironments()
 	}
-	lines := make([]string, 0, len(infos)+2)
+	lines := make([]string, 0, len(infos)+3)
 	activeLine := "active: " + activeEnvID
 	if activeCWD != "" {
 		activeLine += " (cwd: " + activeCWD + ")"
 	}
 	lines = append(lines, activeLine)
+	foundActive := false
 	if len(infos) == 0 {
 		lines = append(lines, "(no environments configured)")
 	} else {
@@ -940,11 +971,13 @@ func (m *Model) showEnvironmentsNotice() {
 			marker := "○"
 			if info.ID == activeEnvID {
 				marker = "●"
+				foundActive = true
 			}
+			status := resolveEnvironmentStatus(info)
 			parts := []string{
 				marker + " " + info.ID,
 				"driver=" + string(info.Driver),
-				"status=" + string(info.Status),
+				"status=" + formatEnvironmentStatusLabel(info),
 			}
 			if info.DefaultCWD != "" {
 				parts = append(parts, "defaultCwd="+info.DefaultCWD)
@@ -952,8 +985,17 @@ func (m *Model) showEnvironmentsNotice() {
 			if info.Description != "" {
 				parts = append(parts, "description="+info.Description)
 			}
+			if status == env.StatusError && strings.TrimSpace(info.LastError) != "" {
+				parts = append(parts, "error="+strings.TrimSpace(info.LastError))
+			}
 			lines = append(lines, strings.Join(parts, " · "))
 		}
+	}
+	if !foundActive && activeEnvID != "" && activeEnvID != env.LocalID {
+		lines = append(lines, "● "+activeEnvID+" · status=offline (removed)")
+		m.appendLocalNotice("Environments", strings.Join(lines, "\n"))
+		m.setStatus(fmt.Sprintf("Active environment: %s (offline / removed; %d available)", activeEnvID, len(infos)), statusWarning)
+		return
 	}
 	m.appendLocalNotice("Environments", strings.Join(lines, "\n"))
 	m.setStatus(fmt.Sprintf("Active environment: %s (%d available)", activeEnvID, len(infos)), statusInfo)

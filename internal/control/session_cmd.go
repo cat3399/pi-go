@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/cat3399/pi-go/internal/agent"
@@ -14,7 +15,7 @@ import (
 const sessionHelp = `Usage: pi-go session <command> [options]
 
 Commands:
-  info [--json]            Show live metadata, environment, model, and thinking level
+  info [--id ID] [--json]  Show live metadata, environment, model, and thinking level
   list [--json]            List saved sessions
   history --help           Read original dialogue, raw entries, or search history
   context --help           Inspect usage, submit a short handoff, or request one
@@ -40,7 +41,7 @@ const sessionContextHelp = `Usage: pi-go session context <status|new|compact> [o
   compact [--instructions TEXT] [--request-id ID] [--json]
 
 new uses an already-written short handoff without another model call.
-Original history remains readable via ` + "`pi session history`" + `.
+Original history remains readable via ` + "`pi-go session history`" + `.
 `
 
 func executeSession(ctx context.Context, deps Deps, args []string, stdin string) (string, error) {
@@ -54,47 +55,57 @@ func executeSession(ctx context.Context, deps Deps, args []string, stdin string)
 	i := 0
 	for i < len(args) {
 		arg := args[i]
-		if arg == "--json" {
+		switch {
+		case arg == "--json" || arg == "-json":
 			rootJSON = true
 			i++
-			continue
-		}
-		if arg == "--id" && i+1 < len(args) {
+		case strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json="):
+			rawVal := arg[strings.IndexByte(arg, '=')+1:]
+			parsed, err := strconv.ParseBool(rawVal)
+			if err != nil {
+				return "", fmt.Errorf("invalid boolean value %q for --json", rawVal)
+			}
+			rootJSON = parsed
+			i++
+		case arg == "--id" || arg == "-id":
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("--id requires a value")
+			}
 			rootID = args[i+1]
 			i += 2
-			continue
-		}
-		if strings.HasPrefix(arg, "--id=") {
-			rootID = strings.TrimPrefix(arg, "--id=")
+		case strings.HasPrefix(arg, "--id=") || strings.HasPrefix(arg, "-id="):
+			rootID = arg[strings.IndexByte(arg, '=')+1:]
 			i++
-			continue
+		default:
+			goto parsedRoot
 		}
-		break
 	}
+parsedRoot:
 	rest := args[i:]
 	if len(rest) == 0 || isHelpArg(rest[0]) {
 		return sessionHelp, nil
 	}
 	switch rest[0] {
 	case "info":
-		return executeSessionInfo(deps, rest[1:], rootJSON)
+		return executeSessionInfo(deps, rest[1:], rootID, rootJSON)
 	case "list":
-		return executeSessionList(deps, rest[1:], rootJSON)
+		return executeSessionList(deps, rest[1:], rootID, rootJSON)
 	case "context":
-		return executeSessionContext(ctx, deps, rest[1:], stdin, rootJSON)
+		return executeSessionContext(ctx, deps, rest[1:], stdin, rootID, rootJSON)
 	case "history":
 		return executeSessionHistory(deps, rest[1:], rootID, rootJSON)
 	default:
-		return "", fmt.Errorf("unknown session command %q (run `pi session --help`)", rest[0])
+		return "", fmt.Errorf("unknown session command %q (run `pi-go session --help`)", rest[0])
 	}
 }
 
-func executeSessionInfo(deps Deps, args []string, defaultJSON bool) (string, error) {
+func executeSessionInfo(deps Deps, args []string, defaultID string, defaultJSON bool) (string, error) {
 	fs := newSilentFlagSet("session info")
 	jsonOut := fs.Bool("json", defaultJSON, "JSON output")
+	sessionID := fs.String("id", defaultID, "target session ID")
 	if err := parseInterleavedFlags(fs, args); err != nil {
 		if isHelpErr(err) {
-			return "Usage: pi-go session info [--json]\n", nil
+			return "Usage: pi-go session info [--id ID] [--json]\n", nil
 		}
 		return "", err
 	}
@@ -104,7 +115,34 @@ func executeSessionInfo(deps Deps, args []string, defaultJSON bool) (string, err
 	if deps.Session == nil {
 		return "", fmt.Errorf("no active session available")
 	}
+	if targetID := strings.TrimSpace(*sessionID); targetID != "" && targetID != deps.Session.SessionID() {
+		return "", fmt.Errorf("session info only supports the active session (%s), not %q (use `pi-go session list` or `pi-go session history read --id %s`)", deps.Session.SessionID(), targetID, targetID)
+	}
 	info := deps.Session.LiveInfo()
+	if deps.Envs != nil && info.ActiveEnvironmentID != "" {
+		if envInfo, ok := deps.Envs.GetInfo(info.ActiveEnvironmentID); ok {
+			if info.ActiveDriver == "" && envInfo.Driver != "" {
+				info.ActiveDriver = string(envInfo.Driver)
+			}
+			if info.ActivePlatform == "" {
+				if platform := formatOSArch(envInfo.OS, envInfo.Arch); platform != "-" {
+					info.ActivePlatform = platform
+				}
+			}
+			if info.ActivePathStyle == "" && envInfo.PathStyle != "" {
+				info.ActivePathStyle = string(envInfo.PathStyle)
+			}
+			if info.ActiveStatus == "" && envInfo.Status != "" {
+				info.ActiveStatus = string(envInfo.Status)
+			}
+			if !info.ActiveOffline && envInfo.Status == env.StatusOffline {
+				info.ActiveOffline = true
+				if info.ActiveOfflineReason == "" && envInfo.LastError != "" {
+					info.ActiveOfflineReason = envInfo.LastError
+				}
+			}
+		}
+	}
 	if *jsonOut {
 		return formatJSON(info)
 	}
@@ -115,6 +153,25 @@ func executeSessionInfo(deps Deps, args []string, defaultJSON bool) (string, err
 	}
 	if info.ActiveEnvironmentID != "" {
 		fmt.Fprintf(&out, "activeEnvironment=%s\n", info.ActiveEnvironmentID)
+	}
+	if info.ActiveDriver != "" {
+		fmt.Fprintf(&out, "activeDriver=%s\n", info.ActiveDriver)
+	}
+	if info.ActivePlatform != "" {
+		fmt.Fprintf(&out, "activePlatform=%s\n", info.ActivePlatform)
+	}
+	if info.ActivePathStyle != "" {
+		fmt.Fprintf(&out, "activePathStyle=%s\n", info.ActivePathStyle)
+	}
+	if info.ActiveStatus != "" {
+		fmt.Fprintf(&out, "activeStatus=%s\n", info.ActiveStatus)
+	}
+	if info.ActiveOffline {
+		if info.ActiveOfflineReason != "" {
+			fmt.Fprintf(&out, "activeOffline=true (%s)\n", info.ActiveOfflineReason)
+		} else {
+			fmt.Fprintf(&out, "activeOffline=true\n")
+		}
 	}
 	if info.ActiveCWD != "" {
 		fmt.Fprintf(&out, "cwd=%s\n", info.ActiveCWD)
@@ -142,7 +199,7 @@ func executeSessionInfo(deps Deps, args []string, defaultJSON bool) (string, err
 	return out.String(), nil
 }
 
-func executeSessionList(deps Deps, args []string, defaultJSON bool) (string, error) {
+func executeSessionList(deps Deps, args []string, defaultID string, defaultJSON bool) (string, error) {
 	fs := newSilentFlagSet("session list")
 	jsonOut := fs.Bool("json", defaultJSON, "JSON output")
 	if err := parseInterleavedFlags(fs, args); err != nil {
@@ -153,6 +210,9 @@ func executeSessionList(deps Deps, args []string, defaultJSON bool) (string, err
 	}
 	if fs.NArg() != 0 {
 		return "", fmt.Errorf("session list takes no positional arguments")
+	}
+	if strings.TrimSpace(defaultID) != "" {
+		return "", fmt.Errorf("session list does not accept --id")
 	}
 	var (
 		values []session.SessionInfo
@@ -186,13 +246,16 @@ func executeSessionList(deps Deps, args []string, defaultJSON bool) (string, err
 	return out.String(), nil
 }
 
-func executeSessionContext(ctx context.Context, deps Deps, args []string, stdin string, defaultJSON bool) (string, error) {
+func executeSessionContext(ctx context.Context, deps Deps, args []string, stdin string, defaultID string, defaultJSON bool) (string, error) {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		return sessionContextHelp, nil
 	}
 	sub := args[0]
 	if deps.Session == nil {
 		return "", fmt.Errorf("no active session available")
+	}
+	if targetID := strings.TrimSpace(defaultID); targetID != "" && targetID != deps.Session.SessionID() {
+		return "", fmt.Errorf("session context commands only support the active session (%s), not %q", deps.Session.SessionID(), targetID)
 	}
 	switch sub {
 	case "status":
@@ -310,7 +373,7 @@ func executeSessionContext(ctx context.Context, deps Deps, args []string, stdin 
 		return out.String(), nil
 
 	default:
-		return "", fmt.Errorf("unknown session context command %q (run `pi session context --help`)", sub)
+		return "", fmt.Errorf("unknown session context command %q (run `pi-go session context --help`)", sub)
 	}
 }
 
@@ -403,7 +466,7 @@ func executeSessionHistory(deps Deps, args []string, defaultID string, defaultJS
 			return "", fmt.Errorf("session history search requires one non-empty query (positional or --query)")
 		}
 	default:
-		return "", fmt.Errorf("unknown session history command %q (run `pi session history --help`)", sub)
+		return "", fmt.Errorf("unknown session history command %q (run `pi-go session history --help`)", sub)
 	}
 
 	var (

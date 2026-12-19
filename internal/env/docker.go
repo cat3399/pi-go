@@ -23,6 +23,7 @@ type DockerDriver struct {
 	mu             sync.Mutex
 	cfg            Config
 	info           Info
+	probed         bool
 	closed         bool
 	onStatusChange func(Info)
 }
@@ -48,7 +49,7 @@ func NewDockerDriver(cfg Config) (*DockerDriver, error) {
 			Driver:      DriverDocker,
 			PathStyle:   PathStylePOSIX,
 			DefaultCWD:  cloned.DefaultCWD,
-			Status:      StatusOffline,
+			Status:      StatusReady,
 			Capabilities: Capabilities{
 				Exec:   true,
 				FileIO: true,
@@ -91,7 +92,8 @@ func (d *DockerDriver) SnapshotInfo() Info {
 func (d *DockerDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
-	d.info.Status = StatusOffline
+	d.probed = false
+	d.info.Status = StatusReady
 	d.mu.Unlock()
 	return nil
 }
@@ -118,13 +120,77 @@ func (d *DockerDriver) cliEnv(dc DockerConfig) []string {
 
 func (d *DockerDriver) ensureConnected(ctx context.Context) error {
 	d.mu.Lock()
-	online := d.info.Status == StatusOnline && !d.closed
+	if d.closed {
+		d.mu.Unlock()
+		return ErrOffline
+	}
+	ready := d.probed && d.info.Status == StatusReady
 	d.mu.Unlock()
-	if online {
+	if ready {
 		return nil
 	}
 	_, err := d.Ping(ctx)
 	return err
+}
+
+func (d *DockerDriver) recordReady() {
+	d.mu.Lock()
+	if d.closed || (d.info.Status == StatusReady && d.info.LastError == "") {
+		d.mu.Unlock()
+		return
+	}
+	d.info.Status = StatusReady
+	d.info.LastError = ""
+	out := d.info
+	out.Config = d.cfg.Redacted()
+	cb := d.onStatusChange
+	d.mu.Unlock()
+	if cb != nil {
+		cb(out)
+	}
+}
+
+func (d *DockerDriver) recordError(err error) Info {
+	d.mu.Lock()
+	d.probed = false
+	if !d.closed {
+		d.info.Status = StatusError
+		if err != nil {
+			d.info.LastError = err.Error()
+		}
+	}
+	out := d.info
+	out.Config = d.cfg.Redacted()
+	cb := d.onStatusChange
+	closed := d.closed
+	d.mu.Unlock()
+	if !closed && cb != nil {
+		cb(out)
+	}
+	return out
+}
+
+func isDockerUnreachableError(stderr string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stderr))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"no such container",
+		"no container with name or id",
+		"is not running",
+		"error response from daemon",
+		"cannot connect to the docker daemon",
+		"error during connect",
+		"permission denied while trying to connect to the docker daemon",
+		"container state improper",
+		"unable to connect to podman",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *DockerDriver) Ping(ctx context.Context) (Info, error) {
@@ -151,16 +217,7 @@ func (d *DockerDriver) Ping(ctx context.Context) (Info, error) {
 		if msg != "" {
 			err = fmt.Errorf("%w: %s", err, msg)
 		}
-		d.mu.Lock()
-		d.info.Status = StatusError
-		d.info.LastError = err.Error()
-		out := d.info
-		out.Config = d.cfg.Redacted()
-		cb := d.onStatusChange
-		d.mu.Unlock()
-		if cb != nil {
-			cb(out)
-		}
+		out := d.recordError(err)
 		return out, err
 	}
 
@@ -180,7 +237,8 @@ func (d *DockerDriver) Ping(ctx context.Context) (Info, error) {
 	if len(lines) >= 4 && strings.TrimSpace(lines[3]) != "" && d.info.DefaultCWD == "" {
 		d.info.DefaultCWD = strings.TrimSpace(lines[3])
 	}
-	d.info.Status = StatusOnline
+	d.probed = true
+	d.info.Status = StatusReady
 	d.info.LastError = ""
 	out := d.info
 	out.Config = d.cfg.Redacted()
@@ -202,55 +260,11 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	}
 	bin, dc, cfg := d.binaryAndDockerConfig()
 
-	// CRITICAL SECURITY INVARIANT: Ignore req.InheritHostEnv and req.BaseEnv!
-	// Only pass cfg.Env + req.EnvOverlay via -e K=V into the container.
-	overlay := mergeEnvOverlays(cfg.Env, req.EnvOverlay, false)
-
-	workDir := req.WorkingDir
-	if workDir == "" {
-		workDir = cfg.DefaultCWD
-	}
-
-	args := []string{"exec"}
-	if u := strings.TrimSpace(dc.User); u != "" {
-		args = append(args, "-u", u)
-	}
-	if workDir != "" {
-		args = append(args, "-w", workDir)
-	}
-	for _, kv := range overlay {
-		args = append(args, "-e", kv)
-	}
-	args = append(args, dc.Container)
-
-	// Direct argv execution: bypass sh -c completely.
-	if len(req.Args) > 0 {
-		if strings.TrimSpace(req.Args[0]) == "" {
-			return ExitStatus{}, fmt.Errorf("%w: exec args[0] is empty", ErrInvalidConfig)
-		}
-		args = append(args, req.Args...)
-		cmd := exec.Command(bin, args...)
-		cmd.Env = d.cliEnv(dc)
-		configureExecProcessGroup(cmd)
-		return runLocalCmdStreaming(ctx, cmd, sink, req.StdoutOnly)
-	}
-
-	shellPath := req.ShellPath
-	if shellPath == "" {
-		shellPath = cfg.ShellPath
-	}
-	if shellPath == "" {
-		shellPath = "sh"
-	}
-	prefix := req.CommandPrefix
-	if prefix == "" {
-		prefix = cfg.CommandPrefix
-	}
-	fullCmd := prependCommandPrefix(prefix, req.Command)
 	token := generatePGIDToken()
-	script := buildPGIDWrappedCommand(token, "", nil, fullCmd)
-	launcher := buildIsolatedPOSIXLauncher(shellPath, script)
-	args = append(args, "sh", "-c", launcher)
+	args, err := buildDockerExecArgs(dc, cfg, req, token)
+	if err != nil {
+		return ExitStatus{}, err
+	}
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = d.cliEnv(dc)
@@ -274,6 +288,7 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
 		_ = stderrW.Close()
+		d.recordError(err)
 		return ExitStatus{}, err
 	}
 	_ = stdoutW.Close()
@@ -303,9 +318,31 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 		return nil
 	}
 
-	var stderrSink OutputSink = safeSink
+	const maxStderrDiagBytes = 1024
+	var stderrDiagMu sync.Mutex
+	var stderrDiag bytes.Buffer
+	recordDiag := func(chunk []byte) {
+		stderrDiagMu.Lock()
+		if rem := maxStderrDiagBytes - stderrDiag.Len(); rem > 0 {
+			if len(chunk) > rem {
+				chunk = chunk[:rem]
+			}
+			_, _ = stderrDiag.Write(chunk)
+		}
+		stderrDiagMu.Unlock()
+	}
+
+	var stderrSink OutputSink
 	if req.StdoutOnly {
-		stderrSink = nil
+		stderrSink = func(chunk []byte) error {
+			recordDiag(chunk)
+			return nil
+		}
+	} else {
+		stderrSink = func(chunk []byte) error {
+			recordDiag(chunk)
+			return safeSink(chunk)
+		}
 	}
 	stderrFilter := newPGIDFilterWriter(token, tracker, stderrSink)
 
@@ -384,6 +421,20 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	if ctx.Err() != nil {
 		return wr.status, interruptedErr(ctx)
 	}
+	_, gotMarker := tracker.get()
+	switch {
+	case wr.err != nil:
+		d.recordError(wr.err)
+	case gotMarker || (wr.status.HasCode && wr.status.Code == 0):
+		d.recordReady()
+	case wr.status.HasCode && wr.status.Code != 0:
+		stderrDiagMu.Lock()
+		diagMsg := strings.TrimSpace(stderrDiag.String())
+		stderrDiagMu.Unlock()
+		if isDockerUnreachableError(diagMsg) {
+			d.recordError(fmt.Errorf("docker exec exit %d: %s", wr.status.Code, diagMsg))
+		}
+	}
 	return wr.status, wr.err
 }
 
@@ -413,11 +464,75 @@ func (d *DockerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 	}
 	bin, dc, cfg := d.binaryAndDockerConfig()
 
+	args := buildDockerPTYArgs(dc, cfg, opts)
+
+	envSlice := d.cliEnv(dc)
+	if envLookup(envSlice, "TERM", runtime.GOOS == "windows") == "" {
+		envSlice = append(envSlice, "TERM=xterm-256color")
+	}
+	return startLocalPTYCommand(bin, args, "", envSlice, opts.Cols, opts.Rows)
+}
+
+func buildDockerExecArgs(dc DockerConfig, cfg Config, req ExecRequest, token string) ([]string, error) {
+	// CRITICAL SECURITY INVARIANT: Ignore req.InheritHostEnv and req.BaseEnv!
+	// Only pass cfg.Env (minus UnsetEnv) + req.EnvOverlay via -e K=V into the container.
+	overlay := mergeEnvOverlaysWithUnset(cfg.Env, req.UnsetEnv, req.EnvOverlay, false)
+	unsetPrefix := posixUnsetPrefix(req.UnsetEnv, envEntriesToMap(overlay))
+
+	workDir := req.WorkingDir
+	if workDir == "" {
+		workDir = cfg.DefaultCWD
+	}
+
+	args := []string{"exec"}
+	if u := strings.TrimSpace(dc.User); u != "" {
+		args = append(args, "-u", u)
+	}
+	if workDir != "" {
+		args = append(args, "-w", workDir)
+	}
+	for _, kv := range overlay {
+		args = append(args, "-e", kv)
+	}
+	args = append(args, dc.Container)
+
+	if len(req.Args) > 0 {
+		if strings.TrimSpace(req.Args[0]) == "" {
+			return nil, fmt.Errorf("%w: exec args[0] is empty", ErrInvalidConfig)
+		}
+		// Pass req.Args strictly via POSIX positional parameters ("$@") with zero
+		// shell interpolation, while preserving container-side PGID/PID tracking.
+		script := buildPGIDWrappedCommand(token, "", nil, `exec -- "$@"`)
+		launcher := unsetPrefix + buildIsolatedPOSIXArgsLauncher(script)
+		args = append(args, "sh", "-c", launcher, "_")
+		args = append(args, req.Args...)
+	} else {
+		shellPath := req.ShellPath
+		if shellPath == "" {
+			shellPath = cfg.ShellPath
+		}
+		if shellPath == "" {
+			shellPath = "sh"
+		}
+		prefix := req.CommandPrefix
+		if prefix == "" {
+			prefix = cfg.CommandPrefix
+		}
+		fullCmd := prependCommandPrefix(prefix, req.Command)
+		script := buildPGIDWrappedCommand(token, "", nil, fullCmd)
+		launcher := unsetPrefix + buildIsolatedPOSIXLauncher(shellPath, script)
+		args = append(args, "sh", "-c", launcher)
+	}
+	return args, nil
+}
+
+func buildDockerPTYArgs(dc DockerConfig, cfg Config, opts PTYOptions) []string {
 	// CRITICAL SECURITY INVARIANT: Ignore opts.InheritHostEnv and opts.BaseEnv!
-	overlay := mergeEnvOverlays(cfg.Env, opts.EnvOverlay, false)
+	overlay := mergeEnvOverlaysWithUnset(cfg.Env, opts.UnsetEnv, opts.EnvOverlay, false)
 	if envLookup(overlay, "TERM", false) == "" {
 		overlay = append(overlay, "TERM=xterm-256color")
 	}
+	unsetPrefix := posixUnsetPrefix(opts.UnsetEnv, envEntriesToMap(overlay))
 
 	workDir := opts.WorkingDir
 	if workDir == "" {
@@ -440,16 +555,15 @@ func (d *DockerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 	}
 	args = append(args, dc.Container)
 	if shellPath != "" {
-		args = append(args, shellPath)
+		if unsetPrefix != "" {
+			args = append(args, "sh", "-c", unsetPrefix+"exec "+posixQuote(shellPath))
+		} else {
+			args = append(args, shellPath)
+		}
 	} else {
-		args = append(args, "sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi")
+		args = append(args, "sh", "-c", unsetPrefix+"if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi")
 	}
-
-	envSlice := d.cliEnv(dc)
-	if envLookup(envSlice, "TERM", runtime.GOOS == "windows") == "" {
-		envSlice = append(envSlice, "TERM=xterm-256color")
-	}
-	return startLocalPTYCommand(bin, args, "", envSlice, opts.Cols, opts.Rows)
+	return args
 }
 
 func (d *DockerDriver) FileIO() FileIO {

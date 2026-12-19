@@ -403,3 +403,149 @@ func TestLocalDriverExecArgsDirectAndStdoutOnly(t *testing.T) {
 		t.Fatalf("Exec(empty args[0]) = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestLocalDriverExecAndPTYUnsetEnvAndCfgMerge(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell env test")
+	}
+	t.Setenv("PI_HOST_SCRUB_ME", "leaked_from_host")
+	t.Setenv("PI_HOST_KEEP_ME", "kept_from_host")
+
+	drv := NewLocalDriver(Config{
+		ID:     LocalID,
+		Driver: DriverLocal,
+		Env: map[string]string{
+			"CFG_KEEP":  "from_cfg",
+			"CFG_SCRUB": "cfg_secret",
+			"BOTH_VAR":  "cfg_val",
+		},
+	})
+	defer drv.Close()
+
+	// 1. Exec scrubs UnsetEnv from host, BaseEnv, and cfg.Env, while letting EnvOverlay set explicit values.
+	var out bytes.Buffer
+	st, err := drv.Exec(context.Background(), ExecRequest{
+		Command:    `printf '%s|%s|%s|%s|%s|%s\n' "${PI_HOST_SCRUB_ME:-unset}" "${PI_HOST_KEEP_ME:-unset}" "${CFG_KEEP:-unset}" "${CFG_SCRUB:-unset}" "${BOTH_VAR:-unset}" "${RE_ADDED:-unset}"`,
+		UnsetEnv:   []string{"PI_HOST_SCRUB_ME", "CFG_SCRUB", "RE_ADDED"},
+		EnvOverlay: []string{"BOTH_VAR=overlay_val", "RE_ADDED=explicit_ok"},
+		StdoutOnly: true,
+	}, func(b []byte) error {
+		out.Write(b)
+		return nil
+	})
+	if err != nil || !st.HasCode || st.Code != 0 {
+		t.Fatalf("Exec UnsetEnv = (%+v, %v)", st, err)
+	}
+	want := "unset|kept_from_host|from_cfg|unset|overlay_val|explicit_ok"
+	if got := strings.TrimSpace(out.String()); got != want {
+		t.Fatalf("Exec env = %q, want %q", got, want)
+	}
+
+	// 2. Non-nil empty BaseEnv with InheritHostEnv=false MUST NOT inherit host env.
+	var emptyOut bytes.Buffer
+	st, err = drv.Exec(context.Background(), ExecRequest{
+		Args:           []string{"/bin/sh", "-c", `printf '%s|%s\n' "${PI_HOST_KEEP_ME:-unset}" "${CFG_KEEP:-unset}"`},
+		InheritHostEnv: false,
+		BaseEnv:        []string{},
+		UnsetEnv:       []string{"CFG_KEEP"},
+		StdoutOnly:     true,
+	}, func(b []byte) error {
+		emptyOut.Write(b)
+		return nil
+	})
+	if err != nil || !st.HasCode || st.Code != 0 {
+		t.Fatalf("Exec empty BaseEnv = (%+v, %v)", st, err)
+	}
+	if got := strings.TrimSpace(emptyOut.String()); got != "unset|unset" {
+		t.Fatalf("Exec empty BaseEnv leaked: %q", got)
+	}
+
+	// 3. OpenPTY scrubs UnsetEnv and applies cfg.Env + EnvOverlay consistently.
+	sess, err := drv.OpenPTY(context.Background(), PTYOptions{
+		ShellPath:  "/bin/sh",
+		Cols:       80,
+		Rows:       24,
+		UnsetEnv:   []string{"PI_HOST_SCRUB_ME", "CFG_SCRUB"},
+		EnvOverlay: []string{"PTY_OV=yes"},
+	})
+	if err != nil {
+		t.Fatalf("OpenPTY: %v", err)
+	}
+	defer sess.Close()
+
+	var ptyBuf bytes.Buffer
+	var ptyMu sync.Mutex
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, rErr := sess.Read(tmp)
+			if n > 0 {
+				ptyMu.Lock()
+				ptyBuf.Write(tmp[:n])
+				ptyMu.Unlock()
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	_, _ = sess.Write([]byte(`printf 'PTY:%s|%s|%s|%s\n' "${PI_HOST_SCRUB_ME:-unset}" "${CFG_SCRUB:-unset}" "${CFG_KEEP:-unset}" "${PTY_OV:-unset}"` + "\nexit 0\n"))
+	_, _ = sess.Wait()
+	_ = sess.Close()
+	<-readDone
+	ptyMu.Lock()
+	ptyOut := ptyBuf.String()
+	ptyMu.Unlock()
+	if !strings.Contains(ptyOut, "PTY:unset|unset|from_cfg|yes") {
+		t.Fatalf("OpenPTY env mismatch: %q", ptyOut)
+	}
+}
+
+func TestLocalDriverAllowedRootsNonExistentUnderSymlinkedAncestor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinked ancestor AllowedRoots test")
+	}
+	ctx := context.Background()
+	realBase := t.TempDir()
+	linkContainer := t.TempDir()
+	symBase := filepath.Join(linkContainer, "sym-tmp")
+	if err := os.Symlink(realBase, symBase); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	// Configure AllowedRoots with a path that does NOT yet exist beneath a symlinked
+	// ancestor (mirroring macOS /tmp/new-root -> /private/tmp/new-root).
+	futureRootViaLink := filepath.Join(symBase, "new-root")
+	futureRootReal := filepath.Join(realBase, "new-root")
+	drv := NewLocalDriverWithRoots(Config{ID: "sym-confined", Driver: DriverLocal}, []string{futureRootViaLink})
+	defer drv.Close()
+
+	fio := drv.FileIO()
+	if err := fio.MkdirAll(ctx, futureRootViaLink, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q) under symlinked ancestor failed: %v", futureRootViaLink, err)
+	}
+	targetFile := filepath.Join(futureRootViaLink, "ok.txt")
+	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("allowed-ok"), 0o600); err != nil {
+		t.Fatalf("WriteAtomic(%q): %v", targetFile, err)
+	}
+	// Reading via either the symlinked path or resolved real path succeeds.
+	for _, p := range []string{targetFile, filepath.Join(futureRootReal, "ok.txt")} {
+		rc, _, err := fio.OpenRead(ctx, p)
+		if err != nil {
+			t.Fatalf("OpenRead(%q): %v", p, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || string(data) != "allowed-ok" {
+			t.Fatalf("OpenRead(%q) = (%q, %v)", p, string(data), err)
+		}
+	}
+	// Paths outside futureRoot remain strictly denied via both symlink and real paths.
+	for _, escaped := range []string{filepath.Join(symBase, "escape.txt"), filepath.Join(realBase, "escape.txt")} {
+		if err := fio.WriteAtomic(ctx, escaped, strings.NewReader("nope"), 0o600); !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("WriteAtomic(%q) = %v, want ErrAccessDenied", escaped, err)
+		}
+	}
+}

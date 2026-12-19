@@ -29,14 +29,14 @@ func TestProjectTrustControlsProjectSkillDiscoveryAndToggle(t *testing.T) {
 	}
 	service := newResourceTestService(t, cwd, agentDir, ServiceOptions{})
 
-	status, err := service.ProjectTrust(context.Background(), cwd)
+	status, err := service.ProjectTrust(context.Background(), "", cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !status.RequiresTrust || status.Trusted {
 		t.Fatalf("initial trust = %#v", status)
 	}
-	before, err := service.ListSkills(context.Background(), cwd)
+	before, err := service.ListSkills(context.Background(), "", cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,14 +44,14 @@ func TestProjectTrustControlsProjectSkillDiscoveryAndToggle(t *testing.T) {
 		t.Fatalf("untrusted project skill was loaded: %#v", before)
 	}
 
-	status, err = service.TrustProject(context.Background(), cwd)
+	status, err = service.TrustProject(context.Background(), "", cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !status.RequiresTrust || !status.Trusted {
 		t.Fatalf("trusted project = %#v", status)
 	}
-	after, err := service.ListSkills(context.Background(), cwd)
+	after, err := service.ListSkills(context.Background(), "", cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +59,10 @@ func TestProjectTrustControlsProjectSkillDiscoveryAndToggle(t *testing.T) {
 	if !after.ProjectResourcesLoaded || skill == nil {
 		t.Fatalf("trusted project skill missing: %#v", after)
 	}
-	if err := service.SetSkillModelInvocation(context.Background(), cwd, skill.FilePath, true); err != nil {
+	if err := service.SetSkillModelInvocation(context.Background(), "", cwd, skill.FilePath, true); err != nil {
 		t.Fatal(err)
 	}
-	toggled, err := service.ListSkills(context.Background(), cwd)
+	toggled, err := service.ListSkills(context.Background(), "", cwd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestNativeProjectSkillSearchInstallCheckAndUpdate(t *testing.T) {
 	if installed.Description != "Review code safely" {
 		t.Fatalf("installed description = %q", installed.Description)
 	}
-	status, err := service.ProjectTrust(context.Background(), cwd)
+	status, err := service.ProjectTrust(context.Background(), "", cwd)
 	if err != nil || !status.RequiresTrust || !status.Trusted {
 		t.Fatalf("project trust after first install = %#v, %v", status, err)
 	}

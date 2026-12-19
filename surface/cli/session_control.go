@@ -21,10 +21,11 @@ import (
 	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
-const contextHandoffInstruction = `Use bash to run "${PI_EXECUTABLE}" session context new --handoff-stdin and supply the handoff on stdin (for example, with a quoted heredoc). Include current progress, relevant files and the next direction. This saves the handoff and switches windows after the current tool batch; continue the same task afterward.`
+const contextHandoffInstruction = `Use bash to run "${PI_EXECUTABLE}" session context new --handoff-stdin and supply the handoff on stdin (for example, with a quoted heredoc). Include current progress, relevant files, the next direction, and the active/relevant execution environments and workspaces if remote work occurred. This saves the handoff and switches windows after the current tool batch; continue the same task afterward.`
 
 type sessionControlRequest struct {
 	SessionID string                     `json:"sessionId"`
@@ -49,27 +50,45 @@ type sessionControlStreamEvent struct {
 }
 
 type sessionLiveInfo struct {
-	SessionID     string              `json:"sessionId"`
-	Backend       string              `json:"backend,omitempty"`
-	Provider      string              `json:"provider,omitempty"`
-	Model         string              `json:"model,omitempty"`
-	ThinkingLevel string              `json:"thinkingLevel,omitempty"`
-	CWD           string              `json:"cwd"`
-	SessionName   string              `json:"sessionName,omitempty"`
-	Phase         string              `json:"phase,omitempty"`
-	MessageCount  int                 `json:"messageCount"`
-	ContextUsage  *agent.ContextUsage `json:"contextUsage,omitempty"`
-	Capabilities  *acp.Capabilities   `json:"capabilities,omitempty"`
+	SessionID           string              `json:"sessionId"`
+	Backend             string              `json:"backend,omitempty"`
+	Provider            string              `json:"provider,omitempty"`
+	Model               string              `json:"model,omitempty"`
+	ThinkingLevel       string              `json:"thinkingLevel,omitempty"`
+	EnvironmentID       string              `json:"environmentId,omitempty"`
+	CWD                 string              `json:"cwd"`
+	ActiveEnvironmentID string              `json:"activeEnvironmentId,omitempty"`
+	ActiveCWD           string              `json:"activeCwd,omitempty"`
+	ActiveEnvOffline    bool                `json:"activeEnvOffline,omitempty"`
+	SessionName         string              `json:"sessionName,omitempty"`
+	Phase               string              `json:"phase,omitempty"`
+	MessageCount        int                 `json:"messageCount"`
+	ContextUsage        *agent.ContextUsage `json:"contextUsage,omitempty"`
+	Capabilities        *acp.Capabilities   `json:"capabilities,omitempty"`
 }
 
 func liveInfoFromState(state application.State) sessionLiveInfo {
+	envID := env.NormalizeID(state.EnvironmentID)
+	activeEnvID := strings.TrimSpace(state.ActiveEnvironmentID)
+	if activeEnvID == "" {
+		activeEnvID = envID
+	} else {
+		activeEnvID = env.NormalizeID(activeEnvID)
+	}
+	activeCWD := state.ActiveCWD
+	if activeCWD == "" {
+		activeCWD = state.CWD
+	}
 	info := sessionLiveInfo{
-		SessionID:     state.SessionID,
-		ThinkingLevel: string(state.ThinkingLevel),
-		CWD:           state.CWD,
-		Phase:         state.Phase.String(),
-		MessageCount:  state.MessageCount,
-		ContextUsage:  state.ContextUsage,
+		SessionID:           state.SessionID,
+		ThinkingLevel:       string(state.ThinkingLevel),
+		EnvironmentID:       envID,
+		CWD:                 state.CWD,
+		ActiveEnvironmentID: activeEnvID,
+		ActiveCWD:           activeCWD,
+		Phase:               state.Phase.String(),
+		MessageCount:        state.MessageCount,
+		ContextUsage:        state.ContextUsage,
 	}
 	if state.SessionName != nil {
 		info.SessionName = *state.SessionName
@@ -214,9 +233,20 @@ func sessionControlHandler(access application.SessionControlTarget, token string
 		switch request.Action {
 		case "info":
 			info := access.Info()
+			info.EnvironmentID = env.NormalizeID(info.EnvironmentID)
 			response.Info = &info
 			if state, stateErr := access.LiveState(); stateErr == nil {
 				live := liveInfoFromState(state)
+				if executor, ok := access.(application.SessionControlExecutor); ok {
+					if raw, ctrlErr := executor.ExecuteControl(r.Context(), []string{"session", "info", "--json"}, "", nil); ctrlErr == nil {
+						var ctrlInfo struct {
+							ActiveOffline bool `json:"activeOffline"`
+						}
+						if json.Unmarshal([]byte(raw), &ctrlInfo) == nil && ctrlInfo.ActiveOffline {
+							live.ActiveEnvOffline = true
+						}
+					}
+				}
 				response.Live = &live
 			} else {
 				err = stateErr

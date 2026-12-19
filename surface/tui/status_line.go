@@ -46,10 +46,38 @@ func (m *Model) stateLineLeft(width int) (string, string) {
 	return left, m.theme.Muted
 }
 
+func (m *Model) activeEnvironmentTag() string {
+	envID := m.activeEnvironmentID()
+	if (envID == "" || envID == env.LocalID) && !m.state.ActiveEnvOffline {
+		return ""
+	}
+	displayID := env.NormalizeID(envID)
+	suffix := ""
+	if m.api != nil {
+		if info, ok := m.api.GetEnvironment(displayID); ok {
+			switch resolveEnvironmentStatus(info) {
+			case env.StatusError:
+				suffix = ":error"
+			case env.StatusOffline:
+				suffix = ":offline"
+			default:
+				if m.state.ActiveEnvOffline {
+					suffix = ":offline"
+				}
+			}
+		} else if displayID != env.LocalID || m.state.ActiveEnvOffline {
+			suffix = ":offline"
+		}
+	} else if m.state.ActiveEnvOffline {
+		suffix = ":offline"
+	}
+	return "[env:" + sanitizeDisplayText(displayID) + suffix + "]"
+}
+
 func (m *Model) stateLineRight(width int) string {
 	parts := make([]string, 0, 6)
-	if envID := m.activeEnvironmentID(); envID != "" && envID != env.LocalID {
-		parts = append(parts, "[env:"+sanitizeDisplayText(envID)+"]")
+	if tag := m.activeEnvironmentTag(); tag != "" {
+		parts = append(parts, tag)
 	}
 	if m.state.RetryWaiting {
 		parts = append(parts, fmt.Sprintf("retry %d", m.state.RetryAttempt))

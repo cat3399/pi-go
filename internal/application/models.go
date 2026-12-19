@@ -12,6 +12,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/auth"
+	"github.com/cat3399/pi-go/internal/env"
 	modelcatalog "github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -129,17 +130,28 @@ func (s *Service) openModels(ctx context.Context, cwd string) (*modelcatalog.Run
 	if s == nil {
 		return nil, errors.New("application service is unavailable")
 	}
-	cwd, err := ValidateCWD(cwd)
-	if err != nil {
-		return nil, err
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" {
+		trimmed = s.DefaultCWD()
 	}
-	trust, err := s.ProjectTrust(ctx, cwd)
+	resolved, err := ValidateCWD(trimmed)
+	if err != nil {
+		fallback := strings.TrimSpace(s.DefaultCWD())
+		if fallback == "" || fallback == trimmed {
+			return nil, err
+		}
+		resolved, err = ValidateCWD(fallback)
+		if err != nil {
+			return nil, err
+		}
+	}
+	trust, err := s.ProjectTrust(ctx, env.LocalID, resolved)
 	if err != nil {
 		return nil, err
 	}
 	config := cloneProductionConfig(s.production)
 	config.AgentDir = s.paths.AgentDir
-	return app.OpenProductionModelRuntime(normalizeContext(ctx), config, cwd, trust.Trusted)
+	return app.OpenProductionModelRuntime(normalizeContext(ctx), config, resolved, trust.Trusted)
 }
 
 func (s *Service) ListModels(ctx context.Context, cwd string) (ModelsSnapshot, error) {

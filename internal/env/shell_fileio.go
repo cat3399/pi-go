@@ -46,6 +46,46 @@ func isValidPOSIXEnvKey(k string) bool {
 	return true
 }
 
+func envEntriesToMap(entries []string) map[string]string {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if k, v, ok := splitEnvEntry(entry); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// posixUnsetPrefix builds a POSIX shell prefix ("unset K1 K2 2>/dev/null || true; ")
+// for valid POSIX identifier names in unset that are not explicitly re-set in overlay.
+func posixUnsetPrefix(unset []string, overlay map[string]string) string {
+	if len(unset) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(unset))
+	keys := make([]string, 0, len(unset))
+	for _, k := range unset {
+		if !isValidPOSIXEnvKey(k) {
+			continue
+		}
+		if _, overridden := overlay[k]; overridden {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	return "unset " + strings.Join(keys, " ") + " 2>/dev/null || true; "
+}
+
 func generatePGIDToken() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -123,6 +163,23 @@ func buildIsolatedPOSIXLauncher(shellPath, script string) string {
 		quotedShell, quotedScript,
 		quotedShell, quotedScript,
 		quotedShell, quotedScript,
+	)
+}
+
+// buildIsolatedPOSIXArgsLauncher wraps `sh -c script _ "$@"` in a new session/
+// process group when setsid, perl, or python3 is available. Positional arguments
+// are forwarded strictly via "$@" with zero shell interpolation.
+func buildIsolatedPOSIXArgsLauncher(script string) string {
+	quotedScript := posixQuote(script)
+	return fmt.Sprintf(
+		`if command -v setsid >/dev/null 2>&1; then setsid sh -c %s _ "$@"; exit $?; `+
+			`elif command -v perl >/dev/null 2>&1; then perl -e 'eval { require POSIX; POSIX::setsid(); }; exec { $ARGV[0] } @ARGV or exit 127' -- sh -c %s _ "$@"; exit $?; `+
+			`elif command -v python3 >/dev/null 2>&1; then python3 -c 'import os,sys`+"\n"+`try:`+"\n"+` os.setsid()`+"\n"+`except Exception:`+"\n"+` pass`+"\n"+`os.execvp(sys.argv[1],sys.argv[1:])' sh -c %s _ "$@"; exit $?; `+
+			`else exec sh -c %s _ "$@"; fi`,
+		quotedScript,
+		quotedScript,
+		quotedScript,
+		quotedScript,
 	)
 }
 
@@ -443,6 +500,24 @@ func parseShellStatLine(p, line string) (FileInfo, error) {
 	typ := fields[0]
 	size, _ := strconv.ParseInt(fields[1], 10, 64)
 	mtimeSec, _ := strconv.ParseInt(fields[2], 10, 64)
+	if strings.HasPrefix(typ, "hex:") {
+		hexStr := strings.TrimPrefix(strings.TrimPrefix(typ, "hex:"), "0x")
+		posixMode, err := strconv.ParseUint(hexStr, 16, 32)
+		if err != nil {
+			return FileInfo{}, fmt.Errorf("parse hex stat mode %q for %q: %w", typ, p, err)
+		}
+		mode := posixModeToFSMode(uint32(posixMode))
+		return FileInfo{
+			Name:      BasePath(PathStylePOSIX, p),
+			Path:      CleanPath(PathStylePOSIX, p),
+			Size:      size,
+			Mode:      mode,
+			ModTime:   time.Unix(mtimeSec, 0),
+			IsDir:     mode.IsDir(),
+			IsSymlink: mode&fs.ModeSymlink != 0,
+			IsRegular: mode.IsRegular(),
+		}, nil
+	}
 	permVal, _ := strconv.ParseUint(fields[3], 8, 32)
 	mode := fs.FileMode(permVal & 0o777)
 
@@ -529,21 +604,78 @@ func (f *posixShellFileIO) ReadDir(ctx context.Context, target string) ([]DirEnt
 if ! [ -e "$p" ]; then exit 44; fi
 if ! [ -d "$p" ]; then exit 45; fi
 cd "$p" || exit 46
-for name in .* *; do
-  [ "$name" = "." ] || [ "$name" = ".." ] && continue
-  [ -e "$name" ] || [ -L "$name" ] || continue
-  if [ -L "$name" ]; then t="symlink"
-  elif [ -d "$name" ]; then t="dir"
-  elif [ -f "$name" ]; then t="regular"
-  elif [ -p "$name" ]; then t="fifo"
-  elif [ -S "$name" ]; then t="socket"
-  elif [ -b "$name" ]; then t="block"
-  elif [ -c "$name" ]; then t="char"
-  else t="other"
+__pi_stat_mode="none"
+__pi_probe=$(stat -c '%%f' . 2>/dev/null)
+case "$__pi_probe" in
+  ''|*[!0-9a-fA-F]*)
+    __pi_probe=$(stat -f '%%Xp' . 2>/dev/null)
+    case "$__pi_probe" in
+      ''|*[!0-9a-fA-F]*) ;;
+      *) __pi_stat_mode="bsd" ;;
+    esac
+    ;;
+  *) __pi_stat_mode="gnu" ;;
+esac
+__pi_flush_batch() {
+  [ "$#" -eq 0 ] && return 0
+  __pi_rc=1
+  if [ "$__pi_stat_mode" = "gnu" ]; then
+    __pi_out=$(stat -c '%%f %%s %%Y %%a' "$@" 2>/dev/null); __pi_rc=$?
+  elif [ "$__pi_stat_mode" = "bsd" ]; then
+    __pi_out=$(stat -f '%%Xp %%z %%m %%Lp' "$@" 2>/dev/null); __pi_rc=$?
   fi
-  meta=$(stat -c '%%s %%Y %%a' "./$name" 2>/dev/null) || meta=$(stat -f '%%z %%m %%Lp' "./$name" 2>/dev/null) || meta="0 0 644"
-  printf '%%s %%s\0%%s\0' "$t" "$meta" "$name"
-done`, posixQuote(posixSafePath(target)))
+  if [ "$__pi_rc" -eq 0 ] && [ -n "$__pi_out" ]; then
+    __pi_old_ifs=$IFS
+    IFS='
+'
+    set -f
+    for __pi_line in $__pi_out; do
+      [ "$#" -eq 0 ] && break
+      printf 'hex:%%s\0%%s\0' "$__pi_line" "${1#./}"
+      shift
+    done
+    set +f
+    IFS=$__pi_old_ifs
+    [ "$#" -eq 0 ] && return 0
+  fi
+  for __pi_p in "$@"; do
+    __pi_name=${__pi_p#./}
+    [ -e "$__pi_p" ] || [ -L "$__pi_p" ] || continue
+    if [ -L "$__pi_p" ]; then __pi_t="symlink"
+    elif [ -d "$__pi_p" ]; then __pi_t="dir"
+    elif [ -f "$__pi_p" ]; then __pi_t="regular"
+    elif [ -p "$__pi_p" ]; then __pi_t="fifo"
+    elif [ -S "$__pi_p" ]; then __pi_t="socket"
+    elif [ -b "$__pi_p" ]; then __pi_t="block"
+    elif [ -c "$__pi_p" ]; then __pi_t="char"
+    else __pi_t="other"
+    fi
+    if [ "$__pi_stat_mode" = "gnu" ]; then
+      __pi_meta=$(stat -c '%%s %%Y %%a' "$__pi_p" 2>/dev/null) || __pi_meta="0 0 644"
+    elif [ "$__pi_stat_mode" = "bsd" ]; then
+      __pi_meta=$(stat -f '%%z %%m %%Lp' "$__pi_p" 2>/dev/null) || __pi_meta="0 0 644"
+    else
+      __pi_meta=$(stat -c '%%s %%Y %%a' "$__pi_p" 2>/dev/null) || __pi_meta=$(stat -f '%%z %%m %%Lp' "$__pi_p" 2>/dev/null) || __pi_meta="0 0 644"
+    fi
+    printf '%%s %%s\0%%s\0' "$__pi_t" "$__pi_meta" "$__pi_name"
+  done
+}
+set --
+__pi_count=0
+for __pi_name in .* *; do
+  [ "$__pi_name" = "." ] || [ "$__pi_name" = ".." ] && continue
+  [ -e "$__pi_name" ] || [ -L "$__pi_name" ] || continue
+  set -- "$@" "./$__pi_name"
+  __pi_count=$((__pi_count + 1))
+  if [ "$__pi_count" -ge 256 ]; then
+    __pi_flush_batch "$@"
+    set --
+    __pi_count=0
+  fi
+done
+if [ "$__pi_count" -gt 0 ]; then
+  __pi_flush_batch "$@"
+fi`, posixQuote(posixSafePath(target)))
 
 	stdout, stderr, status, err := f.runCapture(ctx, script, nil)
 	if err != nil {

@@ -79,6 +79,15 @@ type SessionConfig struct {
 	// whose environment cannot be acquired and the session enters fail-closed
 	// offline mode.
 	OnEnvironmentOffline func(envID, cwd string, err error)
+	// ResolveExecutionEnvironment returns live execution-environment metadata
+	// used to inject concise dynamic execution-context notices before provider
+	// turns when the active environment has not yet been signaled in the current
+	// context window or has changed. Nil disables dynamic notices.
+	ResolveExecutionEnvironment func() ExecutionEnvironmentInfo
+	// InitialActiveEnvOffline opens the session directly in fail-closed offline
+	// mode for its active environment (matching NavigateTree to an offline branch).
+	InitialActiveEnvOffline       bool
+	InitialActiveEnvOfflineReason string
 	// ResolveStandaloneBash mirrors executeBash's live SettingsManager shell
 	// lookup. A custom per-call ExecuteBashOptions.Executor still takes
 	// precedence. Nil uses StandaloneBash as a stable injected fallback.
@@ -192,10 +201,13 @@ type SessionConfig struct {
 // boundary. Tools is the full registry; AgentSession selects the active subset
 // by name and owns publication with the effective system prompt.
 type ToolRuntime struct {
-	Executor       ToolExecutor
-	Tools          []provider.ToolDefinition
-	Metadata       map[string]ToolMetadata
-	StandaloneBash StandaloneBashExecutor
+	Executor               ToolExecutor
+	Tools                  []provider.ToolDefinition
+	Metadata               map[string]ToolMetadata
+	StandaloneBash         StandaloneBashExecutor
+	HasEnvAvailability     bool
+	ActiveEnvOffline       bool
+	ActiveEnvOfflineReason string
 }
 
 // ToolMetadata is prompt/UI metadata that does not belong in the
@@ -426,10 +438,13 @@ type AgentSession struct {
 	envSwitcher            EnvironmentSwitcher
 	envPreflight           EnvironmentPreflight
 	onEnvOffline           func(envID, cwd string, err error)
+	resolveExecutionEnv    func() ExecutionEnvironmentInfo
 	activeEnvID            string
 	activeCWD              string
 	activePathStyle        env.PathStyle
 	activeEnvOffline       bool
+	activeEnvOfflineReason string
+	envGeneration          uint64
 	resolveStandaloneBash  func(context.Context) (StandaloneBashExecutor, error)
 	bashCommandPrefix      string
 	resolveBashPrefix      func() string
@@ -684,18 +699,41 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 	config.Hooks = hooks
 	activeEnvID, activeCWD, activePathStyle := config.SessionManager.ActiveEnvironment()
 	activeEnvID = env.NormalizeID(activeEnvID)
+	activeEnvOfflineReason := ""
+	if config.InitialActiveEnvOffline {
+		activeEnvOfflineReason = strings.TrimSpace(config.InitialActiveEnvOfflineReason)
+		var cause error = env.ErrOffline
+		if activeEnvOfflineReason != "" {
+			cause = fmt.Errorf("%w: %s", env.ErrOffline, activeEnvOfflineReason)
+		}
+		if !isNilInterface(config.Tool) {
+			if _, alreadyOffline := config.Tool.(*offlineEnvironmentToolExecutor); !alreadyOffline {
+				knownTools := make(map[string]struct{}, len(toolRegistry))
+				for name := range toolRegistry {
+					knownTools[name] = struct{}{}
+				}
+				config.Tool = NewOfflineEnvironmentToolExecutor(activeEnvID, activeCWD, cause, config.Tool, knownTools)
+			}
+		}
+		if _, alreadyOffline := config.StandaloneBash.(*offlineStandaloneBashExecutor); !alreadyOffline {
+			config.StandaloneBash = NewOfflineStandaloneBashExecutor(activeEnvID, cause)
+		}
+	}
 	s := &AgentSession{
 		sessionManager: config.SessionManager, systemOptions: systemOptions,
 		resources: config.Resources, reloadRuntime: config.ReloadRuntime, reloadTools: config.ReloadTools,
 		standaloneBash: config.StandaloneBash, resolveStandaloneBash: config.ResolveStandaloneBash,
-		terminals:         config.Terminals,
-		envSwitcher:       config.EnvironmentSwitcher,
-		envPreflight:      config.EnvironmentPreflight,
-		onEnvOffline:      config.OnEnvironmentOffline,
-		activeEnvID:       activeEnvID,
-		activeCWD:         activeCWD,
-		activePathStyle:   activePathStyle,
-		bashCommandPrefix: config.BashCommandPrefix, resolveBashPrefix: config.ResolveBashCommandPrefix,
+		terminals:              config.Terminals,
+		envSwitcher:            config.EnvironmentSwitcher,
+		envPreflight:           config.EnvironmentPreflight,
+		onEnvOffline:           config.OnEnvironmentOffline,
+		resolveExecutionEnv:    config.ResolveExecutionEnvironment,
+		activeEnvID:            activeEnvID,
+		activeCWD:              activeCWD,
+		activePathStyle:        activePathStyle,
+		activeEnvOffline:       config.InitialActiveEnvOffline,
+		activeEnvOfflineReason: activeEnvOfflineReason,
+		bashCommandPrefix:      config.BashCommandPrefix, resolveBashPrefix: config.ResolveBashCommandPrefix,
 		toolExecutor: config.Tool, toolRegistry: toolRegistry, toolOrder: toolOrder,
 		toolMetadata:   cloneToolMetadataForRegistry(config.ToolMetadata, toolRegistry),
 		beforeToolCall: composeBeforeToolHooks(config.BeforeToolCall, config.Hooks.ToolCall),
@@ -1337,6 +1375,12 @@ func (s *AgentSession) prepareTurn(ctx context.Context, turn TurnContext) (TurnS
 		if err := s.prepareContextReminder(ctx, &snapshot, turn.Messages); err != nil {
 			return TurnSnapshot{}, err
 		}
+		if err := s.recoverOfflineEnvironmentIfReconnected(ctx, &snapshot); err != nil {
+			return TurnSnapshot{}, err
+		}
+		if err := s.prepareExecutionEnvironmentNotice(ctx, &snapshot, turn.Messages); err != nil {
+			return TurnSnapshot{}, err
+		}
 	}
 	return snapshot, nil
 }
@@ -1642,7 +1686,7 @@ func (s *AgentSession) setTools(executor ToolExecutor, tools []provider.ToolDefi
 	if err != nil {
 		return err
 	}
-	return s.publishToolRuntime(executor, selected, registry, order, nil, nil, false)
+	return s.publishToolRuntime(executor, selected, registry, order, nil, nil, false, false, false, "")
 }
 
 func (s *AgentSession) replaceToolRuntime(runtime ToolRuntime, activeNames []string) error {
@@ -1656,7 +1700,18 @@ func (s *AgentSession) replaceToolRuntime(runtime ToolRuntime, activeNames []str
 	if err != nil {
 		return err
 	}
-	return s.publishToolRuntime(runtime.Executor, selected, registry, order, runtime.Metadata, runtime.StandaloneBash, true)
+	return s.publishToolRuntime(
+		runtime.Executor,
+		selected,
+		registry,
+		order,
+		runtime.Metadata,
+		runtime.StandaloneBash,
+		true,
+		runtime.HasEnvAvailability,
+		runtime.ActiveEnvOffline,
+		runtime.ActiveEnvOfflineReason,
+	)
 }
 
 func (s *AgentSession) publishToolRuntime(
@@ -1667,6 +1722,9 @@ func (s *AgentSession) publishToolRuntime(
 	metadata map[string]ToolMetadata,
 	standaloneBash StandaloneBashExecutor,
 	replaceStandalone bool,
+	hasEnvAvailability bool,
+	activeEnvOffline bool,
+	activeEnvOfflineReason string,
 ) error {
 	s.lifecycleMu.Lock()
 	defer s.unlockLifecycle()
@@ -1705,6 +1763,17 @@ func (s *AgentSession) publishToolRuntime(
 	s.toolMetadata = cloneToolMetadataForRegistry(metadata, registry)
 	if replaceStandalone {
 		s.standaloneBash = standaloneBash
+	}
+	if hasEnvAvailability {
+		nextReason := ""
+		if activeEnvOffline {
+			nextReason = strings.TrimSpace(activeEnvOfflineReason)
+		}
+		if s.activeEnvOffline != activeEnvOffline || s.activeEnvOfflineReason != nextReason {
+			s.activeEnvOffline = activeEnvOffline
+			s.activeEnvOfflineReason = nextReason
+			s.notifyReadChange("controls")
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -3924,6 +3993,7 @@ func (s *AgentSession) restoreSelectedTreeLeaf(ctx context.Context, leafID *stri
 	if err := s.reloadAgentMessagesFromSession(); err != nil {
 		return err
 	}
+	s.syncEnvironmentAfterTreeNavigation(ctx)
 	if hook := s.hooks.SessionTree; hook != nil {
 		var currentLeaf *string
 		if hasCurrentLeaf {
@@ -4028,6 +4098,7 @@ func (s *AgentSession) SelectLeaf(ctx context.Context, id string) error {
 	if err := s.reloadAgentMessagesFromSession(); err != nil {
 		return err
 	}
+	s.syncEnvironmentAfterTreeNavigation(run.ctx)
 	if hook := s.hooks.SessionTree; hook != nil {
 		newLeaf, _ := manager.LeafID()
 		_ = hook(run.ctx, SessionTreeEvent{OldLeafID: optionalString(old), NewLeafID: optionalString(newLeaf)})
@@ -4056,6 +4127,7 @@ func (s *AgentSession) ResetLeaf(ctx context.Context) error {
 	if err := s.reloadAgentMessagesFromSession(); err != nil {
 		return err
 	}
+	s.syncEnvironmentAfterTreeNavigation(run.ctx)
 	if hook := s.hooks.SessionTree; hook != nil {
 		_ = hook(run.ctx, SessionTreeEvent{OldLeafID: optionalString(old)})
 	}
@@ -4085,6 +4157,7 @@ func (s *AgentSession) CreateBranchedSession(ctx context.Context, leafID string)
 	if err := s.reloadAgentMessagesFromSession(); err != nil {
 		return "", false, err
 	}
+	s.syncEnvironmentAfterTreeNavigation(run.ctx)
 	return path, persisted, nil
 }
 

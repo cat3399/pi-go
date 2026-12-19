@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -54,6 +55,9 @@ const (
 	DefaultGrepMatches             = 100
 	DefaultFindResults             = 1000
 	DefaultLsEntries               = 500
+	// DefaultMaxEditBytes bounds in-memory file reads during edit operations so
+	// pointing edit at a very large file fails cleanly instead of exhausting Core memory.
+	DefaultMaxEditBytes int64 = 32 * 1024 * 1024
 )
 
 // ToolResult is the provider-visible, immutable output of one filesystem
@@ -95,6 +99,8 @@ func cloneDetails(source map[string]any) map[string]any {
 type FilesystemOptions struct {
 	WorkingDir   string
 	Env          env.Driver
+	EnvResolver  func(ctx context.Context) (env.Driver, error)
+	EnvID        string
 	MaxLines     int
 	MaxBytes     int
 	MaxTextUnits int64

@@ -310,7 +310,7 @@ func newBuiltInRegistry(bash *Bash, filesystem *FilesystemSuite, service *termin
 	}
 	specifications := append([]Specification{bashSpecification()}, filesystemSpecifications()...)
 	if service != nil {
-		tools = append(tools, terminalTool{service: service})
+		tools = append(tools, terminalTool{service: service, bash: bash})
 		specifications = append(specifications, terminalSpecification())
 	}
 	return NewRegistryWithSpecifications(specifications, tools...)

@@ -5,16 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
 )
-
-const gitOperationTimeout = 10 * time.Second
 
 var invalidWorktreeDirectoryCharacters = regexp.MustCompile(`[\\/:*?"<>|\s]+`)
 
@@ -44,51 +39,12 @@ type projectInfo struct {
 	gitBacked bool
 }
 
-func (s *Service) ListWorktrees(ctx context.Context, cwd string) (WorktreeList, error) {
-	return s.ListWorktreesInEnv(ctx, env.LocalID, cwd)
-}
-
-func (s *Service) ListWorktreesInEnv(ctx context.Context, envID, cwd string) (WorktreeList, error) {
+func (s *Service) ListWorktrees(ctx context.Context, envID, cwd string) (WorktreeList, error) {
 	ctx = normalizeContext(ctx)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return WorktreeList{}, err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return WorktreeList{}, err
 	}
-	normID := env.NormalizeID(envID)
-	if normID == env.LocalID {
-		resolved, err := s.authorizeResourcePath(cwd, true)
-		if err != nil {
-			return WorktreeList{}, err
-		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return WorktreeList{}, err
-		}
-		if !info.IsDir() {
-			return WorktreeList{}, ErrPathNotDirectory
-		}
-		project := resolveGitProject(ctx, resolved)
-		result := WorktreeList{
-			ProjectRoot: project.root, IsGit: project.gitBacked, IsTopLevel: project.topLevel,
-			Worktrees: []WorktreeInfo{},
-		}
-		if !project.gitBacked {
-			return result, nil
-		}
-		worktrees, err := listGitWorktrees(ctx, resolved)
-		if err != nil {
-			result.IsGit = false
-			return result, nil
-		}
-		result.Worktrees = worktrees
-		s.allowResourceRoot(project.root)
-		for _, worktree := range worktrees {
-			s.allowResourceRoot(worktree.Path)
-		}
-		return result, nil
-	}
-
 	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
 	if err != nil {
 		return WorktreeList{}, err
@@ -122,18 +78,12 @@ func (s *Service) ListWorktreesInEnv(ctx context.Context, envID, cwd string) (Wo
 	return result, nil
 }
 
-func (s *Service) AddWorktree(ctx context.Context, cwd, branch string) (WorktreeCreated, error) {
-	return s.AddWorktreeInEnv(ctx, env.LocalID, cwd, branch)
-}
-
-func (s *Service) AddWorktreeInEnv(ctx context.Context, envID, cwd, branch string) (WorktreeCreated, error) {
+func (s *Service) AddWorktree(ctx context.Context, envID, cwd, branch string) (WorktreeCreated, error) {
 	ctx = normalizeContext(ctx)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return WorktreeCreated{}, err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return WorktreeCreated{}, err
 	}
-	normID := env.NormalizeID(envID)
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
 		return WorktreeCreated{}, errors.New("branch is required")
@@ -142,42 +92,6 @@ func (s *Service) AddWorktreeInEnv(ctx context.Context, envID, cwd, branch strin
 	if directoryName == "" {
 		return WorktreeCreated{}, fmt.Errorf("invalid branch name: %s", branch)
 	}
-	if normID == env.LocalID {
-		resolved, err := s.authorizeResourcePath(cwd, true)
-		if err != nil {
-			return WorktreeCreated{}, err
-		}
-		commonDirectory, err := runGit(ctx, resolved, "rev-parse", "--path-format=absolute", "--git-common-dir")
-		if err != nil {
-			return WorktreeCreated{}, err
-		}
-		repositoryRoot := filepath.Dir(strings.TrimSpace(commonDirectory))
-		baseDirectory := repositoryRoot + "-worktrees"
-		worktreePath := filepath.Join(baseDirectory, directoryName)
-		if _, err := os.Stat(worktreePath); err == nil {
-			return WorktreeCreated{}, fmt.Errorf("directory already exists: %s", worktreePath)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return WorktreeCreated{}, err
-		}
-		if err := os.MkdirAll(baseDirectory, 0o700); err != nil {
-			return WorktreeCreated{}, err
-		}
-		_, branchErr := runGit(ctx, repositoryRoot, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
-		arguments := []string{"worktree", "add"}
-		if branchErr != nil {
-			arguments = append(arguments, "-b", branch)
-		}
-		arguments = append(arguments, "--", worktreePath)
-		if branchErr == nil {
-			arguments = append(arguments, branch)
-		}
-		if _, err := runGit(ctx, repositoryRoot, arguments...); err != nil {
-			return WorktreeCreated{}, err
-		}
-		s.allowResourceRoot(worktreePath)
-		return WorktreeCreated{Path: worktreePath, Branch: branch}, nil
-	}
-
 	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
 	if err != nil {
 		return WorktreeCreated{}, err
@@ -215,50 +129,12 @@ func (s *Service) AddWorktreeInEnv(ctx context.Context, envID, cwd, branch strin
 	return WorktreeCreated{Path: worktreePath, Branch: branch}, nil
 }
 
-func (s *Service) RemoveWorktree(ctx context.Context, cwd, target string, force bool) error {
-	return s.RemoveWorktreeInEnv(ctx, env.LocalID, cwd, target, force)
-}
-
-func (s *Service) RemoveWorktreeInEnv(ctx context.Context, envID, cwd, target string, force bool) error {
+func (s *Service) RemoveWorktree(ctx context.Context, envID, cwd, target string, force bool) error {
 	ctx = normalizeContext(ctx)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return err
-		}
-	}
-	normID := env.NormalizeID(envID)
-	if normID == env.LocalID {
-		resolved, err := s.authorizeResourcePath(cwd, true)
-		if err != nil {
-			return err
-		}
-		worktrees, err := listGitWorktrees(ctx, resolved)
-		if err != nil {
-			return err
-		}
-		target = filepath.Clean(strings.TrimSpace(target))
-		var selected *WorktreeInfo
-		for index := range worktrees {
-			if filepath.Clean(worktrees[index].Path) == target {
-				selected = &worktrees[index]
-				break
-			}
-		}
-		if selected == nil {
-			return fmt.Errorf("not a worktree of this repository: %s", target)
-		}
-		if selected.IsMain {
-			return errors.New("cannot remove the main worktree")
-		}
-		arguments := []string{"worktree", "remove"}
-		if force {
-			arguments = append(arguments, "--force")
-		}
-		arguments = append(arguments, target)
-		_, err = runGit(ctx, resolved, arguments...)
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
 		return err
 	}
-
 	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
 	if err != nil {
 		return err
@@ -374,97 +250,4 @@ func runGitInEnv(ctx context.Context, driver env.Driver, cwd string, arguments .
 		return "", err
 	}
 	return strings.TrimSpace(string(output)), nil
-}
-
-func resolveGitProject(ctx context.Context, cwd string) projectInfo {
-	fallback := projectInfo{root: cwd}
-	output, err := runGit(ctx, cwd,
-		"rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel", "--abbrev-ref", "HEAD",
-	)
-	if err != nil {
-		return fallback
-	}
-	lines := strings.Split(strings.TrimSpace(output), "\n")
-	if len(lines) < 4 {
-		return fallback
-	}
-	commonDirectory := strings.TrimSpace(lines[0])
-	gitDirectory := strings.TrimSpace(lines[1])
-	topLevel := strings.TrimSpace(lines[2])
-	branchName := strings.TrimSpace(lines[3])
-	realCWD := cwd
-	if value, err := filepath.EvalSymlinks(cwd); err == nil {
-		realCWD = value
-	}
-	isTopLevel := filepath.Clean(topLevel) == filepath.Clean(realCWD)
-	isWorktree := gitDirectory != commonDirectory && isTopLevel
-	root := cwd
-	if isWorktree {
-		root = filepath.Dir(commonDirectory)
-	}
-	var branch *string
-	if branchName != "" && branchName != "HEAD" {
-		branch = &branchName
-	}
-	return projectInfo{root: root, branch: branch, worktree: isWorktree, topLevel: isTopLevel, gitBacked: true}
-}
-
-func listGitWorktrees(ctx context.Context, cwd string) ([]WorktreeInfo, error) {
-	output, err := runGit(ctx, cwd, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	result := make([]WorktreeInfo, 0)
-	type pendingWorktree struct {
-		path     string
-		branch   *string
-		prunable bool
-	}
-	current := pendingWorktree{}
-	flush := func() {
-		if current.path != "" && !current.prunable {
-			if info, statErr := os.Stat(current.path); statErr == nil && info.IsDir() {
-				result = append(result, WorktreeInfo{Path: current.path, Branch: current.branch, IsMain: len(result) == 0})
-			}
-		}
-		current = pendingWorktree{}
-	}
-	for _, line := range strings.Split(output, "\n") {
-		switch {
-		case strings.HasPrefix(line, "worktree "):
-			flush()
-			current.path = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
-		case strings.HasPrefix(line, "branch ") && current.path != "":
-			branch := strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(line, "branch ")), "refs/heads/")
-			current.branch = &branch
-		case strings.HasPrefix(line, "prunable"):
-			current.prunable = true
-		case strings.TrimSpace(line) == "":
-			flush()
-		}
-	}
-	flush()
-	return result, nil
-}
-
-func runGit(ctx context.Context, cwd string, arguments ...string) (string, error) {
-	operationContext, cancel := context.WithTimeout(normalizeContext(ctx), gitOperationTimeout)
-	defer cancel()
-	command := exec.CommandContext(operationContext, "git", append([]string{"-C", cwd}, arguments...)...)
-	command.Env = append(os.Environ(), "LC_ALL=C")
-	output, err := command.Output()
-	if err == nil {
-		return strings.TrimSpace(string(output)), nil
-	}
-	if errors.Is(operationContext.Err(), context.DeadlineExceeded) {
-		return "", errors.New("git operation timed out")
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		message := strings.TrimSpace(string(exit.Stderr))
-		if message != "" {
-			return "", errors.New(message)
-		}
-	}
-	return "", err
 }

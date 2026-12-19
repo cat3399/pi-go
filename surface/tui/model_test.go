@@ -20,9 +20,10 @@ import (
 
 type modelTestAPI struct{ application.API }
 
-func (modelTestAPI) AgentDir() string             { return "" }
-func (modelTestAPI) DefaultCWD() string           { return "/workspace" }
-func (modelTestAPI) ListEnvironments() []env.Info { return nil }
+func (modelTestAPI) AgentDir() string                       { return "" }
+func (modelTestAPI) DefaultCWD() string                     { return "/workspace" }
+func (modelTestAPI) ListEnvironments() []env.Info           { return nil }
+func (modelTestAPI) GetEnvironment(string) (env.Info, bool) { return env.Info{}, false }
 
 func newModelForTest(t *testing.T) *Model {
 	return newModelWithAPIForTest(t, modelTestAPI{})

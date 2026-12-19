@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult, error) {
@@ -18,42 +20,103 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 	if err := validFilesystemArgument("path", input.Path); err != nil {
 		return inputError(err)
 	}
-	if s.isRemote() {
-		return s.readRemote(ctx, input)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	path, err := resolveReadPath(s.workingDir, input.Path)
+	baseDir, err := s.workingDirForDriver(driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	openFile := s.openReadFile
-	if openFile == nil {
-		openFile = openRegularReadFile
-	}
-	// Go cannot forcibly interrupt a filesystem driver's blocked open/stat
-	// syscall (notably an unhealthy hard mount). Once a handle is returned, the
-	// watcher below closes it on cancellation and is joined before Read returns.
-	file, err := openFile(path)
+	targetPath, err := resolveReadPathForDriver(ctx, driver, baseDir, input.Path)
 	if err != nil {
-		return ToolResult{}, fmt.Errorf("read %s: %w", input.Path, err)
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
+		return ToolResult{}, err
 	}
-	info, statErr := file.Stat()
-	if statErr != nil {
-		_ = file.Close()
-		return ToolResult{}, fmt.Errorf("read %s: inspect opened file: %w", input.Path, statErr)
+
+	var (
+		rc           io.ReadCloser
+		declaredSize int64
+	)
+	if !isRemoteEnv(driver) && s.openReadFile != nil {
+		// Honor package test seam for pending/cancellable local I/O verification.
+		file, openErr := s.openReadFile(targetPath)
+		if openErr != nil {
+			return ToolResult{}, fmt.Errorf("read %s: %w", input.Path, openErr)
+		}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			_ = file.Close()
+			return ToolResult{}, fmt.Errorf("read %s: inspect opened file: %w", input.Path, statErr)
+		}
+		rc = file
+		declaredSize = info.Size()
+	} else {
+		fio, fioErr := driverFileIO(driver)
+		if fioErr != nil {
+			return ToolResult{}, fmt.Errorf("read %s: %w", input.Path, fioErr)
+		}
+		opened, info, openErr := fio.OpenRead(ctx, targetPath)
+		if openErr != nil {
+			if errors.Is(openErr, env.ErrNotRegularFile) {
+				return ToolResult{}, fmt.Errorf("read %s: %w: %v", input.Path, ErrUnsupportedFilesystemFeature, openErr)
+			}
+			if failure := contextFailure(ctx); failure != nil || errors.Is(openErr, env.ErrInterrupted) {
+				return readFailure(input.Path, ctx, openErr)
+			}
+			return ToolResult{}, fmt.Errorf("read %s: %w", input.Path, openErr)
+		}
+		if info.IsDir || !info.IsRegular {
+			_ = opened.Close()
+			return ToolResult{}, fmt.Errorf("read %s: %w: read only supports regular files (%s)", input.Path, ErrUnsupportedFilesystemFeature, info.Mode.Type())
+		}
+		rc = opened
+		declaredSize = info.Size
 	}
-	stopCancellation := watchReadCancellation(ctx, file)
+
+	stopCancellation := watchReadCancellation(ctx, rc)
 	defer func() {
 		stopCancellation()
-		_ = file.Close()
+		_ = rc.Close()
 	}()
 
-	prefix, _, err := readPrefix(ctx, file, imageSniffBytes)
+	prefix, prefixEOF, err := readPrefix(ctx, rc, imageSniffBytes)
 	if err != nil {
 		return readFailure(input.Path, ctx, err)
 	}
 	if mimeType := detectSupportedImageMIME(prefix); mimeType != "" {
+		var (
+			handle   imageSourceHandle
+			size     int64
+			cleanup  func()
+			spoolErr error
+		)
+		if seekable, ok := rc.(imageSourceHandle); ok {
+			handle = seekable
+			size = declaredSize
+		} else {
+			maxSpool := s.maxImagePixels * 8
+			if maxSpool < remoteImageMinSpoolCap {
+				maxSpool = remoteImageMinSpoolCap
+			}
+			handle, size, cleanup, spoolErr = spoolRemoteImageSource(ctx, prefix, prefixEOF, rc, declaredSize, maxSpool)
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if spoolErr != nil {
+			if failure := contextFailure(ctx); failure != nil {
+				return ToolResult{Text: operationErrorText(failure)}, failure
+			}
+			if errors.Is(spoolErr, errImageOutput) {
+				return formatImageProcessError(mimeType, spoolErr), nil
+			}
+			return readFailure(input.Path, ctx, spoolErr)
+		}
 		processed, processErr := processReadImage(
-			ctx, file, info.Size(), mimeType, s.autoResizeImages,
+			ctx, handle, size, mimeType, s.autoResizeImages,
 			s.maxImagePixels, s.maxImageBytes,
 		)
 		if err := contextFailure(ctx); err != nil {
@@ -72,7 +135,7 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 		return result, nil
 	}
 
-	reader := io.MultiReader(bytes.NewReader(prefix), file)
+	reader := io.MultiReader(bytes.NewReader(prefix), rc)
 	state, err := streamReadText(ctx, reader, input, s.maxLines, s.maxBytes, s.maxTextUnits)
 	if err != nil {
 		return readFailure(input.Path, ctx, err)

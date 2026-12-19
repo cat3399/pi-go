@@ -121,11 +121,7 @@ func (s *Service) projectsForSessions(sessions []SessionInfo) ([]ProjectInfo, er
 	return result, nil
 }
 
-func (s *Service) AddProject(ctx context.Context, requested string) (ProjectInfo, error) {
-	return s.AddProjectInEnv(ctx, env.LocalID, requested)
-}
-
-func (s *Service) AddProjectInEnv(ctx context.Context, envID, requested string) (ProjectInfo, error) {
+func (s *Service) AddProject(ctx context.Context, envID, requested string) (ProjectInfo, error) {
 	if s == nil {
 		return ProjectInfo{}, errors.New("application service is unavailable")
 	}
@@ -133,11 +129,9 @@ func (s *Service) AddProjectInEnv(ctx context.Context, envID, requested string) 
 	if err := ctx.Err(); err != nil {
 		return ProjectInfo{}, err
 	}
-	normEnv := env.NormalizeID(envID)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return ProjectInfo{}, err
-		}
+	normEnv, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return ProjectInfo{}, err
 	}
 	path, style, err := s.validateCWDInEnv(ctx, normEnv, requested)
 	if err != nil {
@@ -176,22 +170,16 @@ func (s *Service) AddProjectInEnv(ctx context.Context, envID, requested string) 
 	return ProjectInfo{EnvironmentID: normEnv, Path: path, Modified: now}, nil
 }
 
-func (s *Service) RemoveProject(ctx context.Context, requested string) error {
-	return s.RemoveProjectInEnv(ctx, env.LocalID, requested)
-}
-
-func (s *Service) RemoveProjectInEnv(ctx context.Context, envID, requested string) error {
+func (s *Service) RemoveProject(ctx context.Context, envID, requested string) error {
 	if s == nil {
 		return errors.New("application service is unavailable")
 	}
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return err
 	}
-	normEnv := env.NormalizeID(envID)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return err
-		}
+	normEnv, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return err
 	}
 	path, err := s.normalizeProjectPathInEnv(normEnv, "", requested)
 	if err != nil {

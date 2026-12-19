@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +14,10 @@ import (
 
 const TerminalToolName = "terminal"
 
-type terminalTool struct{ service *terminal.Service }
+type terminalTool struct {
+	service *terminal.Service
+	bash    *Bash
+}
 
 func (terminalTool) Name() string                     { return TerminalToolName }
 func (terminalTool) ToolExecutionMode() ExecutionMode { return ExecutionSequential }
@@ -68,7 +70,7 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 		var lines []string
 		for _, item := range result.Terminals {
 			line := fmt.Sprintf("%s · %s · %s", item.ID, item.Title, item.State)
-			if item.EnvironmentID != "" && item.EnvironmentID != env.LocalID {
+			if item.EnvironmentID != "" {
 				line += " · env:" + item.EnvironmentID
 			}
 			lines = append(lines, line)
@@ -79,7 +81,11 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 		return ToolResult{Text: strings.Join(lines, "\n")}, nil
 	}
 	info := result.Terminal
-	text := fmt.Sprintf("Terminal %s (%s) · cursor %d", info.ID, info.State, result.Cursor)
+	text := fmt.Sprintf("Terminal %s (%s)", info.ID, info.State)
+	if info.EnvironmentID != "" {
+		text += " · env:" + info.EnvironmentID
+	}
+	text += fmt.Sprintf(" · cursor %d", result.Cursor)
 	if result.Reason != "" {
 		text += " · " + result.Reason
 	}
@@ -87,12 +93,8 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 		text += "\n" + result.Text
 	}
 	if result.Truncated {
-		if info.EnvironmentID != "" && info.EnvironmentID != env.LocalID {
-			text += fmt.Sprintf(
-				"\n[Output truncated. Full output: Core artifact %s (stored on Core host at %s; not on the remote environment — read via the pi-go control tool)]",
-				filepath.Base(info.LogPath),
-				info.LogPath,
-			)
+		if (info.EnvironmentID != "" && info.EnvironmentID != env.LocalID) || t.activeEnvironmentIsRemote(ctx) {
+			text += "\n[Output truncated. " + remoteCoreArtifactHint(info.LogPath) + "]"
 		} else {
 			text += "\n[Output truncated. Full output: " + info.LogPath + "]"
 		}
@@ -109,6 +111,26 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 		details["exitCode"] = *info.ExitCode
 	}
 	return ToolResult{Text: text, Details: details}, nil
+}
+
+func (t terminalTool) activeEnvironmentIsRemote(ctx context.Context) bool {
+	if execution := bashExecutionContextFromContext(ctx); len(execution.Environment) > 0 {
+		if activeEnvID := strings.TrimSpace(execution.Environment["PI_ENVIRONMENT_ID"]); activeEnvID != "" {
+			return env.NormalizeID(activeEnvID) != env.LocalID
+		}
+	}
+	if t.bash != nil {
+		if t.bash.envID != "" && env.NormalizeID(t.bash.envID) != env.LocalID {
+			return true
+		}
+		if isRemoteEnv(t.bash.env) {
+			return true
+		}
+	}
+	if t.service != nil && t.service.ActiveEnvironmentID() != env.LocalID {
+		return true
+	}
+	return false
 }
 
 // terminalSessionEnvironment extracts session-lifetime variables for a
@@ -139,16 +161,16 @@ func terminalSessionEnvironment(ctx context.Context) map[string]string {
 
 func terminalSpecification() Specification {
 	return mustBuiltInSpecification(TerminalToolName,
-		"Persistent interactive terminal. open creates an independent shell and returns its id; list returns existing terminals. run sends command(s) with a final newline; write sends exact input (use \\n for Enter); read returns output; interrupt sends Ctrl-C; close ends the shell. open and list take no id. run requires id and command; write requires id and input; read, interrupt and close require id. Shell state persists across calls to that id. wait_ms defaults to 1000, has a hard 30000 maximum; 0 returns immediately. A returned read means only the wait ended, not that the command finished. read modes: since (new output, default), tail (recent output), follow (wait for the next output). Output is capped at 50 KiB/2000 lines and saved to a temporary log. Shared user activity is omitted by default; include_user shows it. Attribution follows the latest input and may overlap. Keep bash for ordinary one-shot commands.",
+		"Persistent interactive terminal. open creates an independent shell in the active execution environment (defaulting to its working directory) and returns its id; each opened terminal stays bound to the environment where it was created even after switching environments. list returns existing terminals with their environment. run sends command(s) with a final newline; write sends exact input (use \\n for Enter); read returns output; interrupt sends Ctrl-C; close ends the shell. open and list take no id. run requires id and command; write requires id and input; read, interrupt and close require id. Shell state persists across calls to that id. wait_ms defaults to 1000, has a hard 30000 maximum; 0 returns immediately. A returned read means only the wait ended, not that the command finished. read modes: since (new output, default), tail (recent output), follow (wait for the next output). Output is capped at 50 KiB/2000 lines and saved to a temporary log. Shared user activity is omitted by default; include_user shows it. Attribution follows the latest input and may overlap. Keep bash for ordinary one-shot commands.",
 		"Use persistent terminals for interactive programs or commands that need shared shell state.", nil,
 		`{
   "type": "object",
   "properties": {
-    "action": {"type":"string","enum":["open","run","read","write","list","interrupt","close"],"description":"open creates a terminal; list discovers existing terminals; all other actions operate on id"},
+    "action": {"type":"string","enum":["open","run","read","write","list","interrupt","close"],"description":"open creates a terminal in the active execution environment; list discovers existing terminals; all other actions operate on id"},
     "id": {"type":"string","minLength":1,"pattern":"\\S","description":"Existing terminal ID from open or list; required for run/read/write/interrupt/close"},
     "command": {"type":"string","minLength":1,"pattern":"\\S","description":"Required for run. Command text; a final newline is added"},
     "input": {"type":"string","description":"Required for write. Exact input, including any newline or control characters"},
-    "cwd": {"type":"string","description":"Initial working directory for open; defaults to the session working directory"},
+    "cwd": {"type":"string","description":"Initial working directory for open; defaults to the active execution environment's working directory"},
     "title": {"type":"string","maxLength":120,"description":"Display title for open"},
     "after": {"type":"integer","minimum":0,"description":"Explicit output byte cursor for read; omitted uses the Agent's cursor"},
     "mode": {"type":"string","enum":["since","tail","follow"],"description":"Output reading mode; defaults to since"},

@@ -1,6 +1,6 @@
-// Package control implements the transport-neutral, in-process pi control
+// Package control implements the transport-neutral, in-process pi-go control
 // command dispatcher and built-in "pi-go" tool adapter for execution environments,
-// session context/history, Core docs/skills, and overflow artifacts.
+// session context/history, Core docs, and overflow artifacts.
 package control
 
 import (
@@ -19,12 +19,18 @@ type EnvironmentAccess interface {
 	Acquire(ctx context.Context, id string) (env.Driver, error)
 }
 
-// SessionLiveInfo is the live projection returned by `pi session info`.
+// SessionLiveInfo is the live projection returned by `pi-go session info`.
 type SessionLiveInfo struct {
 	SessionID           string              `json:"sessionId"`
 	EnvironmentID       string              `json:"environmentId,omitempty"`
 	ActiveEnvironmentID string              `json:"activeEnvironmentId,omitempty"`
 	ActiveCWD           string              `json:"activeCwd,omitempty"`
+	ActiveDriver        string              `json:"activeDriver,omitempty"`
+	ActivePlatform      string              `json:"activePlatform,omitempty"`
+	ActivePathStyle     string              `json:"activePathStyle,omitempty"`
+	ActiveStatus        string              `json:"activeStatus,omitempty"`
+	ActiveOffline       bool                `json:"activeOffline,omitempty"`
+	ActiveOfflineReason string              `json:"activeOfflineReason,omitempty"`
 	Provider            string              `json:"provider,omitempty"`
 	Model               string              `json:"model,omitempty"`
 	ThinkingLevel       string              `json:"thinkingLevel,omitempty"`
@@ -46,8 +52,8 @@ type SessionAccess interface {
 	LiveInfo() SessionLiveInfo
 }
 
-// CoreAssetAccess exposes Core-host-local directories for docs, global skills,
-// and centralized overflow artifacts.
+// CoreAssetAccess exposes Core-host-local directories for docs and centralized
+// overflow artifacts.
 type CoreAssetAccess interface {
 	AgentDir() string
 	DocsDir() string
@@ -57,9 +63,14 @@ type CoreAssetAccess interface {
 
 // Deps supplies the narrow, transport-free dependencies for Execute and NewTool.
 type Deps struct {
-	Envs            EnvironmentAccess
-	Session         SessionAccess
-	Assets          CoreAssetAccess
+	Envs             EnvironmentAccess
+	Session          SessionAccess
+	Assets           CoreAssetAccess
+	TestEnvironment  func(ctx context.Context, id string) (env.Info, error)
+	DisableEnvSwitch bool
+	// SkipExecSpill disables Core artifact spilling for `env exec` even when
+	// Assets.ArtifactDir() is configured (for example, direct CLI streaming).
+	SkipExecSpill   bool
 	ListSessions    func() ([]session.SessionInfo, error)
 	ReadHistoryByID func(id string, q session.HistoryViewQuery) (session.HistoryView, error)
 }

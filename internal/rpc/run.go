@@ -14,8 +14,8 @@ import (
 )
 
 type launchOptions struct {
-	cwd, sessionPath, providerID, modelID string
-	apiKey                                *string
+	cwd, sessionPath, providerID, modelID, envID string
+	apiKey                                       *string
 }
 
 func RunProduction(ctx context.Context, config app.ProductionConfig, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -40,6 +40,7 @@ func RunProduction(ctx context.Context, config app.ProductionConfig, args []stri
 	runtime, err := app.OpenProductionRuntime(ctx, config, app.ProductionRuntimeOptions{
 		SessionPath: options.sessionPath, ProviderID: options.providerID,
 		ModelID: options.modelID, APIKey: options.apiKey,
+		EnvironmentID: options.envID,
 	})
 	if err != nil {
 		writeError(stderr, err)
@@ -83,7 +84,7 @@ func parseLaunchOptions(args []string) (launchOptions, error) {
 	seen := make(map[string]bool)
 	for index := 0; index < len(args); index++ {
 		name := args[index]
-		if name != "--cwd" && name != "--session" && name != "--provider" && name != "--model" && name != "--api-key" {
+		if name != "--cwd" && name != "--session" && name != "--provider" && name != "--model" && name != "--api-key" && name != "--env" {
 			return launchOptions{}, fmt.Errorf("unsupported argument at position %d: %s", index+1, name)
 		}
 		if seen[name] {
@@ -110,6 +111,8 @@ func parseLaunchOptions(args []string) (launchOptions, error) {
 		case "--api-key":
 			copy := value
 			options.apiKey = &copy
+		case "--env":
+			options.envID = strings.TrimSpace(value)
 		}
 	}
 	return options, nil

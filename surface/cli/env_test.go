@@ -379,7 +379,7 @@ func TestEnvLoopbackForwardingSharesCoreManagerAndWorker(t *testing.T) {
 	target := stubControlTarget{
 		sessionID: "acp-live-env-session",
 		exec: func(ctx context.Context, args []string, stdin string, report func(string)) (string, error) {
-			return control.Execute(ctx, control.Deps{Envs: mgr}, args, stdin, report)
+			return control.Execute(ctx, control.Deps{Envs: mgr, TestEnvironment: mgr.Test}, args, stdin, report)
 		},
 	}
 	controlEnv, closer, err := AttachExternalSession(target)
@@ -409,6 +409,26 @@ func TestEnvLoopbackForwardingSharesCoreManagerAndWorker(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "worker-a") || !strings.Contains(stdout, "status=online") {
 		t.Fatalf("forwarded env list did not see online worker-a:\n%s", stdout)
+	}
+
+	// 1b. env test routes through loopback to probe live reverse-connected worker-a!
+	stdout, stderr, code = invoke(strings.NewReader(""), "test", "worker-a")
+	if code != 0 {
+		t.Fatalf("forwarded env test failed: code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "OK worker-a") || !strings.Contains(stdout, "driver=worker") || !strings.Contains(stdout, "status=online") {
+		t.Fatalf("unexpected forwarded env test output:\n%s", stdout)
+	}
+	stdout, stderr, code = invoke(strings.NewReader(""), "test", "worker-a", "--json")
+	if code != 0 {
+		t.Fatalf("forwarded env test --json failed: code=%d stderr=%s", code, stderr)
+	}
+	var testedWorker env.Info
+	if err := json.Unmarshal([]byte(stdout), &testedWorker); err != nil {
+		t.Fatalf("decode forwarded env test JSON: %v\nstdout=%s", err, stdout)
+	}
+	if testedWorker.ID != "worker-a" || testedWorker.Driver != env.DriverWorker || testedWorker.Status != env.StatusOnline {
+		t.Fatalf("unexpected forwarded env test JSON info: %+v", testedWorker)
 	}
 
 	// 2. env write + read + exec + cp through worker-a over loopback!
@@ -802,5 +822,270 @@ func TestWorkerCLIIntegrationWithHubManager(t *testing.T) {
 	// Token must never be logged to stderr/stdout.
 	if strings.Contains(stderr.String(), token) || strings.Contains(stdout.String(), token) {
 		t.Fatal("worker CLI logged pairing token in output")
+	}
+}
+
+func TestEnvTestLoopbackUsesCoreTestEnvironmentAndStandaloneRespectsAgentDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell worker loopback test")
+	}
+
+	coreAgentDir := t.TempDir()
+	localDir := t.TempDir()
+	workerDir := t.TempDir()
+	standaloneAgentDir := t.TempDir()
+
+	mgr, err := env.NewManager(env.ManagerOptions{
+		AgentDir:    coreAgentDir,
+		LocalCWD:    localDir,
+		IdleTimeout: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	workerToken, err := mgr.CreatePairingToken("worker-probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(mgr.AcceptWorkerWebSocket))
+	defer wsSrv.Close()
+
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	connectedCh := make(chan struct{}, 1)
+	workerDone := make(chan error, 1)
+	go func() {
+		workerDone <- env.RunWorkerClient(workerCtx, env.WorkerClientOptions{
+			HubURL:       "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
+			Token:        workerToken,
+			ID:           "worker-probe",
+			Name:         "Live Probe Worker",
+			DefaultCWD:   workerDir,
+			AllowedRoots: []string{workerDir},
+			Once:         true,
+			OnConnected: func() {
+				select {
+				case connectedCh <- struct{}{}:
+				default:
+				}
+			},
+		})
+	}()
+	defer func() {
+		cancelWorker()
+		<-workerDone
+	}()
+
+	select {
+	case <-connectedCh:
+	case err := <-workerDone:
+		t.Fatalf("worker exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for worker-probe connect")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		info, ok := mgr.GetInfo("worker-probe")
+		if ok && info.Status == env.StatusOnline {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker-probe never became online: %+v", info)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	var (
+		mu        sync.Mutex
+		testedIDs []string
+	)
+	target := stubControlTarget{
+		sessionID: "acp-env-test-session",
+		exec: func(ctx context.Context, args []string, stdin string, report func(string)) (string, error) {
+			return control.Execute(ctx, control.Deps{
+				Envs: mgr,
+				TestEnvironment: func(ctx context.Context, id string) (env.Info, error) {
+					mu.Lock()
+					testedIDs = append(testedIDs, id)
+					mu.Unlock()
+					return mgr.Test(ctx, id)
+				},
+			}, args, stdin, report)
+		},
+	}
+	controlEnv, closer, err := AttachExternalSession(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+
+	t.Setenv(product.AgentDirectoryEnvironment, standaloneAgentDir)
+	t.Setenv("PI_SESSION_ID", target.sessionID)
+	t.Setenv("PI_SESSION_ENDPOINT", controlEnv["PI_SESSION_ENDPOINT"])
+	t.Setenv("PI_SESSION_TOKEN", controlEnv["PI_SESSION_TOKEN"])
+	t.Setenv("PI_SESSION_AGENT_DIR", "")
+
+	var stdout, stderr bytes.Buffer
+	code := RunEnv(context.Background(), []string{"test", "worker-probe"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("loopback env test failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "OK worker-probe") || !strings.Contains(stdout.String(), "status=online") {
+		t.Fatalf("unexpected loopback env test output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = RunEnv(context.Background(), []string{"test", "worker-probe", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("loopback env test --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var got env.Info
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("decode env test --json: %v\nstdout=%s", err, stdout.String())
+	}
+	if got.ID != "worker-probe" || got.Driver != env.DriverWorker || got.Status != env.StatusOnline {
+		t.Fatalf("unexpected env test --json info: %+v", got)
+	}
+
+	mu.Lock()
+	called := append([]string(nil), testedIDs...)
+	mu.Unlock()
+	if len(called) != 2 || called[0] != "worker-probe" || called[1] != "worker-probe" {
+		t.Fatalf("Deps.TestEnvironment calls = %v, want [worker-probe worker-probe]", called)
+	}
+
+	// Explicit --agent-dir bypasses loopback and uses standalone runEnvTest.
+	stdout.Reset()
+	stderr.Reset()
+	code = RunEnv(context.Background(), []string{"--agent-dir", standaloneAgentDir, "test", "local"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "OK local") {
+		t.Fatalf("standalone --agent-dir env test local failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = RunEnv(context.Background(), []string{"--agent-dir", standaloneAgentDir, "test", "worker-probe"}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("standalone --agent-dir unexpectedly saw Core live worker: stdout=%q", stdout.String())
+	}
+}
+
+func TestEnvLoopbackZeroArgHelpAndRejectsAddRemove(t *testing.T) {
+	coreAgentDir := t.TempDir()
+	localDir := t.TempDir()
+
+	mgr, err := env.NewManager(env.ManagerOptions{
+		AgentDir:    coreAgentDir,
+		LocalCWD:    localDir,
+		IdleTimeout: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	// Pre-populate a configured environment to ensure loopback `remove` never touches disk.
+	if _, err := mgr.SaveConfig(env.Config{
+		ID:     "keep-ssh",
+		Driver: env.DriverSSH,
+		SSH:    &env.SSHConfig{Host: "192.0.2.20"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		forwardedCalls [][]string
+	)
+	target := stubControlTarget{
+		sessionID: "acp-help-guard-session",
+		exec: func(ctx context.Context, args []string, stdin string, report func(string)) (string, error) {
+			mu.Lock()
+			forwardedCalls = append(forwardedCalls, append([]string(nil), args...))
+			mu.Unlock()
+			return control.Execute(ctx, control.Deps{
+				Envs:             mgr,
+				DisableEnvSwitch: true,
+			}, args, stdin, report)
+		},
+	}
+	controlEnv, closer, err := AttachExternalSession(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+
+	t.Setenv(product.AgentDirectoryEnvironment, coreAgentDir)
+	t.Setenv("PI_SESSION_ID", target.sessionID)
+	t.Setenv("PI_SESSION_ENDPOINT", controlEnv["PI_SESSION_ENDPOINT"])
+	t.Setenv("PI_SESSION_TOKEN", controlEnv["PI_SESSION_TOKEN"])
+	t.Setenv("PI_SESSION_AGENT_DIR", coreAgentDir)
+
+	invoke := func(args ...string) (string, string, int) {
+		var stdout, stderr bytes.Buffer
+		code := RunEnv(context.Background(), args, strings.NewReader(""), &stdout, &stderr)
+		return stdout.String(), stderr.String(), code
+	}
+
+	// 1. Zero-arg `pi-go env` inside hosted session forwards `env --help` through loopback
+	// and omits `add`, `remove`, and `use`.
+	stdout, stderr, code := invoke()
+	if code != 0 {
+		t.Fatalf("zero-arg loopback env failed: code=%d stderr=%s", code, stderr)
+	}
+	for _, want := range []string{"list [--json]", "test <id> [--json]", "exec <id>"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("zero-arg loopback env help missing %q:\n%s", want, stdout)
+		}
+	}
+	for _, forbidden := range []string{"add --id", "remove <id>", "use <id>"} {
+		if strings.Contains(stdout, forbidden) {
+			t.Fatalf("zero-arg loopback env help unexpectedly advertised %q:\n%s", forbidden, stdout)
+		}
+	}
+	mu.Lock()
+	if len(forwardedCalls) != 1 || len(forwardedCalls[0]) != 2 || forwardedCalls[0][0] != "env" || forwardedCalls[0][1] != "--help" {
+		t.Fatalf("forwarded zero-arg calls = %#v, want [[env --help]]", forwardedCalls)
+	}
+	mu.Unlock()
+
+	// 2. `add` inside hosted session is rejected without modifying disk.
+	stdout, stderr, code = invoke("add", "--id", "rogue-ssh", "--driver", "ssh", "--host", "192.0.2.30")
+	if code == 0 {
+		t.Fatalf("loopback env add unexpectedly succeeded: stdout=%q", stdout)
+	}
+	wantAddErr := "add cannot run inside a hosted session; run pi-go env add directly on the Core host"
+	if !strings.Contains(stderr, wantAddErr) {
+		t.Fatalf("loopback env add stderr = %q, want %q", stderr, wantAddErr)
+	}
+
+	// 3. `remove` inside hosted session is rejected without modifying disk.
+	stdout, stderr, code = invoke("remove", "keep-ssh")
+	if code == 0 {
+		t.Fatalf("loopback env remove unexpectedly succeeded: stdout=%q", stdout)
+	}
+	wantRemoveErr := "remove cannot run inside a hosted session; run pi-go env remove directly on the Core host"
+	if !strings.Contains(stderr, wantRemoveErr) {
+		t.Fatalf("loopback env remove stderr = %q, want %q", stderr, wantRemoveErr)
+	}
+
+	// Confirm on-disk environments.json was untouched by rejected add/remove.
+	reloaded, err := env.NewManager(env.ManagerOptions{
+		AgentDir:    coreAgentDir,
+		LocalCWD:    localDir,
+		IdleTimeout: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if _, ok := reloaded.GetInfo("rogue-ssh"); ok {
+		t.Fatal("rejected loopback env add wrote rogue-ssh to disk")
+	}
+	if _, ok := reloaded.GetInfo("keep-ssh"); !ok {
+		t.Fatal("rejected loopback env remove deleted keep-ssh from disk")
 	}
 }

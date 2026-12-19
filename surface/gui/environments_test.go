@@ -87,7 +87,7 @@ func TestGUIBridgeEnvironmentsWorkspaceForkAndRemoteDownload(t *testing.T) {
 		Driver: env.DriverSSH,
 		SSH:    &env.SSHConfig{Host: "192.0.2.20", User: "dev"},
 	})
-	if err != nil || savedSSH.ID != "gui-ssh" {
+	if err != nil || savedSSH.ID != "gui-ssh" || savedSSH.Status != env.StatusReady {
 		t.Fatalf("SaveEnvironment = (%#v, %v)", savedSSH, err)
 	}
 	if err := bridge.DeleteEnvironment("gui-ssh"); err != nil {
@@ -114,7 +114,7 @@ func TestGUIBridgeEnvironmentsWorkspaceForkAndRemoteDownload(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", service.AcceptWorkerWebSocket)
+	mux.HandleFunc("/ws", service.EnvManager().AcceptWorkerWebSocket)
 	wsSrv := httptest.NewServer(mux)
 	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http") + "/ws"
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
@@ -152,36 +152,80 @@ func TestGUIBridgeEnvironmentsWorkspaceForkAndRemoteDownload(t *testing.T) {
 	}
 
 	// 3. Env-aware workspace bridge methods.
-	browsed, err := bridge.BrowseDirectoriesInEnv("gui-worker", workerDir)
+	browsed, err := bridge.BrowseDirectories("gui-worker", workerDir)
 	if err != nil || browsed.Path != workerDir {
-		t.Fatalf("BrowseDirectoriesInEnv = (%#v, %v)", browsed, err)
+		t.Fatalf("BrowseDirectories = (%#v, %v)", browsed, err)
 	}
-	addedProj, err := bridge.AddProjectInEnv("gui-worker", workerDir)
+	addedProj, err := bridge.AddProject("gui-worker", workerDir)
 	if err != nil || addedProj.EnvironmentID != "gui-worker" || addedProj.Path != workerDir {
-		t.Fatalf("AddProjectInEnv = (%#v, %v)", addedProj, err)
+		t.Fatalf("AddProject = (%#v, %v)", addedProj, err)
 	}
-	trustBefore, err := bridge.ProjectTrustInEnv("gui-worker", workerDir)
+	trustBefore, err := bridge.ProjectTrust("gui-worker", workerDir)
 	if err != nil || !trustBefore.RequiresTrust || trustBefore.Trusted {
-		t.Fatalf("ProjectTrustInEnv before = (%#v, %v)", trustBefore, err)
+		t.Fatalf("ProjectTrust before = (%#v, %v)", trustBefore, err)
 	}
-	trustAfter, err := bridge.TrustProjectInEnv("gui-worker", workerDir)
+	trustAfter, err := bridge.TrustProject("gui-worker", workerDir)
 	if err != nil || !trustAfter.Trusted {
-		t.Fatalf("TrustProjectInEnv = (%#v, %v)", trustAfter, err)
-	}
-	listed, err := bridge.ListFilesInEnv("gui-worker", workerDir)
-	if err != nil || len(listed.Entries) == 0 {
-		t.Fatalf("ListFilesInEnv = (%#v, %v)", listed, err)
-	}
-	helloPath := filepath.Join(workerDir, "hello.txt")
-	preview, err := bridge.PreviewFileInEnv("gui-worker", helloPath)
-	if err != nil || preview.EnvironmentID != "gui-worker" || !strings.Contains(preview.Content, "updated") {
-		t.Fatalf("PreviewFileInEnv = (%#v, %v)", preview, err)
+		t.Fatalf("TrustProject = (%#v, %v)", trustAfter, err)
 	}
 
-	// InspectUploadTargetsInEnv, SaveUploadsInEnv, DeleteFileInEnv.
-	insp, err := bridge.InspectUploadTargetsInEnv("gui-worker", workerDir, []string{"hello.txt", "new.txt"})
+	// Skills list & toggle in remote env (and JSON camelCase contract).
+	skillsBefore, err := bridge.ListSkills("gui-worker", workerDir)
+	if err != nil || !skillsBefore.ProjectResourcesLoaded {
+		t.Fatalf("ListSkills(gui-worker) = (%#v, %v)", skillsBefore, err)
+	}
+	var guiSkillPath string
+	for _, sk := range skillsBefore.Skills {
+		if sk.Name == "gui-skill" {
+			guiSkillPath = sk.FilePath
+			if sk.DisableModelInvocation {
+				t.Fatalf("expected gui-skill disableModelInvocation=false initially: %#v", sk)
+			}
+			break
+		}
+	}
+	if guiSkillPath == "" {
+		t.Fatalf("ListSkills(gui-worker) missing gui-skill: %#v", skillsBefore)
+	}
+	encodedSkills, err := json.Marshal(skillsBefore)
+	if err != nil || !strings.Contains(string(encodedSkills), `"projectResourcesLoaded":true`) || !strings.Contains(string(encodedSkills), `"disableModelInvocation":false`) {
+		t.Fatalf("SkillsView JSON = %s (%v)", encodedSkills, err)
+	}
+	if err := bridge.SetSkillModelInvocation("gui-worker", workerDir, guiSkillPath, true); err != nil {
+		t.Fatalf("SetSkillModelInvocation(true): %v", err)
+	}
+	skillsAfter, err := bridge.ListSkills("gui-worker", workerDir)
+	if err != nil {
+		t.Fatalf("ListSkills after toggle: %v", err)
+	}
+	toggled := false
+	for _, sk := range skillsAfter.Skills {
+		if sk.Name == "gui-skill" && sk.DisableModelInvocation {
+			toggled = true
+			break
+		}
+	}
+	if !toggled {
+		t.Fatalf("gui-skill was not toggled in ListSkills: %#v", skillsAfter)
+	}
+	if _, err := bridge.ListSkills(env.LocalID, localDir); err != nil {
+		t.Fatalf("ListSkills(local): %v", err)
+	}
+
+	listed, err := bridge.ListFiles("gui-worker", workerDir)
+	if err != nil || len(listed.Entries) == 0 {
+		t.Fatalf("ListFiles = (%#v, %v)", listed, err)
+	}
+	helloPath := filepath.Join(workerDir, "hello.txt")
+	preview, err := bridge.PreviewFile("gui-worker", helloPath)
+	if err != nil || preview.EnvironmentID != "gui-worker" || !strings.Contains(preview.Content, "updated") {
+		t.Fatalf("PreviewFile = (%#v, %v)", preview, err)
+	}
+
+	// InspectUploadTargets, UploadFiles, DeleteFile.
+	insp, err := bridge.InspectUploadTargets("gui-worker", workerDir, []string{"hello.txt", "new.txt"})
 	if err != nil || len(insp.Conflicts) != 1 || insp.Conflicts[0] != "hello.txt" {
-		t.Fatalf("InspectUploadTargetsInEnv = (%#v, %v)", insp, err)
+		t.Fatalf("InspectUploadTargets = (%#v, %v)", insp, err)
 	}
 	encodedFiles, err := json.Marshal([]encodedUploadFile{{
 		Name: "new.txt",
@@ -190,40 +234,40 @@ func TestGUIBridgeEnvironmentsWorkspaceForkAndRemoteDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	upRes, err := bridge.SaveUploadsInEnv("gui-worker", workerDir, string(encodedFiles), string(coreapplication.UploadConflictError))
+	upRes, err := bridge.UploadFiles("gui-worker", workerDir, string(encodedFiles), string(coreapplication.UploadConflictError))
 	if err != nil || len(upRes.Uploaded) != 1 || upRes.Uploaded[0] != "new.txt" {
-		t.Fatalf("SaveUploadsInEnv = (%#v, %v)", upRes, err)
+		t.Fatalf("UploadFiles = (%#v, %v)", upRes, err)
 	}
-	if err := bridge.DeleteFileInEnv("gui-worker", filepath.Join(workerDir, "new.txt")); err != nil {
-		t.Fatalf("DeleteFileInEnv: %v", err)
+	if err := bridge.DeleteFile("gui-worker", filepath.Join(workerDir, "new.txt")); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
 	}
 
 	// File index, Git status/diff, Worktrees in env.
-	idx, err := bridge.QueryFileIndexInEnv("gui-worker", workerDir, "hello")
+	idx, err := bridge.QueryFileIndex("gui-worker", workerDir, "hello")
 	if err != nil || !idx.HasQuery || len(idx.Matches) == 0 {
-		t.Fatalf("QueryFileIndexInEnv = (%#v, %v)", idx, err)
+		t.Fatalf("QueryFileIndex = (%#v, %v)", idx, err)
 	}
-	gitSt, err := bridge.GetGitStatusInEnv("gui-worker", workerDir)
+	gitSt, err := bridge.GetGitStatus("gui-worker", workerDir)
 	if err != nil || !gitSt.IsGitRepository || len(gitSt.Files) == 0 {
-		t.Fatalf("GetGitStatusInEnv = (%#v, %v)", gitSt, err)
+		t.Fatalf("GetGitStatus = (%#v, %v)", gitSt, err)
 	}
-	gitDiff, err := bridge.GetGitFileDiffInEnv("gui-worker", workerDir, helloPath)
+	gitDiff, err := bridge.GetGitFileDiff("gui-worker", workerDir, helloPath)
 	if err != nil || !gitDiff.Supported || !strings.Contains(gitDiff.Patch, "updated") {
-		t.Fatalf("GetGitFileDiffInEnv = (%#v, %v)", gitDiff, err)
+		t.Fatalf("GetGitFileDiff = (%#v, %v)", gitDiff, err)
 	}
-	wtList, err := bridge.ListWorktreesInEnv("gui-worker", workerDir)
+	wtList, err := bridge.ListWorktrees("gui-worker", workerDir)
 	if err != nil || !wtList.IsGit || len(wtList.Worktrees) == 0 {
-		t.Fatalf("ListWorktreesInEnv = (%#v, %v)", wtList, err)
+		t.Fatalf("ListWorktrees = (%#v, %v)", wtList, err)
 	}
-	wtCreated, err := bridge.AddWorktreeInEnv("gui-worker", workerDir, "gui-wt")
+	wtCreated, err := bridge.AddWorktree("gui-worker", workerDir, "gui-wt")
 	if err != nil || wtCreated.Path == "" {
-		t.Fatalf("AddWorktreeInEnv = (%#v, %v)", wtCreated, err)
+		t.Fatalf("AddWorktree = (%#v, %v)", wtCreated, err)
 	}
-	if err := bridge.RemoveWorktreeInEnv("gui-worker", workerDir, wtCreated.Path, true); err != nil {
-		t.Fatalf("RemoveWorktreeInEnv: %v", err)
+	if err := bridge.RemoveWorktree("gui-worker", workerDir, wtCreated.Path, true); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
 	}
 
-	// Download via OpenFileInEnv (zero direct os.Open!).
+	// Download via OpenFile (zero direct os.Open!).
 	destPath := filepath.Join(t.TempDir(), "downloaded.txt")
 	if err := bridge.downloadEnvFileToDestination("gui-worker", helloPath, destPath); err != nil {
 		t.Fatalf("downloadEnvFileToDestination: %v", err)
@@ -272,7 +316,7 @@ func TestGUIBridgeEnvironmentsWorkspaceForkAndRemoteDownload(t *testing.T) {
 		t.Fatalf("ForkSessionTo = (%#v, %v)", forked, err)
 	}
 
-	if err := bridge.RemoveProjectInEnv("gui-worker", workerDir); err != nil {
-		t.Fatalf("RemoveProjectInEnv: %v", err)
+	if err := bridge.RemoveProject("gui-worker", workerDir); err != nil {
+		t.Fatalf("RemoveProject: %v", err)
 	}
 }

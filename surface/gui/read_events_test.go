@@ -6,6 +6,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/surfacewire"
 )
 
@@ -19,7 +20,7 @@ func TestGUIReadEventStreamReplaysAndRejectsAnotherEpoch(t *testing.T) {
 	bridge := NewGUIBridge(config, "", "test")
 	bridge.local = api
 	before := surfacewire.EncodeEventCursor(api.CurrentCursor())
-	if _, err := api.AddProject(context.Background(), t.TempDir()); err != nil {
+	if _, err := api.AddProject(context.Background(), env.LocalID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	opened, err := bridge.OpenReadEventStream(before, `[]`)

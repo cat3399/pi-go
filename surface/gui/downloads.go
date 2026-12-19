@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/cat3399/pi-go/internal/env"
 )
 
 type pendingDownload struct {
@@ -19,16 +17,12 @@ type pendingDownload struct {
 }
 
 // Downloads are host file operations, independent of preview rendering limits.
-func (b *GUIBridge) DownloadFile(path string) error {
-	return b.StartLocalDownloadInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) StartLocalDownloadInEnv(envID, path string) error {
+func (b *GUIBridge) DownloadFile(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	source, resource, err := api.OpenFileInEnv(b.context(), envID, path)
+	source, resource, err := api.OpenFile(b.context(), envID, path)
 	if err != nil {
 		return err
 	}
@@ -48,7 +42,7 @@ func (b *GUIBridge) downloadEnvFileToDestination(envID, path, destination string
 	if err != nil {
 		return err
 	}
-	source, resource, err := api.OpenFileInEnv(b.context(), envID, path)
+	source, resource, err := api.OpenFile(b.context(), envID, path)
 	if err != nil {
 		return err
 	}

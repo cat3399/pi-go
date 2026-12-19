@@ -71,9 +71,17 @@ func (c CommandLine) runWeb(ctx context.Context, args []string, stderr io.Writer
 		allowedHost = host
 	}
 	allowedHosts := append([]string{allowedHost}, extraAllowedHosts...)
+	var workerWS http.HandlerFunc
+	if mgr := service.EnvManager(); mgr != nil {
+		workerWS = mgr.AcceptWorkerWebSocket
+	}
 	surface, err := websurface.New(websurface.Options{
-		Version: product.Version, Assets: assets, Application: service, AllowedHosts: allowedHosts,
-		Password: *password,
+		Version:         product.Version,
+		Assets:          assets,
+		Application:     service,
+		WorkerWebSocket: workerWS,
+		AllowedHosts:    allowedHosts,
+		Password:        *password,
 	})
 	if err != nil {
 		_ = service.Close(context.Background())

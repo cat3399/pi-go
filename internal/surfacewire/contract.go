@@ -111,15 +111,7 @@ func BrowseDirectoriesInEnv(ctx context.Context, api application.API, envID, req
 	if api == nil {
 		return DirectoryView{}, errors.New("application API is required")
 	}
-	var (
-		result application.DirectoryBrowseResult
-		err    error
-	)
-	if env.NormalizeID(envID) == env.LocalID {
-		result, err = api.BrowseDirectories(ctx, requested)
-	} else {
-		result, err = api.BrowseDirectoriesInEnv(ctx, envID, requested)
-	}
+	result, err := api.BrowseDirectories(ctx, envID, requested)
 	if err != nil {
 		return DirectoryView{}, err
 	}
@@ -147,15 +139,7 @@ func ListFilesInEnv(ctx context.Context, api application.API, envID, requested s
 	if api == nil {
 		return FileList{}, errors.New("application API is required")
 	}
-	var (
-		result application.FileList
-		err    error
-	)
-	if env.NormalizeID(envID) == env.LocalID {
-		result, err = api.ListFiles(ctx, requested)
-	} else {
-		result, err = api.ListFilesInEnv(ctx, envID, requested)
-	}
+	result, err := api.ListFiles(ctx, envID, requested)
 	if err != nil {
 		return FileList{}, err
 	}
@@ -281,13 +265,13 @@ func AddProjectInEnv(ctx context.Context, api application.API, envID, requested 
 		if normErr != nil {
 			return ProjectInfo{}, invalidRequest(normErr)
 		}
-		project, err = api.AddProject(ctx, path)
+		project, err = api.AddProject(ctx, env.LocalID, path)
 	} else {
 		requested = strings.TrimSpace(requested)
 		if requested == "" {
 			return ProjectInfo{}, invalidRequest(errors.New("project path is required"))
 		}
-		project, err = api.AddProjectInEnv(ctx, trimmedEnv, requested)
+		project, err = api.AddProject(ctx, trimmedEnv, requested)
 	}
 	if err != nil {
 		return ProjectInfo{}, err
@@ -316,10 +300,7 @@ func RemoveProjectInEnv(ctx context.Context, api application.API, envID, request
 	if requested == "" {
 		return invalidRequest(errors.New("project path is required"))
 	}
-	if env.NormalizeID(trimmedEnv) == env.LocalID {
-		return api.RemoveProject(ctx, requested)
-	}
-	return api.RemoveProjectInEnv(ctx, trimmedEnv, requested)
+	return api.RemoveProject(ctx, trimmedEnv, requested)
 }
 
 func RenameSession(ctx context.Context, api application.API, sessionID, name string) error {

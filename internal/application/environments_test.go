@@ -43,7 +43,7 @@ func startConnectedWorker(t *testing.T, s *Service, envID, workerRoot string) (s
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/worker", s.AcceptWorkerWebSocket)
+	mux.HandleFunc("/ws/worker", s.EnvManager().AcceptWorkerWebSocket)
 	srv := httptest.NewServer(mux)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
 
@@ -289,152 +289,152 @@ func TestEnvRoutedWorkspaceAPIsWithConnectedWorker(t *testing.T) {
 	s := projectTestService(t, localDir, agentDir)
 	_, _ = startConnectedWorker(t, s, "worker-1", workerBase)
 
-	// 1. BrowseDirectoriesInEnv
-	browsed, err := s.BrowseDirectoriesInEnv(ctx, "worker-1", "")
+	// 1. BrowseDirectories
+	browsed, err := s.BrowseDirectories(ctx, "worker-1", "")
 	if err != nil {
-		t.Fatalf("BrowseDirectoriesInEnv: %v", err)
+		t.Fatalf("BrowseDirectories: %v", err)
 	}
 	if browsed.Path != workerBase || len(browsed.Directories) != 2 {
 		t.Fatalf("browsed = %#v", browsed)
 	}
 
-	// Before adding project, ListFilesInEnv on repoDir is denied.
-	if _, err := s.ListFilesInEnv(ctx, "worker-1", repoDir); !errors.Is(err, ErrResourceAccessDenied) {
-		t.Fatalf("unauthorized ListFilesInEnv = %v, want ErrResourceAccessDenied", err)
+	// Before adding project, ListFiles on repoDir is denied.
+	if _, err := s.ListFiles(ctx, "worker-1", repoDir); !errors.Is(err, ErrResourceAccessDenied) {
+		t.Fatalf("unauthorized ListFiles = %v, want ErrResourceAccessDenied", err)
 	}
 
-	// 2. AddProjectInEnv authorizes repoDir and plainDir on worker-1.
-	added, err := s.AddProjectInEnv(ctx, "worker-1", repoDir)
+	// 2. AddProject authorizes repoDir and plainDir on worker-1.
+	added, err := s.AddProject(ctx, "worker-1", repoDir)
 	if err != nil {
-		t.Fatalf("AddProjectInEnv(repo): %v", err)
+		t.Fatalf("AddProject(repo): %v", err)
 	}
 	if added.EnvironmentID != "worker-1" || added.Path != repoDir {
 		t.Fatalf("added = %#v", added)
 	}
-	if _, err := s.AddProjectInEnv(ctx, "worker-1", plainDir); err != nil {
-		t.Fatalf("AddProjectInEnv(plain): %v", err)
+	if _, err := s.AddProject(ctx, "worker-1", plainDir); err != nil {
+		t.Fatalf("AddProject(plain): %v", err)
 	}
 
-	// 3. ListFilesInEnv (single bulk ReadDir, excludes .git)
-	listed, err := s.ListFilesInEnv(ctx, "worker-1", repoDir)
+	// 3. ListFiles (single bulk ReadDir, excludes .git)
+	listed, err := s.ListFiles(ctx, "worker-1", repoDir)
 	if err != nil {
-		t.Fatalf("ListFilesInEnv: %v", err)
+		t.Fatalf("ListFiles: %v", err)
 	}
 	foundNames := map[string]bool{}
 	for _, e := range listed.Entries {
 		foundNames[e.Name] = true
 		if e.Name == ".git" {
-			t.Fatal("ListFilesInEnv leaked ignored .git directory")
+			t.Fatal("ListFiles leaked ignored .git directory")
 		}
 	}
 	if !foundNames["README.md"] || !foundNames["sub"] || !foundNames["untracked.txt"] {
-		t.Fatalf("ListFilesInEnv entries = %#v", listed.Entries)
+		t.Fatalf("ListFiles entries = %#v", listed.Entries)
 	}
 
-	// 4. ResolveFileInEnv & OpenFileInEnv
-	res, err := s.ResolveFileInEnv(ctx, "worker-1", filepath.Join(repoDir, "README.md"), "")
+	// 4. ResolveFile & OpenFile
+	res, err := s.ResolveFile(ctx, "worker-1", filepath.Join(repoDir, "README.md"), "")
 	if err != nil || !res.IsFile || res.Name != "README.md" {
-		t.Fatalf("ResolveFileInEnv = (%#v, %v)", res, err)
+		t.Fatalf("ResolveFile = (%#v, %v)", res, err)
 	}
-	rc, openRes, err := s.OpenFileInEnv(ctx, "worker-1", filepath.Join(repoDir, "README.md"))
+	rc, openRes, err := s.OpenFile(ctx, "worker-1", filepath.Join(repoDir, "README.md"))
 	if err != nil {
-		t.Fatalf("OpenFileInEnv: %v", err)
+		t.Fatalf("OpenFile: %v", err)
 	}
 	raw, err := io.ReadAll(rc)
 	_ = rc.Close()
 	if err != nil || string(raw) != "hello world\nsecond line\n" || !openRes.IsFile {
-		t.Fatalf("OpenFileInEnv content=%q res=%#v err=%v", string(raw), openRes, err)
+		t.Fatalf("OpenFile content=%q res=%#v err=%v", string(raw), openRes, err)
 	}
-	if _, _, err := s.OpenFileInEnv(ctx, "worker-1", repoDir); !errors.Is(err, ErrNotFile) {
-		t.Fatalf("OpenFileInEnv(dir) = %v, want ErrNotFile", err)
+	if _, _, err := s.OpenFile(ctx, "worker-1", repoDir); !errors.Is(err, ErrNotFile) {
+		t.Fatalf("OpenFile(dir) = %v, want ErrNotFile", err)
 	}
 
-	// 5. InspectUploadTargetsInEnv, SaveUploadsInEnv, DeleteFileInEnv
-	inspect, err := s.InspectUploadTargetsInEnv(ctx, "worker-1", repoDir, []string{"README.md", "fresh.txt", "sub"})
+	// 5. InspectUploadTargets, SaveUploads, DeleteFile
+	inspect, err := s.InspectUploadTargets(ctx, "worker-1", repoDir, []string{"README.md", "fresh.txt", "sub"})
 	if err != nil {
-		t.Fatalf("InspectUploadTargetsInEnv: %v", err)
+		t.Fatalf("InspectUploadTargets: %v", err)
 	}
 	if len(inspect.Conflicts) != 2 || len(inspect.NonReplaceable) != 1 || inspect.NonReplaceable[0] != "sub" {
 		t.Fatalf("inspect = %#v", inspect)
 	}
-	upRes, err := s.SaveUploadsInEnv(ctx, "worker-1", repoDir, []UploadFile{
+	upRes, err := s.SaveUploads(ctx, "worker-1", repoDir, []UploadFile{
 		{Name: "uploaded.txt", Data: []byte("uploaded body")},
 	}, UploadConflictError)
 	if err != nil || len(upRes.Uploaded) != 1 || upRes.Uploaded[0] != "uploaded.txt" {
-		t.Fatalf("SaveUploadsInEnv = (%#v, %v)", upRes, err)
+		t.Fatalf("SaveUploads = (%#v, %v)", upRes, err)
 	}
-	if err := s.DeleteFileInEnv(ctx, "worker-1", repoDir); !errors.Is(err, ErrResourceAccessDenied) {
-		t.Fatalf("DeleteFileInEnv(unauthorized parent of root) = %v, want ErrResourceAccessDenied", err)
+	if err := s.DeleteFile(ctx, "worker-1", repoDir); !errors.Is(err, ErrResourceAccessDenied) {
+		t.Fatalf("DeleteFile(unauthorized parent of root) = %v, want ErrResourceAccessDenied", err)
 	}
 	protectedSub := filepath.Join(repoDir, "protected-root")
 	if err := os.MkdirAll(protectedSub, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	s.allowResourceRootInEnv("worker-1", env.PathStylePOSIX, protectedSub)
-	if err := s.DeleteFileInEnv(ctx, "worker-1", protectedSub); !errors.Is(err, ErrProtectedResourceRoot) {
-		t.Fatalf("DeleteFileInEnv(nested protected root) = %v, want ErrProtectedResourceRoot", err)
+	if err := s.DeleteFile(ctx, "worker-1", protectedSub); !errors.Is(err, ErrProtectedResourceRoot) {
+		t.Fatalf("DeleteFile(nested protected root) = %v, want ErrProtectedResourceRoot", err)
 	}
-	if err := s.DeleteFileInEnv(ctx, "worker-1", filepath.Join(repoDir, "uploaded.txt")); err != nil {
-		t.Fatalf("DeleteFileInEnv(uploaded.txt): %v", err)
+	if err := s.DeleteFile(ctx, "worker-1", filepath.Join(repoDir, "uploaded.txt")); err != nil {
+		t.Fatalf("DeleteFile(uploaded.txt): %v", err)
 	}
 
-	// 6. QueryFileIndexInEnv (git + non-git find fallback)
-	gitIdx, err := s.QueryFileIndexInEnv(ctx, "worker-1", repoDir, "app.go")
+	// 6. QueryFileIndex (git + non-git find fallback)
+	gitIdx, err := s.QueryFileIndex(ctx, "worker-1", repoDir, "app.go")
 	if err != nil || !gitIdx.HasQuery || len(gitIdx.Matches) == 0 || gitIdx.Matches[0].Path != "sub/app.go" {
-		t.Fatalf("QueryFileIndexInEnv(git) = (%#v, %v)", gitIdx, err)
+		t.Fatalf("QueryFileIndex(git) = (%#v, %v)", gitIdx, err)
 	}
-	plainIdx, err := s.QueryFileIndexInEnv(ctx, "worker-1", plainDir, "")
+	plainIdx, err := s.QueryFileIndex(ctx, "worker-1", plainDir, "")
 	if err != nil || len(plainIdx.Files) != 1 || plainIdx.Files[0] != "nested/notes.txt" {
-		t.Fatalf("QueryFileIndexInEnv(plain find) = (%#v, %v)", plainIdx, err)
+		t.Fatalf("QueryFileIndex(plain find) = (%#v, %v)", plainIdx, err)
 	}
 
-	// 7. GetGitStatusInEnv & GetGitFileDiffInEnv
-	gitStatus, err := s.GetGitStatusInEnv(ctx, "worker-1", repoDir)
+	// 7. GetGitStatus & GetGitFileDiff
+	gitStatus, err := s.GetGitStatus(ctx, "worker-1", repoDir)
 	if err != nil || !gitStatus.IsGitRepository || gitStatus.RepositoryRoot == nil {
-		t.Fatalf("GetGitStatusInEnv = (%#v, %v)", gitStatus, err)
+		t.Fatalf("GetGitStatus = (%#v, %v)", gitStatus, err)
 	}
 	// Non-local skips untracked line counting, so Additions only reflects tracked diff (+1 line in README.md).
 	if gitStatus.Additions != 1 || gitStatus.Deletions != 0 {
 		t.Fatalf("expected tracked-only additions=1 deletions=0 on non-local, got %+v", gitStatus)
 	}
-	modDiff, err := s.GetGitFileDiffInEnv(ctx, "worker-1", repoDir, filepath.Join(repoDir, "README.md"))
+	modDiff, err := s.GetGitFileDiff(ctx, "worker-1", repoDir, filepath.Join(repoDir, "README.md"))
 	if err != nil || !modDiff.Supported || modDiff.Status != GitStatusModified || !strings.Contains(modDiff.Patch, "+second line") {
-		t.Fatalf("GetGitFileDiffInEnv(modified) = (%#v, %v)", modDiff, err)
+		t.Fatalf("GetGitFileDiff(modified) = (%#v, %v)", modDiff, err)
 	}
-	untrackedDiff, err := s.GetGitFileDiffInEnv(ctx, "worker-1", repoDir, filepath.Join(repoDir, "untracked.txt"))
+	untrackedDiff, err := s.GetGitFileDiff(ctx, "worker-1", repoDir, filepath.Join(repoDir, "untracked.txt"))
 	if err != nil || !untrackedDiff.Supported || untrackedDiff.Status != GitStatusUntracked || !strings.Contains(untrackedDiff.Patch, "+new line 1") {
-		t.Fatalf("GetGitFileDiffInEnv(untracked) = (%#v, %v)", untrackedDiff, err)
+		t.Fatalf("GetGitFileDiff(untracked) = (%#v, %v)", untrackedDiff, err)
 	}
 
 	// 8. Worktrees in remote env
-	wtList, err := s.ListWorktreesInEnv(ctx, "worker-1", repoDir)
+	wtList, err := s.ListWorktrees(ctx, "worker-1", repoDir)
 	if err != nil || !wtList.IsGit || !wtList.IsTopLevel || len(wtList.Worktrees) != 1 {
-		t.Fatalf("ListWorktreesInEnv = (%#v, %v)", wtList, err)
+		t.Fatalf("ListWorktrees = (%#v, %v)", wtList, err)
 	}
-	createdWT, err := s.AddWorktreeInEnv(ctx, "worker-1", repoDir, "feature/remote-wt")
+	createdWT, err := s.AddWorktree(ctx, "worker-1", repoDir, "feature/remote-wt")
 	if err != nil {
-		t.Fatalf("AddWorktreeInEnv: %v", err)
+		t.Fatalf("AddWorktree: %v", err)
 	}
-	wtList2, err := s.ListWorktreesInEnv(ctx, "worker-1", repoDir)
+	wtList2, err := s.ListWorktrees(ctx, "worker-1", repoDir)
 	if err != nil || len(wtList2.Worktrees) != 2 {
-		t.Fatalf("ListWorktreesInEnv after add = (%#v, %v)", wtList2, err)
+		t.Fatalf("ListWorktrees after add = (%#v, %v)", wtList2, err)
 	}
-	if err := s.RemoveWorktreeInEnv(ctx, "worker-1", repoDir, createdWT.Path, true); err != nil {
-		t.Fatalf("RemoveWorktreeInEnv: %v", err)
+	if err := s.RemoveWorktree(ctx, "worker-1", repoDir, createdWT.Path, true); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
 	}
 
-	// 9. ProjectTrustInEnv & TrustProjectInEnv
-	trustBefore, err := s.ProjectTrustInEnv(ctx, "worker-1", repoDir)
+	// 9. ProjectTrust & TrustProject
+	trustBefore, err := s.ProjectTrust(ctx, "worker-1", repoDir)
 	if err != nil || !trustBefore.RequiresTrust || trustBefore.Trusted {
-		t.Fatalf("ProjectTrustInEnv before = (%#v, %v)", trustBefore, err)
+		t.Fatalf("ProjectTrust before = (%#v, %v)", trustBefore, err)
 	}
-	trustAfter, err := s.TrustProjectInEnv(ctx, "worker-1", repoDir)
+	trustAfter, err := s.TrustProject(ctx, "worker-1", repoDir)
 	if err != nil || !trustAfter.RequiresTrust || !trustAfter.Trusted {
-		t.Fatalf("TrustProjectInEnv = (%#v, %v)", trustAfter, err)
+		t.Fatalf("TrustProject = (%#v, %v)", trustAfter, err)
 	}
-	trustReload, err := s.ProjectTrustInEnv(ctx, "worker-1", repoDir)
+	trustReload, err := s.ProjectTrust(ctx, "worker-1", repoDir)
 	if err != nil || !trustReload.RequiresTrust || !trustReload.Trusted {
-		t.Fatalf("ProjectTrustInEnv after = (%#v, %v)", trustReload, err)
+		t.Fatalf("ProjectTrust after = (%#v, %v)", trustReload, err)
 	}
 
 	// 10. OpenBashOutput reads from Core's AgentDir/artifacts directory.
@@ -616,9 +616,9 @@ func TestMultiEnvIdenticalPathsDoNotCollide(t *testing.T) {
 		t.Fatalf("remote draft = (%#v, %v)", gotRemote, err)
 	}
 
-	// RemoveProjectInEnv on offline remote env removes ONLY remote project.
-	if err := s.RemoveProjectInEnv(ctx, "offline-box", sharedPath); err != nil {
-		t.Fatalf("RemoveProjectInEnv(offline): %v", err)
+	// RemoveProject on offline remote env removes ONLY remote project.
+	if err := s.RemoveProject(ctx, "offline-box", sharedPath); err != nil {
+		t.Fatalf("RemoveProject(offline): %v", err)
 	}
 	afterRemove, err := s.ListProjects()
 	if err != nil || len(afterRemove) != 1 || afterRemove[0].EnvironmentID != env.LocalID {
@@ -1161,13 +1161,13 @@ func TestAuthorizeResourcePathInEnvAllowsSwitchedActiveEnvironment(t *testing.T)
 	if _, resolved, err := s.authorizeResourcePathInEnv(ctx, "worker-switch", workerDir, true); err != nil || resolved != workerDir {
 		t.Fatalf("authorizeResourcePathInEnv after switch = (%q, %v), want (%q, nil)", resolved, err, workerDir)
 	}
-	listed, err := s.ListFilesInEnv(ctx, "worker-switch", workerDir)
+	listed, err := s.ListFiles(ctx, "worker-switch", workerDir)
 	if err != nil || len(listed.Entries) != 1 || listed.Entries[0].Name != "remote.txt" {
-		t.Fatalf("ListFilesInEnv after switch = (%#v, %v)", listed, err)
+		t.Fatalf("ListFiles after switch = (%#v, %v)", listed, err)
 	}
-	idx, err := s.QueryFileIndexInEnv(ctx, "worker-switch", workerDir, "remote")
+	idx, err := s.QueryFileIndex(ctx, "worker-switch", workerDir, "remote")
 	if err != nil || len(idx.Matches) != 1 || idx.Matches[0].Path != "remote.txt" {
-		t.Fatalf("QueryFileIndexInEnv after switch = (%#v, %v)", idx, err)
+		t.Fatalf("QueryFileIndex after switch = (%#v, %v)", idx, err)
 	}
 	// Header local directory remains authorized too.
 	if _, err := s.authorizeResourcePath(localDir, true); err != nil {
@@ -1426,5 +1426,585 @@ func TestACPRemoteForkAndDeleteKeepDeterministicScratchDir(t *testing.T) {
 		if seenMethods[method] == 0 {
 			t.Fatalf("expected %s in ACP cwd log, got %v\nlog:\n%s", method, seenMethods, string(rawLog))
 		}
+	}
+}
+
+func TestExportSessionJSONLPreservesRemoteEnvironmentID(t *testing.T) {
+	ctx := context.Background()
+	localDir := t.TempDir()
+	agentDir := filepath.Join(t.TempDir(), "agent")
+	s := projectTestService(t, localDir, agentDir)
+
+	// Remote session export preserves environmentId in v3 JSONL header.
+	remoteCWD := "/srv/remote/export-repo"
+	remoteDir, err := session.SessionDirForEnvAgentDir("worker-export", env.PathStylePOSIX, remoteCWD, agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMgr, err := session.CreateSessionManagerWithOptions(remoteCWD, remoteDir, session.ManagerOptions{
+		NewSession: session.NewSessionOptions{ID: "remote-export", EnvironmentID: "worker-export", PathStyle: env.PathStylePOSIX},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uMsg, _ := llm.NewUserTextMessage("export me", time.Now())
+	if _, err := remoteMgr.AppendLLMMessage(ctx, uMsg); err != nil {
+		t.Fatal(err)
+	}
+	tb, _ := llm.NewTextBlock("exported reply")
+	aMsg, _ := llm.NewAssistantTextMessage([]llm.TextBlock{tb}, llm.FinishStop, llm.Usage{}, time.Now(), llm.AssistantProvenance{Provider: "test", API: "test", Model: "m"})
+	if _, err := remoteMgr.AppendLLMMessage(ctx, aMsg); err != nil {
+		t.Fatal(err)
+	}
+	if err := remoteMgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteExport, err := s.ExportSessionJSONL(ctx, "remote-export")
+	if err != nil {
+		t.Fatalf("ExportSessionJSONL(remote): %v", err)
+	}
+	firstLine, _, _ := strings.Cut(string(remoteExport.JSONL), "\n")
+	var remoteHeader map[string]any
+	if err := json.Unmarshal([]byte(firstLine), &remoteHeader); err != nil {
+		t.Fatalf("unmarshal remote header %q: %v", firstLine, err)
+	}
+	if remoteHeader["environmentId"] != "worker-export" || remoteHeader["cwd"] != remoteCWD {
+		t.Fatalf("remote JSONL header = %#v", remoteHeader)
+	}
+
+	// Local session export omits environmentId for v3 compatibility.
+	localSessDir, err := session.SessionDirForAgentDir(localDir, agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localMgr, err := session.CreateSessionManager(localDir, localSessDir, session.NewSessionOptions{ID: "local-export"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localMgr.AppendLLMMessage(ctx, uMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localMgr.AppendLLMMessage(ctx, aMsg); err != nil {
+		t.Fatal(err)
+	}
+	if err := localMgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	localExport, err := s.ExportSessionJSONL(ctx, "local-export")
+	if err != nil {
+		t.Fatalf("ExportSessionJSONL(local): %v", err)
+	}
+	localFirstLine, _, _ := strings.Cut(string(localExport.JSONL), "\n")
+	var localHeader map[string]any
+	if err := json.Unmarshal([]byte(localFirstLine), &localHeader); err != nil {
+		t.Fatalf("unmarshal local header %q: %v", localFirstLine, err)
+	}
+	if _, hasEnv := localHeader["environmentId"]; hasEnv {
+		t.Fatalf("local JSONL header unexpectedly included environmentId: %#v", localHeader)
+	}
+}
+
+func TestSwitchEnvironmentRecordsSourceAndControlWiring(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker end-to-end test")
+	}
+	ctx := context.Background()
+	localDir := t.TempDir()
+	agentDir := filepath.Join(t.TempDir(), "agent")
+	docsDir := t.TempDir()
+	workerDir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(workerDir); err == nil {
+		workerDir = real
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "environments.md"), []byte("# Environments\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewService(ServiceOptions{
+		Context: ctx,
+		Production: app.ProductionConfig{
+			WorkingDir:  localDir,
+			AgentDir:    agentDir,
+			DocsDir:     docsDir,
+			Environment: []string{},
+		},
+		DisableReaper: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	_, stopWorker := startConnectedWorker(t, s, "worker-wire", workerDir)
+
+	state, err := s.NewSession(ctx, NewSessionOptions{CWD: localDir})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if state.ActiveEnvOffline {
+		t.Fatalf("initial local state unexpectedly marked ActiveEnvOffline")
+	}
+
+	// 1. Dispatch SwitchEnvironmentCommand records source="user".
+	if _, err := s.Dispatch(ctx, state.SessionID, SwitchEnvironmentCommand{
+		EnvironmentID: "worker-wire",
+		CWD:           workerDir,
+	}); err != nil {
+		t.Fatalf("Dispatch(SwitchEnvironmentCommand): %v", err)
+	}
+
+	// 2. ExecuteControl `env use` (via control.NewAgentSessionAccess) records source="agent".
+	if _, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "use", env.LocalID, localDir}, "", nil); err != nil {
+		t.Fatalf("ExecuteControl(env use): %v", err)
+	}
+
+	snap, err := s.SnapshotSession(state.SessionID, "")
+	if err != nil {
+		t.Fatalf("SnapshotSession: %v", err)
+	}
+	var sources []string
+	for _, entry := range snap.Entries {
+		if ch, ok := entry.EnvironmentChange(); ok {
+			sources = append(sources, ch.EnvironmentID+":"+ch.Source)
+		}
+	}
+	wantSources := []string{"worker-wire:user", "local:agent"}
+	if !reflect.DeepEqual(sources, wantSources) {
+		t.Fatalf("recorded EnvironmentChange sources = %v, want %v", sources, wantSources)
+	}
+
+	// 3. ExecuteControl `env list`, `env test`, `docs list`, and `session info` work cleanly;
+	// removed `skill` subcommand is rejected.
+	envListOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "list", "--json"}, "", nil)
+	if err != nil || !strings.Contains(envListOut, `"worker-wire"`) || !strings.Contains(envListOut, `"local"`) {
+		t.Fatalf("ExecuteControl(env list) = (%q, %v)", envListOut, err)
+	}
+	testOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "test", "worker-wire", "--json"}, "", nil)
+	if err != nil || !strings.Contains(testOut, `"worker-wire"`) || !strings.Contains(testOut, `"online"`) {
+		t.Fatalf("ExecuteControl(env test) = (%q, %v)", testOut, err)
+	}
+	docsOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"docs", "list"}, "", nil)
+	if err != nil || !strings.Contains(docsOut, "environments.md") {
+		t.Fatalf("ExecuteControl(docs list) = (%q, %v)", docsOut, err)
+	}
+	sessionInfoOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"session", "info", "--json"}, "", nil)
+	if err != nil || !strings.Contains(sessionInfoOut, state.SessionID) {
+		t.Fatalf("ExecuteControl(session info) = (%q, %v)", sessionInfoOut, err)
+	}
+	if _, err := s.ExecuteControl(ctx, state.SessionID, []string{"skill", "list"}, "", nil); err == nil {
+		t.Fatal("ExecuteControl(skill list) unexpectedly succeeded after skill subcommand removal")
+	}
+
+	// 4. Switch onto worker-wire and verify State.ActiveEnvOffline flips true when worker disconnects!
+	// Seed a user+assistant pair first so the session flushes to disk for the reopen check below.
+	if managed, ok := s.active(state.SessionID); !ok || managed.manager() == nil {
+		t.Fatal("expected active session manager")
+	} else {
+		seedUser, _ := llm.NewUserTextMessage("seed turn", time.Now())
+		if _, err := managed.manager().AppendLLMMessage(ctx, seedUser); err != nil {
+			t.Fatalf("AppendLLMMessage(user): %v", err)
+		}
+		seedText, _ := llm.NewTextBlock("seed reply")
+		seedAssistant, _ := llm.NewAssistantTextMessage([]llm.TextBlock{seedText}, llm.FinishStop, llm.Usage{}, time.Now(), llm.AssistantProvenance{Provider: "test", API: "test", Model: "m"})
+		if _, err := managed.manager().AppendLLMMessage(ctx, seedAssistant); err != nil {
+			t.Fatalf("AppendLLMMessage(assistant): %v", err)
+		}
+	}
+	if _, err := s.Dispatch(ctx, state.SessionID, SwitchEnvironmentCommand{
+		EnvironmentID: "worker-wire",
+		CWD:           workerDir,
+	}); err != nil {
+		t.Fatalf("SwitchEnvironment(worker-wire): %v", err)
+	}
+	liveOnline, ok, err := s.LiveState(state.SessionID)
+	if err != nil || !ok || liveOnline.ActiveEnvOffline || liveOnline.ActiveEnvironmentID != "worker-wire" {
+		t.Fatalf("LiveState while worker online = (%+v, ok=%v, err=%v)", liveOnline, ok, err)
+	}
+
+	stopWorker()
+	offlineDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(offlineDeadline) {
+		if info, exists := s.GetEnvironment("worker-wire"); exists && info.Status == env.StatusOffline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	liveOffline, ok, err := s.LiveState(state.SessionID)
+	if err != nil || !ok || !liveOffline.ActiveEnvOffline {
+		t.Fatalf("LiveState after worker disconnect = (%+v, ok=%v, err=%v), want ActiveEnvOffline=true", liveOffline, ok, err)
+	}
+	getStateRes, err := s.Dispatch(ctx, state.SessionID, GetStateCommand{})
+	if err != nil {
+		t.Fatalf("Dispatch(GetStateCommand): %v", err)
+	}
+	if gs, ok := getStateRes.(GetStateResult); !ok || !gs.State.ActiveEnvOffline {
+		t.Fatalf("GetStateCommand after worker disconnect = %+v, want ActiveEnvOffline=true", getStateRes)
+	}
+	offlineSnap, err := s.SnapshotSession(state.SessionID, "")
+	if err != nil || offlineSnap.LiveState == nil || !offlineSnap.LiveState.ActiveEnvOffline {
+		t.Fatalf("SnapshotSession after worker disconnect = (%+v, err=%v), want LiveState.ActiveEnvOffline=true", offlineSnap.LiveState, err)
+	}
+
+	// Close service and reopen the persisted session (header=local, active=worker-wire offline):
+	// openExisting MUST preserve active=worker-wire AND report ActiveEnvOffline=true!
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close service before reopen: %v", err)
+	}
+	reopenedSvc, err := NewService(ServiceOptions{
+		Context: ctx,
+		Production: app.ProductionConfig{
+			WorkingDir:  localDir,
+			AgentDir:    agentDir,
+			DocsDir:     docsDir,
+			Environment: []string{},
+		},
+		DisableReaper: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService(reopen): %v", err)
+	}
+	t.Cleanup(func() { _ = reopenedSvc.Close(context.Background()) })
+
+	reopenedRes, err := reopenedSvc.Dispatch(ctx, state.SessionID, GetStateCommand{})
+	if err != nil {
+		t.Fatalf("reopen Dispatch(GetStateCommand): %v", err)
+	}
+	reopenedState := reopenedRes.(GetStateResult).State
+	if reopenedState.EnvironmentID != env.LocalID ||
+		reopenedState.ActiveEnvironmentID != "worker-wire" ||
+		reopenedState.ActiveCWD != workerDir ||
+		!reopenedState.ActiveEnvOffline {
+		t.Fatalf("reopened state = %+v, want header=local active=(worker-wire, %q) ActiveEnvOffline=true", reopenedState, workerDir)
+	}
+	if _, err := reopenedSvc.Dispatch(ctx, state.SessionID, SwitchEnvironmentCommand{
+		EnvironmentID: env.LocalID,
+		CWD:           localDir,
+	}); err != nil {
+		t.Fatalf("recover SwitchEnvironment to local: %v", err)
+	}
+	recoveredState, ok, err := reopenedSvc.LiveState(state.SessionID)
+	if err != nil || !ok || recoveredState.ActiveEnvOffline || recoveredState.ActiveEnvironmentID != env.LocalID {
+		t.Fatalf("recovered LiveState = (%+v, ok=%v, err=%v)", recoveredState, ok, err)
+	}
+
+	// 5. Readonly (inactive) session disables `env use`.
+	inactiveDir, err := session.SessionDirForAgentDir(localDir, agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inactiveMgr, err := session.CreateSessionManager(localDir, inactiveDir, session.NewSessionOptions{ID: "readonly-ctrl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uMsg, _ := llm.NewUserTextMessage("hi", time.Now())
+	_, _ = inactiveMgr.AppendLLMMessage(ctx, uMsg)
+	tb, _ := llm.NewTextBlock("ok")
+	aMsg, _ := llm.NewAssistantTextMessage([]llm.TextBlock{tb}, llm.FinishStop, llm.Usage{}, time.Now(), llm.AssistantProvenance{Provider: "test", API: "test", Model: "m"})
+	_, _ = inactiveMgr.AppendLLMMessage(ctx, aMsg)
+	_ = inactiveMgr.Close()
+
+	readonlyHelp, err := reopenedSvc.ExecuteControl(ctx, "readonly-ctrl", []string{"env", "--help"}, "", nil)
+	if err != nil || strings.Contains(readonlyHelp, "env use") {
+		t.Fatalf("readonly env --help should omit env use: (%q, %v)", readonlyHelp, err)
+	}
+	if _, err := reopenedSvc.ExecuteControl(ctx, "readonly-ctrl", []string{"env", "use", "worker-wire"}, "", nil); err == nil {
+		t.Fatal("readonly session unexpectedly allowed env use")
+	}
+}
+
+func TestRemoteWorkspaceSkillsListAndToggle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker end-to-end test")
+	}
+	ctx := context.Background()
+	localDir := t.TempDir()
+	agentDir := filepath.Join(t.TempDir(), "agent")
+	workerDir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(workerDir); err == nil {
+		workerDir = real
+	}
+	remoteSkillPath := filepath.Join(workerDir, product.DirectoryName, "skills", "remote-review", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(remoteSkillPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(remoteSkillPath, skillDocument("remote-review", "Remote workspace skill", false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := projectTestService(t, localDir, agentDir)
+	_, _ = startConnectedWorker(t, s, "worker-skills", workerDir)
+
+	// Untrusted remote project hides remote project skill.
+	before, err := s.ListSkills(ctx, "worker-skills", workerDir)
+	if err != nil {
+		t.Fatalf("ListSkills(untrusted remote): %v", err)
+	}
+	if before.ProjectResourcesLoaded || skillNamed(before.Skills, "remote-review") != nil {
+		t.Fatalf("untrusted remote skill leaked: %#v", before)
+	}
+
+	// Trust remote project -> skill is discovered.
+	if _, err := s.TrustProject(ctx, "worker-skills", workerDir); err != nil {
+		t.Fatalf("TrustProject(remote): %v", err)
+	}
+	after, err := s.ListSkills(ctx, "worker-skills", workerDir)
+	if err != nil {
+		t.Fatalf("ListSkills(trusted remote): %v", err)
+	}
+	sk := skillNamed(after.Skills, "remote-review")
+	if !after.ProjectResourcesLoaded || sk == nil || sk.DisableModelInvocation {
+		t.Fatalf("trusted remote skill = (%#v, loaded=%v)", sk, after.ProjectResourcesLoaded)
+	}
+
+	// Toggle DisableModelInvocation=true on remote skill via Worker FileIO.
+	if err := s.SetSkillModelInvocation(ctx, "worker-skills", workerDir, sk.FilePath, true); err != nil {
+		t.Fatalf("SetSkillModelInvocation(remote true): %v", err)
+	}
+	toggled, err := s.ListSkills(ctx, "worker-skills", workerDir)
+	if err != nil {
+		t.Fatalf("ListSkills after toggle: %v", err)
+	}
+	sk2 := skillNamed(toggled.Skills, "remote-review")
+	if sk2 == nil || !sk2.DisableModelInvocation {
+		t.Fatalf("remote skill toggle not persisted: %#v", sk2)
+	}
+	raw, err := os.ReadFile(remoteSkillPath)
+	if err != nil || !strings.Contains(string(raw), "disable-model-invocation: true") {
+		t.Fatalf("remote SKILL.md = (%q, %v)", string(raw), err)
+	}
+
+	// Toggle back to false.
+	if err := s.SetSkillModelInvocation(ctx, "worker-skills", workerDir, sk.FilePath, false); err != nil {
+		t.Fatalf("SetSkillModelInvocation(remote false): %v", err)
+	}
+	toggledBack, err := s.ListSkills(ctx, "worker-skills", workerDir)
+	if err != nil {
+		t.Fatalf("ListSkills after untoggle: %v", err)
+	}
+	if sk3 := skillNamed(toggledBack.Skills, "remote-review"); sk3 == nil || sk3.DisableModelInvocation {
+		t.Fatalf("remote skill untoggle not persisted: %#v", sk3)
+	}
+}
+
+func TestModelsAndUISettingsFallbackOnRemoteCWD(t *testing.T) {
+	ctx := context.Background()
+	localDir := t.TempDir()
+	agentDir := filepath.Join(t.TempDir(), "agent")
+	s := projectTestService(t, localDir, agentDir)
+
+	if err := s.SetProviderAPIKey(ctx, "deepseek", "test-key"); err != nil {
+		t.Fatalf("SetProviderAPIKey: %v", err)
+	}
+
+	for _, remoteCWD := range []string{"/nonexistent/remote/repo", `C:\Nonexistent\Remote\Repo`} {
+		if _, err := s.ListModels(ctx, remoteCWD); err != nil {
+			t.Fatalf("ListModels(%q) = %v", remoteCWD, err)
+		}
+		if _, err := s.GetUISettings(ctx, remoteCWD); err != nil {
+			t.Fatalf("GetUISettings(%q) = %v", remoteCWD, err)
+		}
+		if ui, err := s.SetTheme(ctx, remoteCWD, "dark"); err != nil || ui.Theme != "dark" {
+			t.Fatalf("SetTheme(%q) = (%#v, %v)", remoteCWD, ui, err)
+		}
+		if providers, err := s.ListModelProviders(ctx, remoteCWD); err != nil || len(providers) == 0 {
+			t.Fatalf("ListModelProviders(%q) = (len=%d, %v)", remoteCWD, len(providers), err)
+		}
+		if models, err := s.ListProviderModels(ctx, remoteCWD, "deepseek"); err != nil || len(models) == 0 {
+			t.Fatalf("ListProviderModels(%q) = (len=%d, %v)", remoteCWD, len(models), err)
+		}
+	}
+}
+
+func TestACPRemoteWorkspacePromptQuotingAppendSystemAndControl(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker ACP test")
+	}
+	ctx := t.Context()
+	capture := filepath.Join(t.TempDir(), "acp-env.json")
+	t.Setenv("PI_ACP_FIXTURE_CAPTURE", capture)
+
+	s, _ := fixtureBackend(t)
+	workerBase := t.TempDir()
+	if real, err := filepath.EvalSymlinks(workerBase); err == nil {
+		workerBase = real
+	}
+	// Remote workspace path containing spaces AND a single quote to test shell-quoting!
+	workerRoot := filepath.Join(workerBase, "dev's remote repo")
+	if err := os.MkdirAll(filepath.Join(workerRoot, product.DirectoryName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workerRoot, product.DirectoryName, "APPEND_SYSTEM.md"), []byte("REMOTE_APPEND_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(s.AgentDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.AgentDir(), "APPEND_SYSTEM.md"), []byte("CORE_GLOBAL_APPEND_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stopWorker := startConnectedWorker(t, s, "acp-prompt-worker", workerBase)
+
+	// Untrusted remote workspace: loads Core global APPEND_SYSTEM.md, NOT remote workspace APPEND_SYSTEM.md.
+	untrustedExtra, err := s.loadExternalAppendSystemPrompt(ctx, "acp-prompt-worker", workerRoot, t.TempDir())
+	if err != nil {
+		t.Fatalf("loadExternalAppendSystemPrompt(untrusted): %v", err)
+	}
+	if untrustedExtra != "CORE_GLOBAL_APPEND_MARKER" {
+		t.Fatalf("untrusted append = %q, want CORE_GLOBAL_APPEND_MARKER", untrustedExtra)
+	}
+
+	// Trust remote workspace -> ACP session loads remote workspace APPEND_SYSTEM.md!
+	if _, err := s.TrustProject(ctx, "acp-prompt-worker", workerRoot); err != nil {
+		t.Fatalf("TrustProject(acp remote): %v", err)
+	}
+	state, err := s.NewSession(ctx, NewSessionOptions{
+		Backend:       "opencode",
+		EnvironmentID: "acp-prompt-worker",
+		CWD:           workerRoot,
+	})
+	if err != nil {
+		t.Fatalf("NewSession(ACP remote): %v", err)
+	}
+
+	rawEnv, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	var envMap map[string]string
+	if err := json.Unmarshal(rawEnv, &envMap); err != nil {
+		t.Fatal(err)
+	}
+	var ocCfg struct{ Instructions []string }
+	if err := json.Unmarshal([]byte(envMap["OPENCODE_CONFIG"]), &ocCfg); err != nil || len(ocCfg.Instructions) != 1 {
+		t.Fatalf("opencode config = %q, %v", envMap["OPENCODE_CONFIG"], err)
+	}
+	promptBytes, err := os.ReadFile(ocCfg.Instructions[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptText := string(promptBytes)
+	// IsRemoteWorkspace: true -> no self-contradiction.
+	if strings.Contains(promptText, "Keep using your own native tools and workflows") {
+		t.Fatalf("remote ACP prompt still contains contradictory local workflow instruction:\n%s", promptText)
+	}
+	if !strings.Contains(promptText, "targets a remote execution environment") {
+		t.Fatalf("remote ACP prompt missing remote workspace preamble:\n%s", promptText)
+	}
+	// Remote APPEND_SYSTEM.md loaded from remote workspace!
+	if !strings.Contains(promptText, "REMOTE_APPEND_MARKER") {
+		t.Fatalf("remote ACP prompt missing trusted remote APPEND_SYSTEM.md:\n%s", promptText)
+	}
+	// Properly shell-quoted --cwd for path with spaces and single quote + env test command!
+	wantQuoted := "--cwd " + shellSingleQuote(workerRoot)
+	if !strings.Contains(promptText, wantQuoted) {
+		t.Fatalf("remote ACP prompt missing shell-quoted %q:\n%s", wantQuoted, promptText)
+	}
+	if !strings.Contains(promptText, `env test acp-prompt-worker`) {
+		t.Fatalf("remote ACP prompt missing env test command:\n%s", promptText)
+	}
+
+	// External ACP ExecuteControl checks:
+	// 1. env test <worker> works via wired TestEnvironment.
+	testOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "test", "acp-prompt-worker", "--json"}, "", nil)
+	if err != nil || !strings.Contains(testOut, `"acp-prompt-worker"`) {
+		t.Fatalf("ACP ExecuteControl(env test) = (%q, %v)", testOut, err)
+	}
+	// 2. DisableEnvSwitch hides `use` and rejects `env use`.
+	helpOut, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "--help"}, "", nil)
+	if err != nil || strings.Contains(helpOut, "env use") {
+		t.Fatalf("ACP env --help should omit env use:\n%s (err=%v)", helpOut, err)
+	}
+	if _, err := s.ExecuteControl(ctx, state.SessionID, []string{"env", "use", "local"}, "", nil); err == nil {
+		t.Fatal("ACP session unexpectedly allowed env use")
+	}
+	// 3. Context status returns consistent English error.
+	if _, err := s.ExecuteControl(ctx, state.SessionID, []string{"session", "context", "status"}, "", nil); err == nil || !strings.Contains(err.Error(), "external ACP sessions do not support") {
+		t.Fatalf("ACP session context status error = %v, want English unsupported message", err)
+	}
+
+	// Stop worker -> offline graceful degradation loads Core global APPEND_SYSTEM.md without error
+	// and LiveState reports ActiveEnvOffline=true.
+	stopWorker()
+	offlineDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(offlineDeadline) {
+		if info, ok := s.GetEnvironment("acp-prompt-worker"); ok && info.Status == env.StatusOffline {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if liveState, ok, err := s.LiveState(state.SessionID); err != nil || !ok || !liveState.ActiveEnvOffline {
+		t.Fatalf("ACP LiveState after worker stop = (%+v, ok=%v, err=%v), want ActiveEnvOffline=true", liveState, ok, err)
+	}
+	offlineExtra, err := s.loadExternalAppendSystemPrompt(ctx, "acp-prompt-worker", workerRoot, t.TempDir())
+	if err != nil {
+		t.Fatalf("loadExternalAppendSystemPrompt(offline): %v", err)
+	}
+	if offlineExtra != "CORE_GLOBAL_APPEND_MARKER" {
+		t.Fatalf("offline degraded append = %q, want CORE_GLOBAL_APPEND_MARKER", offlineExtra)
+	}
+}
+
+func TestOpenFileLocalReturnsReadSeekerAndConcurrentPairingTokens(t *testing.T) {
+	ctx := context.Background()
+	localDir := t.TempDir()
+	agentDir := filepath.Join(t.TempDir(), "agent")
+	s := projectTestService(t, localDir, agentDir)
+
+	filePath := filepath.Join(localDir, "seekable.bin")
+	if err := os.WriteFile(filePath, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rc, res, err := s.OpenFile(ctx, "", filePath)
+	if err != nil {
+		t.Fatalf("OpenFile(local): %v", err)
+	}
+	defer rc.Close()
+	if !res.IsFile || res.Size != 10 {
+		t.Fatalf("OpenFile resource = %#v", res)
+	}
+	seeker, ok := rc.(io.ReadSeeker)
+	if !ok {
+		t.Fatalf("local OpenFile reader %T does not implement io.ReadSeeker", rc)
+	}
+	if _, err := seeker.Seek(6, io.SeekStart); err != nil {
+		t.Fatalf("Seek: %v", err)
+	}
+	tail, err := io.ReadAll(seeker)
+	if err != nil || string(tail) != "6789" {
+		t.Fatalf("seeked read = (%q, %v), want 6789", string(tail), err)
+	}
+
+	// Concurrent CreateWorkerPairingToken calls stay race-free and preserve metadata.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cfg := env.Config{ID: "race-worker"}
+			if idx == 0 {
+				cfg.Name = "Race Worker"
+				cfg.DefaultCWD = "/srv/race"
+			}
+			tok, info, err := s.CreateWorkerPairingToken(ctx, cfg)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if tok == "" || !info.Config.HasToken() || (info.Config.Worker != nil && info.Config.Worker.TokenHash != "") {
+				errs <- errors.New("unexpected pairing token info")
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent CreateWorkerPairingToken error: %v", err)
+	}
+	info, ok := s.GetEnvironment("race-worker")
+	if !ok || !info.Config.HasToken() || info.DefaultCWD != "/srv/race" {
+		t.Fatalf("race-worker final info = (%#v, %v)", info, ok)
 	}
 }

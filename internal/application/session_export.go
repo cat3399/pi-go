@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 type sessionExportData struct {
@@ -79,10 +81,17 @@ func (s *Service) ExportSessionJSONL(ctx context.Context, id string) (SessionJSO
 	if err != nil {
 		return SessionJSONLExport{}, err
 	}
-	header, err := json.Marshal(map[string]any{
-		"type": "session", "version": 3, "id": manager.SessionID(),
-		"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "cwd": manager.Cwd(),
-	})
+	headerFields := map[string]any{
+		"type":      "session",
+		"version":   3,
+		"id":        manager.SessionID(),
+		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+		"cwd":       manager.Cwd(),
+	}
+	if envID := env.NormalizeID(manager.EnvironmentID()); envID != env.LocalID {
+		headerFields["environmentId"] = envID
+	}
+	header, err := json.Marshal(headerFields)
 	if err != nil {
 		return SessionJSONLExport{}, err
 	}

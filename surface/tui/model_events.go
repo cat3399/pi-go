@@ -19,8 +19,11 @@ func (m *Model) applyApplicationEvent(event application.Event) []tea.Cmd {
 		return nil
 	}
 	m.revision = event.Sequence
-	if _, ok := event.Value.(application.EnvironmentChangedEvent); ok {
+	if ev, ok := event.Value.(application.EnvironmentChangedEvent); ok {
 		m.updateSlashPalette()
+		if env.NormalizeID(ev.EnvID) == env.NormalizeID(m.activeEnvironmentID()) {
+			return []tea.Cmd{m.requestState()}
+		}
 		return nil
 	}
 	if event.SessionID != m.sessionID {
@@ -277,6 +280,7 @@ func (m *Model) applyEntry(entry session.Entry) {
 	if change, ok := entry.EnvironmentChange(); ok {
 		m.state.ActiveEnvironmentID = env.NormalizeID(change.EnvironmentID)
 		m.state.ActiveCWD = change.CWD
+		m.state.ActiveEnvOffline = false
 	}
 	if message, ok := entry.AgentMessage(); ok {
 		m.removeLiveForMessage(message)
@@ -627,6 +631,7 @@ func (m *Model) handleCommandFinished(message commandFinishedMsg) []tea.Cmd { //
 		switch res.State {
 		case "completed":
 			m.state.ActiveEnvironmentID = targetEnv
+			m.state.ActiveEnvOffline = false
 			if strings.TrimSpace(res.CWD) != "" {
 				m.state.ActiveCWD = res.CWD
 			}
@@ -634,7 +639,6 @@ func (m *Model) handleCommandFinished(message commandFinishedMsg) []tea.Cmd { //
 			if strings.TrimSpace(res.CWD) != "" {
 				msg += " (" + res.CWD + ")"
 			}
-			m.appendLocalNotice("Environment", msg)
 			m.setStatus(msg, statusSuccess)
 		case "accepted":
 			msg := "Environment switch to " + targetEnv

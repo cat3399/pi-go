@@ -18,6 +18,7 @@ import (
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/session"
 )
 
 func buildMinimalDOCX(t *testing.T, bodyText string) []byte {
@@ -77,7 +78,7 @@ func TestPreviewFileInEnvAndWireProjectionsWithConnectedWorker(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws/worker", s.AcceptWorkerWebSocket)
+	mux.HandleFunc("/ws/worker", s.EnvManager().AcceptWorkerWebSocket)
 	srv := httptest.NewServer(mux)
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
 
@@ -215,5 +216,76 @@ func TestPreviewFileInEnvAndWireProjectionsWithConnectedWorker(t *testing.T) {
 	encodedBytes, _ := json.Marshal(envEnvelope)
 	if !strings.Contains(string(encodedBytes), `"environment_changed"`) || !strings.Contains(string(encodedBytes), `"wire-worker"`) {
 		t.Fatalf("encoded event envelope = %s", encodedBytes)
+	}
+
+	// Models projection degrades gracefully when given a non-local remote CWD.
+	if _, err := Models(ctx, s, "/nonexistent/remote/workspace"); err != nil {
+		t.Fatalf("Models(remote cwd) failed: %v", err)
+	}
+}
+
+func TestProjectEntryEnvironmentChangeIncludesSourceAndDetails(t *testing.T) {
+	mgr, err := session.InMemorySessionManager(t.TempDir(), session.NewSessionOptions{ID: "env-proj"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	cases := []struct {
+		name      string
+		envID     string
+		cwd       string
+		pathStyle env.PathStyle
+		source    string
+	}{
+		{name: "user switch", envID: "worker-1", cwd: "/srv/app", pathStyle: env.PathStylePOSIX, source: "user"},
+		{name: "agent switch", envID: "win-box", cwd: `C:\Work\Repo`, pathStyle: env.PathStyleWindows, source: "agent"},
+		{name: "legacy empty source", envID: "local", cwd: "/tmp/local", pathStyle: env.PathStylePOSIX, source: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, err := mgr.AppendEnvironmentChangeWithSource(context.Background(), tc.envID, tc.cwd, tc.pathStyle, tc.source)
+			if err != nil {
+				t.Fatalf("AppendEnvironmentChangeWithSource: %v", err)
+			}
+			raw, projected, err := ProjectEntry(entry, false, false)
+			if err != nil || !projected {
+				t.Fatalf("ProjectEntry = (%s, %v, %v)", string(raw), projected, err)
+			}
+			var decoded struct {
+				Role       string `json:"role"`
+				CustomType string `json:"customType"`
+				Content    string `json:"content"`
+				Display    bool   `json:"display"`
+				Details    struct {
+					EnvironmentID string `json:"environmentId"`
+					CWD           string `json:"cwd"`
+					PathStyle     string `json:"pathStyle"`
+					Source        string `json:"source"`
+				} `json:"details"`
+				Timestamp int64 `json:"timestamp"`
+			}
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal projected entry: %v\n%s", err, string(raw))
+			}
+			if decoded.Role != "custom" || decoded.CustomType != session.EnvironmentChangeType || !decoded.Display {
+				t.Fatalf("projected header = %+v", decoded)
+			}
+			wantContent := "Switched active environment to " + tc.envID + " (" + tc.cwd + ")"
+			if decoded.Content != wantContent {
+				t.Fatalf("content = %q, want %q", decoded.Content, wantContent)
+			}
+			if decoded.Details.EnvironmentID != tc.envID ||
+				decoded.Details.CWD != tc.cwd ||
+				decoded.Details.PathStyle != string(tc.pathStyle) ||
+				decoded.Details.Source != tc.source {
+				t.Fatalf("details = %+v, want env=%q cwd=%q style=%q source=%q",
+					decoded.Details, tc.envID, tc.cwd, tc.pathStyle, tc.source)
+			}
+			if decoded.Timestamp <= 0 {
+				t.Fatalf("expected positive timestamp, got %d", decoded.Timestamp)
+			}
+		})
 	}
 }

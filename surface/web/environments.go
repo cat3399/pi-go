@@ -12,7 +12,7 @@ import (
 	"github.com/cat3399/pi-go/internal/env"
 )
 
-func environmentRoutes(mux *http.ServeMux, api application.API) {
+func environmentRoutes(mux *http.ServeMux, api application.API, workerWS http.HandlerFunc) {
 	mux.HandleFunc("GET /api/v1/environments", handleEnvironmentsList(api))
 	mux.HandleFunc("POST /api/v1/environments", handleEnvironmentSave(api))
 	mux.HandleFunc("PUT /api/v1/environments/{id}", handleEnvironmentSave(api))
@@ -20,7 +20,7 @@ func environmentRoutes(mux *http.ServeMux, api application.API) {
 	mux.HandleFunc("POST /api/v1/environments/{id}/test", handleEnvironmentTestByID(api))
 	mux.HandleFunc("POST /api/v1/environments/test", handleEnvironmentTestConfig(api))
 	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api))
-	mux.HandleFunc("GET /api/v1/environments/worker-ws", handleWorkerWebSocket(api))
+	mux.HandleFunc("GET /api/v1/environments/worker-ws", handleWorkerWebSocket(api, workerWS))
 }
 
 func handleEnvironmentsList(api application.API) http.HandlerFunc {
@@ -128,9 +128,19 @@ func handleWorkerPairingToken(api application.API) http.HandlerFunc {
 	}
 }
 
-func handleWorkerWebSocket(api application.API) http.HandlerFunc {
+func handleWorkerWebSocket(api application.API, workerWS http.HandlerFunc) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		api.AcceptWorkerWebSocket(writer, request)
+		if workerWS != nil {
+			workerWS(writer, request)
+			return
+		}
+		if provider, ok := api.(interface{ EnvManager() *env.Manager }); ok {
+			if mgr := provider.EnvManager(); mgr != nil {
+				mgr.AcceptWorkerWebSocket(writer, request)
+				return
+			}
+		}
+		writeAPIError(writer, http.StatusServiceUnavailable, errors.New("worker websocket endpoint unavailable"))
 	}
 }
 

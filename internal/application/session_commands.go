@@ -526,7 +526,7 @@ func (s *ApplicationSession) dispatchSwitchEnvironment(ctx context.Context, comm
 	if err != nil {
 		return nil, err
 	}
-	result, err := session.SwitchEnvironment(ctx, command.EnvironmentID, command.CWD)
+	result, err := session.SwitchEnvironmentWithSource(ctx, command.EnvironmentID, command.CWD, "user")
 	if err != nil {
 		return nil, err
 	}

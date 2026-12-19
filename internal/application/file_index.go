@@ -56,58 +56,29 @@ type fileIndexLoad struct {
 	err   error
 }
 
-func (s *Service) QueryFileIndex(ctx context.Context, cwd, query string) (FileIndexResult, error) {
-	return s.QueryFileIndexInEnv(ctx, env.LocalID, cwd, query)
-}
-
-func (s *Service) QueryFileIndexInEnv(ctx context.Context, envID, cwd, query string) (FileIndexResult, error) {
+func (s *Service) QueryFileIndex(ctx context.Context, envID, cwd, query string) (FileIndexResult, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return FileIndexResult{}, err
 	}
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return FileIndexResult{}, err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return FileIndexResult{}, err
 	}
-	normID := env.NormalizeID(envID)
-
-	var (
-		cacheKey string
-		load     func(context.Context, string) (fileIndexListing, error)
-	)
-	if normID == env.LocalID {
-		resolved, err := s.authorizeResourcePath(cwd, true)
-		if err != nil {
-			return FileIndexResult{}, err
-		}
-		info, err := os.Stat(resolved)
-		if err != nil {
-			return FileIndexResult{}, err
-		}
-		if !info.IsDir() {
-			return FileIndexResult{}, ErrPathNotDirectory
-		}
-		cacheKey = envCacheKey(env.LocalID, env.LocalPathStyle(), resolved)
-		load = func(loadCtx context.Context, _ string) (fileIndexListing, error) {
-			return loadFileIndexListing(loadCtx, resolved)
-		}
-	} else {
-		driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
-		if err != nil {
-			return FileIndexResult{}, err
-		}
-		info, err := driver.FileIO().Stat(ctx, resolved)
-		if err != nil {
-			return FileIndexResult{}, err
-		}
-		if !info.IsDir {
-			return FileIndexResult{}, ErrPathNotDirectory
-		}
-		cacheKey = envCacheKey(normID, driver.PathStyle(), resolved)
-		load = func(loadCtx context.Context, _ string) (fileIndexListing, error) {
-			return loadRemoteFileIndexListing(loadCtx, driver, resolved)
-		}
+	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
+	if err != nil {
+		return FileIndexResult{}, err
+	}
+	info, err := driver.FileIO().Stat(ctx, resolved)
+	if err != nil {
+		return FileIndexResult{}, err
+	}
+	if !info.IsDir {
+		return FileIndexResult{}, ErrPathNotDirectory
+	}
+	cacheKey := envCacheKey(normID, driver.PathStyle(), resolved)
+	load := func(loadCtx context.Context, _ string) (fileIndexListing, error) {
+		return loadFileIndexListingInEnv(loadCtx, driver, resolved)
 	}
 
 	query = truncateRunes(query, fileIndexQueryLimit)
@@ -133,14 +104,21 @@ func (s *Service) QueryFileIndexInEnv(ctx context.Context, envID, cwd, query str
 	return FileIndexResult{Files: append([]string(nil), files...), Truncated: truncated}, ctx.Err()
 }
 
-func loadRemoteFileIndexListing(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
+func loadFileIndexListingInEnv(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
 	if listing, ok := listFilesWithGitInEnv(ctx, driver, cwd); ok {
 		return listing, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return fileIndexListing{}, err
 	}
+	if driver == nil || driver.Kind() == env.DriverLocal {
+		return listFilesWithWalk(ctx, cwd)
+	}
 	return listFilesWithFindInEnv(ctx, driver, cwd)
+}
+
+func loadRemoteFileIndexListing(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
+	return loadFileIndexListingInEnv(ctx, driver, cwd)
 }
 
 func listFilesWithGitInEnv(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, bool) {
@@ -277,17 +255,6 @@ func isIgnoredRelativePath(rel string) bool {
 	return false
 }
 
-func loadFileIndexListing(ctx context.Context, cwd string) (fileIndexListing, error) {
-	listing, listed := listFilesWithGit(ctx, cwd)
-	if err := ctx.Err(); err != nil {
-		return fileIndexListing{}, err
-	}
-	if listed {
-		return listing, nil
-	}
-	return listFilesWithWalk(ctx, cwd)
-}
-
 // cachedFileIndex coalesces rebuilds per directory. Filesystem work never holds
 // the cache lock, and an individual waiter can cancel without waiting for I/O.
 func (s *Service) cachedFileIndex(ctx context.Context, cwd string, load func(context.Context, string) (fileIndexListing, error)) (*fileIndexCacheEntry, error) {
@@ -341,27 +308,6 @@ func (s *Service) cachedFileIndex(ctx context.Context, cwd string, load func(con
 		s.fileIndexMu.Unlock()
 		return pending.entry, pending.err
 	}
-}
-
-func listFilesWithGit(ctx context.Context, cwd string) (fileIndexListing, bool) {
-	output, err := runGitRaw(ctx, cwd, fileIndexGitBytes,
-		"ls-files", "--cached", "--others", "--exclude-standard", "-z",
-	)
-	if err != nil {
-		return fileIndexListing{}, false
-	}
-	records := strings.Split(string(output), "\x00")
-	files := make([]string, 0, min(len(records), fileIndexGitCap))
-	for _, record := range records {
-		if record == "" {
-			continue
-		}
-		if len(files) >= fileIndexGitCap {
-			return fileIndexListing{files: files, hardTruncated: true}, true
-		}
-		files = append(files, record)
-	}
-	return fileIndexListing{files: files}, true
 }
 
 func listFilesWithWalk(ctx context.Context, cwd string) (fileIndexListing, error) {

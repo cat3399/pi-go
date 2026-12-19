@@ -5,6 +5,8 @@ import { useBackNavigation } from "./useBackNavigation";
 
 interface InlineConfirmationProps extends HTMLAttributes<HTMLDivElement> {
   message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
   working?: boolean;
   onConfirm: MouseEventHandler<HTMLButtonElement>;
   onCancel: MouseEventHandler<HTMLButtonElement>;
@@ -12,6 +14,8 @@ interface InlineConfirmationProps extends HTMLAttributes<HTMLDivElement> {
 
 export function InlineConfirmation({
   message,
+  confirmLabel = "确认删除",
+  cancelLabel = "取消删除",
   working = false,
   onConfirm,
   onCancel,
@@ -30,7 +34,7 @@ export function InlineConfirmation({
       <span aria-live="polite">{message}</span>
       <IconAction
         className="is-confirm"
-        label="确认删除"
+        label={confirmLabel}
         disabled={working}
         onClick={(event) => {
           event.stopPropagation();
@@ -41,7 +45,7 @@ export function InlineConfirmation({
       </IconAction>
       <IconAction
         ref={cancelRef}
-        label="取消删除"
+        label={cancelLabel}
         disabled={working}
         onClick={(event) => {
           event.stopPropagation();

@@ -30,6 +30,7 @@ import type {
   ProjectTrustStatus,
   SessionView,
   SessionResources,
+  SkillsView,
   ResourceResponse,
   ReadResourceRequest,
   SwitchEnvironmentCommand,
@@ -188,59 +189,48 @@ export class WailsApplicationClient implements ApplicationClient {
   }
 
   projectTrust(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("ProjectTrustInEnv", normalizeEnvironmentId(environmentId), cwd);
-    }
-    return call("ProjectTrust", cwd);
+    return call("ProjectTrust", normalizeEnvironmentId(environmentId), cwd);
   }
 
   trustProject(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("TrustProjectInEnv", normalizeEnvironmentId(environmentId), cwd);
-    }
-    return call("TrustProject", cwd);
+    return call("TrustProject", normalizeEnvironmentId(environmentId), cwd);
+  }
+
+  skills(cwd: string, environmentId?: string): Promise<SkillsView> {
+    return call("ListSkills", normalizeEnvironmentId(environmentId), cwd);
+  }
+
+  setSkillModelInvocation(
+    cwd: string,
+    filePath: string,
+    disabled: boolean,
+    environmentId?: string,
+  ): Promise<void> {
+    return call("SetSkillModelInvocation", normalizeEnvironmentId(environmentId), cwd, filePath, disabled);
   }
 
   listWorktrees(cwd: string, environmentId?: string): Promise<WorktreeList> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("ListWorktreesInEnv", normalizeEnvironmentId(environmentId), cwd);
-    }
-    return call("ListWorktrees", cwd);
+    return call("ListWorktrees", normalizeEnvironmentId(environmentId), cwd);
   }
 
   addWorktree(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("AddWorktreeInEnv", normalizeEnvironmentId(environmentId), cwd, branch);
-    }
-    return call("AddWorktree", cwd, branch);
+    return call("AddWorktree", normalizeEnvironmentId(environmentId), cwd, branch);
   }
 
   removeWorktree(cwd: string, path: string, force = false, environmentId?: string): Promise<void> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("RemoveWorktreeInEnv", normalizeEnvironmentId(environmentId), cwd, path, force);
-    }
-    return call("RemoveWorktree", cwd, path, force);
+    return call("RemoveWorktree", normalizeEnvironmentId(environmentId), cwd, path, force);
   }
 
   queryFileIndex(root: string, query = "", environmentId?: string): Promise<FileIndexResult> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("QueryFileIndexInEnv", normalizeEnvironmentId(environmentId), root, query);
-    }
-    return call("QueryFileIndex", root, query);
+    return call("QueryFileIndex", normalizeEnvironmentId(environmentId), root, query);
   }
 
   gitStatus(cwd: string, environmentId?: string): Promise<GitStatus> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("GetGitStatusInEnv", normalizeEnvironmentId(environmentId), cwd);
-    }
-    return call("GetGitStatus", cwd);
+    return call("GetGitStatus", normalizeEnvironmentId(environmentId), cwd);
   }
 
   gitDiff(cwd: string, path: string, environmentId?: string): Promise<GitFileDiff> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("GetGitFileDiffInEnv", normalizeEnvironmentId(environmentId), cwd, path);
-    }
-    return call("GetGitFileDiff", cwd, path);
+    return call("GetGitFileDiff", normalizeEnvironmentId(environmentId), cwd, path);
   }
 
   backends(): Promise<BackendInfo[]> {
@@ -310,45 +300,27 @@ export class WailsApplicationClient implements ApplicationClient {
   }
 
   browseDirectories(path = "", environmentId?: string): Promise<DirectoryView> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("BrowseDirectoriesInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("BrowseDirectories", path);
+    return call("BrowseDirectories", normalizeEnvironmentId(environmentId), path);
   }
 
   listFiles(path: string, environmentId?: string): Promise<FileList> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("ListFilesInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("ListFiles", path);
+    return call("ListFiles", normalizeEnvironmentId(environmentId), path);
   }
 
   previewFile(path: string, environmentId?: string): Promise<FilePreview> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("PreviewFileInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("PreviewFile", path);
+    return call("PreviewFile", normalizeEnvironmentId(environmentId), path);
   }
 
   downloadFile(path: string, environmentId?: string): Promise<void> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("StartLocalDownloadInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("DownloadFile", path);
+    return call("DownloadFile", normalizeEnvironmentId(environmentId), path);
   }
 
   deleteFile(path: string, environmentId?: string): Promise<void> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("DeleteFileInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("DeleteFile", path);
+    return call("DeleteFile", normalizeEnvironmentId(environmentId), path);
   }
 
   inspectUploadTargets(directory: string, fileNames: string[], environmentId?: string): Promise<UploadTargetInspection> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("InspectUploadTargetsInEnv", normalizeEnvironmentId(environmentId), directory, fileNames);
-    }
-    return call("InspectUploadTargets", directory, fileNames);
+    return call("InspectUploadTargets", normalizeEnvironmentId(environmentId), directory, fileNames);
   }
 
   async uploadFiles(
@@ -358,24 +330,15 @@ export class WailsApplicationClient implements ApplicationClient {
     environmentId?: string,
   ): Promise<UploadResult> {
     const encoded = await encodeUploadFiles(files);
-    if (isRemoteEnvironment(environmentId)) {
-      return call("SaveUploadsInEnv", normalizeEnvironmentId(environmentId), directory, JSON.stringify(encoded), strategy);
-    }
-    return call("UploadFiles", directory, JSON.stringify(encoded), strategy);
+    return call("UploadFiles", normalizeEnvironmentId(environmentId), directory, JSON.stringify(encoded), strategy);
   }
 
   addProject(path: string, environmentId?: string): Promise<ProjectInfo> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("AddProjectInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("AddProject", path);
+    return call("AddProject", normalizeEnvironmentId(environmentId), path);
   }
 
   removeProject(path: string, environmentId?: string): Promise<void> {
-    if (isRemoteEnvironment(environmentId)) {
-      return call("RemoveProjectInEnv", normalizeEnvironmentId(environmentId), path);
-    }
-    return call("RemoveProject", path);
+    return call("RemoveProject", normalizeEnvironmentId(environmentId), path);
   }
 
   renameSession(sessionId: string, name: string): Promise<void> {

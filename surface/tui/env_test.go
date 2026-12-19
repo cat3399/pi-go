@@ -29,6 +29,15 @@ func (a *envSwitchRecordingAPI) ListEnvironments() []env.Info {
 	return append([]env.Info(nil), a.envs...)
 }
 
+func (a *envSwitchRecordingAPI) GetEnvironment(id string) (env.Info, bool) {
+	for _, info := range a.envs {
+		if info.ID == id {
+			return info, true
+		}
+	}
+	return env.Info{}, false
+}
+
 func (a *envSwitchRecordingAPI) Dispatch(_ context.Context, _ string, command application.Command) (application.CommandResult, error) {
 	a.dispatched = append(a.dispatched, command)
 	switch command.(type) {
@@ -50,8 +59,9 @@ func TestEnvSlashCommandListsEnvironmentsAndActiveContext(t *testing.T) {
 	api := &envSwitchRecordingAPI{
 		envs: []env.Info{
 			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline, DefaultCWD: "/workspace"},
-			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusOnline, DefaultCWD: "/srv/app", Description: "Production server"},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusReady, DefaultCWD: "/srv/app", Description: "Production server"},
 			{ID: "gpu-worker", Driver: env.DriverWorker, Status: env.StatusOffline, DefaultCWD: "/ml/work", Description: "Remote GPU"},
+			{ID: "broken-docker", Driver: env.DriverDocker, Status: env.StatusError, LastError: "daemon unreachable"},
 		},
 	}
 	model := newModelWithAPIForTest(t, api)
@@ -73,14 +83,19 @@ func TestEnvSlashCommandListsEnvironmentsAndActiveContext(t *testing.T) {
 		"Environments",
 		"active: prod-ssh (cwd: /srv/app/api)",
 		"local",
+		"status=online",
 		"prod-ssh",
 		"driver=ssh",
-		"status=online",
+		"status=ready (on-demand)",
 		"defaultCwd=/srv/app",
 		"description=Production server",
 		"gpu-worker",
 		"driver=worker",
 		"status=offline",
+		"broken-docker",
+		"driver=docker",
+		"status=error",
+		"error=daemon unreachable",
 		"[env:prod-ssh]",
 	} {
 		if !strings.Contains(view, want) {
@@ -93,7 +108,7 @@ func TestEnvSlashCommandDispatchesSwitchAndHandlesCompletedAcceptedAndError(t *t
 	api := &envSwitchRecordingAPI{
 		envs: []env.Info{
 			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline},
-			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusOnline, DefaultCWD: "/srv/app"},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusReady, DefaultCWD: "/srv/app"},
 		},
 		switchRes: agent.EnvironmentChangeResult{
 			State:         "completed",
@@ -105,7 +120,7 @@ func TestEnvSlashCommandDispatchesSwitchAndHandlesCompletedAcceptedAndError(t *t
 	model.width, model.height = 100, 20
 	model.composer.SetWidth(100)
 
-	// 1. Dispatch /env prod-ssh /srv/app/sub -> completed.
+	// 1. Dispatch /env prod-ssh /srv/app/sub -> completed (status updates; no duplicate local transcript card).
 	model.composer.SetDraft("/env prod-ssh /srv/app/sub", nil)
 	cmd := model.submit(false)
 	if cmd == nil {
@@ -126,15 +141,36 @@ func TestEnvSlashCommandDispatchesSwitchAndHandlesCompletedAcceptedAndError(t *t
 	if model.state.ActiveEnvironmentID != "prod-ssh" || model.state.ActiveCWD != "/srv/app/sub" {
 		t.Fatalf("state after switch = (%q, %q)", model.state.ActiveEnvironmentID, model.state.ActiveCWD)
 	}
-	if model.status.level != statusSuccess || !strings.Contains(model.status.text, "prod-ssh") {
+	if model.status.level != statusSuccess || !strings.Contains(model.status.text, "Active environment switched to prod-ssh (/srv/app/sub)") {
 		t.Fatalf("unexpected status after completed switch: %+v", model.status)
 	}
+	if model.transcript.Len() != 0 {
+		t.Fatalf("completed switch unexpectedly appended local transcript notice (items=%d); persisted EntryAppendedEvent should render the sole card", model.transcript.Len())
+	}
+
+	// Authoritative persisted EnvironmentChange entry produces exactly ONE transcript card.
+	mgr, err := session.InMemorySessionManager(t.TempDir(), session.NewSessionOptions{ID: "session-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := mgr.AppendEnvironmentChangeContext(context.Background(), "prod-ssh", "/srv/app/sub", env.PathStylePOSIX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model.applyApplicationEvent(application.Event{
+		Sequence:  8,
+		SessionID: "session-1",
+		Value:     application.AgentSessionEvent{Event: agent.EntryAppendedEvent{Entry: entry}},
+	})
+	if model.transcript.Len() != 1 {
+		t.Fatalf("transcript item count after completed switch + EntryAppendedEvent = %d, want 1", model.transcript.Len())
+	}
 	view := StripTerminalSequences(model.View().Content)
-	if !strings.Contains(view, "[env:prod-ssh]") || !strings.Contains(view, "Active environment switched to prod-ssh (/srv/app/sub)") {
+	if !strings.Contains(view, "[env:prod-ssh]") || !strings.Contains(view, "Switched active environment to prod-ssh (/srv/app/sub)") {
 		t.Fatalf("view after completed switch:\n%s", view)
 	}
 
-	// 2. Dispatch /env local while busy -> accepted (queued for next turn).
+	// 2. Dispatch /env local while busy -> accepted (queued for next turn; local notice appended).
 	api.switchRes = agent.EnvironmentChangeResult{
 		State:         "accepted",
 		EnvironmentID: "local",
@@ -147,6 +183,9 @@ func TestEnvSlashCommandDispatchesSwitchAndHandlesCompletedAcceptedAndError(t *t
 	if model.status.level != statusInfo || !strings.Contains(model.status.text, "queued for next turn") {
 		t.Fatalf("unexpected status after accepted switch: %+v", model.status)
 	}
+	if model.transcript.Len() != 2 {
+		t.Fatalf("transcript item count after accepted switch = %d, want 2", model.transcript.Len())
+	}
 
 	// 3. Dispatch /env offline-box -> error displayed in status and transcript.
 	api.switchErr = errors.New("env: offline: worker is disconnected")
@@ -156,6 +195,9 @@ func TestEnvSlashCommandDispatchesSwitchAndHandlesCompletedAcceptedAndError(t *t
 	model.handleCommandFinished(msg)
 	if model.status.level != statusError || !strings.Contains(model.status.text, "worker is disconnected") {
 		t.Fatalf("unexpected status after failed switch: %+v", model.status)
+	}
+	if model.transcript.Len() != 3 {
+		t.Fatalf("transcript item count after failed switch = %d, want 3", model.transcript.Len())
 	}
 	errView := StripTerminalSequences(model.View().Content)
 	if !strings.Contains(errView, "worker is disconnected") {
@@ -173,7 +215,13 @@ func TestEnvironmentChangeEntryUpdatesStateAndRendersTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := newModelForTest(t)
+	api := &envSwitchRecordingAPI{
+		envs: []env.Info{
+			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline},
+			{ID: "docker-build", Driver: env.DriverDocker, Status: env.StatusReady},
+		},
+	}
+	model := newModelWithAPIForTest(t, api)
 	model.width, model.height = 100, 18
 	model.composer.SetWidth(100)
 
@@ -307,11 +355,7 @@ func (a *remoteSessionTUIAPI) ListModelProviders(_ context.Context, cwd string) 
 	return []application.ProviderAuthInfo{{ID: "openai", Name: "OpenAI", SupportsAPIKey: true}}, nil
 }
 
-func (a *remoteSessionTUIAPI) QueryFileIndex(_ context.Context, cwd, _ string) (application.FileIndexResult, error) {
-	return application.FileIndexResult{}, errors.New("unexpected local QueryFileIndex call for " + cwd)
-}
-
-func (a *remoteSessionTUIAPI) QueryFileIndexInEnv(_ context.Context, envID, cwd, query string) (application.FileIndexResult, error) {
+func (a *remoteSessionTUIAPI) QueryFileIndex(_ context.Context, envID, cwd, query string) (application.FileIndexResult, error) {
 	a.fileIndexEnvIDs = append(a.fileIndexEnvIDs, envID)
 	a.fileIndexCWDs = append(a.fileIndexCWDs, cwd)
 	a.fileIndexQuery = append(a.fileIndexQuery, query)
@@ -419,7 +463,7 @@ func TestRemoteSessionTUIStartupSettingsModelLoginAndFileCompletion(t *testing.T
 	}
 	_ = model.closeSelector()
 
-	// 5. @ file completion uses QueryFileIndexInEnv with live (activeEnvID, activeCWD).
+	// 5. @ file completion uses QueryFileIndex with live (activeEnvID, activeCWD).
 	model.composer.SetDraft("check @main", nil)
 	fcCmd := model.refreshFileCompletion()
 	if fcCmd == nil {
@@ -430,7 +474,7 @@ func TestRemoteSessionTUIStartupSettingsModelLoginAndFileCompletion(t *testing.T
 		t.Fatalf("fileCompletionsLoadedMsg = %#v", fcMsg)
 	}
 	if len(api.fileIndexEnvIDs) != 1 || api.fileIndexEnvIDs[0] != "prod-ssh" || api.fileIndexCWDs[0] != remoteCWD || api.fileIndexQuery[0] != "main" {
-		t.Fatalf("QueryFileIndexInEnv args = env:%v cwd:%v query:%v", api.fileIndexEnvIDs, api.fileIndexCWDs, api.fileIndexQuery)
+		t.Fatalf("QueryFileIndex args = env:%v cwd:%v query:%v", api.fileIndexEnvIDs, api.fileIndexCWDs, api.fileIndexQuery)
 	}
 
 	// 6. After switching active environment, @ file completion tracks the live switched (activeEnvID, activeCWD).
@@ -446,6 +490,69 @@ func TestRemoteSessionTUIStartupSettingsModelLoginAndFileCompletion(t *testing.T
 		t.Fatalf("fileCompletionsLoadedMsg(switched) = %#v", fcMsg2)
 	}
 	if len(api.fileIndexEnvIDs) != 2 || api.fileIndexEnvIDs[1] != "docker-build" || api.fileIndexCWDs[1] != "/nonexistent-container/work" || api.fileIndexQuery[1] != "pkg" {
-		t.Fatalf("QueryFileIndexInEnv(switched) args = env:%v cwd:%v query:%v", api.fileIndexEnvIDs, api.fileIndexCWDs, api.fileIndexQuery)
+		t.Fatalf("QueryFileIndex(switched) args = env:%v cwd:%v query:%v", api.fileIndexEnvIDs, api.fileIndexCWDs, api.fileIndexQuery)
+	}
+}
+
+func TestStateLineShowsOfflineAndErrorActiveEnvironmentAndSlashEnvShowsRemoved(t *testing.T) {
+	api := &envSwitchRecordingAPI{
+		envs: []env.Info{
+			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline, DefaultCWD: "/workspace"},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusReady, DefaultCWD: "/srv/app"},
+			{ID: "gpu-worker", Driver: env.DriverWorker, Status: env.StatusOffline, DefaultCWD: "/ml/work"},
+			{ID: "broken-docker", Driver: env.DriverDocker, Status: env.StatusError, LastError: "daemon down"},
+		},
+	}
+	model := newModelWithAPIForTest(t, api)
+	model.width, model.height = 120, 24
+	model.composer.SetWidth(120)
+
+	// 1. ActiveEnvOffline=true marks active SSH env as :offline even when GetEnvironment reports StatusReady.
+	model.state.ActiveEnvironmentID = "prod-ssh"
+	model.state.ActiveCWD = "/srv/app"
+	model.state.ActiveEnvOffline = true
+	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:prod-ssh:offline]") {
+		t.Fatalf("status line with ActiveEnvOffline=true missing [env:prod-ssh:offline]: %q", line)
+	}
+
+	// 2. GetEnvironment returning StatusOffline shows :offline even if state.ActiveEnvOffline is false.
+	model.state.ActiveEnvironmentID = "gpu-worker"
+	model.state.ActiveCWD = "/ml/work"
+	model.state.ActiveEnvOffline = false
+	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:gpu-worker:offline]") {
+		t.Fatalf("status line for StatusOffline worker missing [env:gpu-worker:offline]: %q", line)
+	}
+
+	// 3. GetEnvironment returning StatusError shows :error.
+	model.state.ActiveEnvironmentID = "broken-docker"
+	model.state.ActiveCWD = "/app"
+	model.state.ActiveEnvOffline = false
+	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:broken-docker:error]") {
+		t.Fatalf("status line for StatusError env missing [env:broken-docker:error]: %q", line)
+	}
+
+	// 4. Deleted/removed active environment renders [env:<id>:offline] in status line
+	//    AND appears as a synthetic offline/removed line in `/env`.
+	model.state.ActiveEnvironmentID = "deleted-box"
+	model.state.ActiveCWD = "/srv/deleted"
+	model.state.ActiveEnvOffline = false
+	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:deleted-box:offline]") {
+		t.Fatalf("status line for removed env missing [env:deleted-box:offline]: %q", line)
+	}
+
+	model.composer.SetDraft("/env", nil)
+	if cmd := model.submit(false); cmd != nil {
+		t.Fatalf("/env unexpectedly returned async command: %v", cmd)
+	}
+	view := StripTerminalSequences(model.View().Content)
+	for _, want := range []string{
+		"active: deleted-box (cwd: /srv/deleted)",
+		"deleted-box",
+		"offline (removed)",
+		"[env:deleted-box:offline]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("/env view for deleted active environment missing %q:\n%s", want, view)
+		}
 	}
 }

@@ -37,12 +37,69 @@ README 和源码位置由随二进制携带的资料决定。
 }
 ```
 
-项目设置在项目信任后参与合并，并始终锚定会话主工作区；非 `local` 执行环境的 `shellPath`、`shellCommandPrefix` 与附加环境变量在 `environments.json` 中按环境独立配置，不继承全局 `settings.json` 中的本机 shell 路径（详见[执行环境与多机协作](environments.md)）。用户和项目的 `SYSTEM.md` 可以替换默认系统提示；
-`APPEND_SYSTEM.md` 追加指令，同类文件优先选择项目版本。项目根目录和祖先目录的
-`AGENTS.md` / `CLAUDE.md` 仍作为共享项目指令加载。共享 `.agents/skills` 的发现规则保持独立。
-修改后可使用 `/reload`。
+### 控制面配置与工作区文件边界
+
+- **控制面集中配置（`<agentDir>`）**：`settings.json`、`auth.json`、`models.json`、`environments.json`、`projects.json`、`trust.json`，以及控制面全局 `skills/`、`prompts/`、`sessions/`、`artifacts/`、`drafts/` 和 `diagnostics/` 统一存放在运行 Core 的宿主机，不复制到远端执行环境。
+- **工作区级项目文件（`<主工作区>`）**：项目级 `.pi-go/settings.json`、`skills/`、`prompts/` 与自定义提示词锚定在会话主工作区 `(environmentId, cwd)`，经对应 `(environmentId, path)` 项目信任后生效；项目根目录和祖先目录的 `AGENTS.md` / `CLAUDE.md` 作为共享项目指令加载，`.agents/skills` 的发现规则保持独立。用户和项目的 `SYSTEM.md` 替换默认系统提示，`APPEND_SYSTEM.md` 追加指令，同类文件优先选择项目版本。修改后可使用 `/reload`。
+- **Shell 与进程环境隔离**：`settings.json` 中的本机 `shellPath` / `shellCommandPrefix` 仅作用于 `local`；非 `local` 执行环境的 `shellPath`、`commandPrefix` 与附加环境变量在 `environments.json` 中按环境独立配置，不继承宿主机 `os.Environ()`。
 
 上下文交接的余量阈值与兼容规则见[上下文管理](context-management.md#提醒与余量)。
+
+## 执行环境配置
+
+`<agentDir>/environments.json` 与 `settings.json`、`auth.json`、`models.json` 同属控制面核心配置文件，可通过 `pi-go env add` / `remove`、Web/桌面「设置 → 执行环境」或直接编辑文件管理。写入受跨进程文件锁 `environments.json.lock` 保护并采用原子替换，文件权限固定为 `0600`。
+
+顶层结构包含 `version`（当前为 `1`）与 `environments` 数组（内置 `local` 环境默认可用，仅在自定义覆盖时落盘）：
+
+```json
+{
+  "version": 1,
+  "environments": [
+    {
+      "id": "dev-linux",
+      "name": "Linux Build Box",
+      "driver": "ssh",
+      "description": "Linux 构建与测试环境",
+      "defaultCwd": "/srv/app",
+      "shellPath": "/bin/bash",
+      "commandPrefix": "source ~/.profile",
+      "env": { "GOPROXY": "https://proxy.golang.org,direct" },
+      "ssh": {
+        "host": "dev.example.com",
+        "port": 22,
+        "user": "ubuntu",
+        "identityFile": "~/.ssh/id_ed25519",
+        "knownHosts": "~/.ssh/known_hosts",
+        "useSshConfig": true
+      }
+    }
+  ]
+}
+```
+
+- **通用字段**：`id`（1–64 位 `[a-zA-Z0-9._-]`，不能为 `.`、`..`，`local` 保留给内置本机驱动）、`name`、`driver`（`local` | `ssh` | `docker` | `worker`）、`description`、`defaultCwd`、`shellPath`、`commandPrefix`、`env`（附加环境变量键值表）。
+- **驱动专有字段**：
+  - `ssh`：`host`（必填，可为 `~/.ssh/config` 别名）、`port`、`user`、`identityFile`、`password`、`knownHosts`、`insecureIgnoreHostKey`、`useSshConfig`（默认启用 `~/.ssh/config` 解析）。
+  - `docker`：`container`（必填，容器名或 ID）、`host`（覆盖 `DOCKER_HOST`）、`user`（`docker exec -u`）、`binary`（默认 `docker`，可指定 `podman` 等兼容 CLI）。
+  - `worker`：`tokenHash`（仅保存配对令牌的 `sha256:...` 摘要，不落盘明文）、`allowedRoots`（允许访问的根目录白名单）。
+- **密钥脱敏与容错**：所有 API、UI 与 CLI 输出均自动剥离 `ssh.password` 和 `worker.tokenHash`，仅返回存在标记 `hasPassword` / `hasToken`；更新已有配置时省略密钥字段会保留原磁盘密钥。单条非 `local` 配置解析或校验失败仅将该条目标记为 `error` 状态，不影响 `local` 及其他有效环境加载。
+
+各驱动连接机制、状态语义、单会话跨环境切换与 Worker 配对流程详见[执行环境与多机协作](environments.md)。
+
+## 环境变量
+
+| 变量 | 用途与边界 |
+|---|---|
+| `PI_GO_AGENT_DIR` | 覆盖控制面用户数据目录（优先级低于显式 `--agent-dir`） |
+| `PI_CODING_AGENT_DIR` | 仅在首次启动自动导入时指定旧目录来源，不影响已初始化的数据目录 |
+| `PI_GO_WEB_PASSWORD` | `pi-go web` 绑定非 loopback 地址时的登录密码 |
+| `PI_WORKER_TOKEN` | `pi-go worker` 省略 `--token` 时的默认反向配对令牌 |
+| `PI_ENVIRONMENT_ID` | 运行时注入：原生 `bash`/`terminal` 中为当前活跃环境 ID；远端外部 ACP 会话中为目标环境 ID |
+| `PI_REMOTE_CWD` | 运行时注入：外部 ACP 会话指向远端工作区时的目标工作目录 |
+| `PI_EXECUTABLE` | 运行时注入：当前运行的 `pi-go` 二进制路径（仅 `local` 工具与外部 ACP 宿主机进程，绝不透传至非 `local` 环境） |
+| `PI_SESSION_*` | 会话元数据与控制桥：`PI_SESSION_ID`（当前会话 ID）、`PI_SESSION_FILE`（仅 `local` 持久原生会话）、`PI_SESSION_AGENT_DIR`（控制面数据目录，仅注入外部 ACP 宿主机进程及旧版 `AttachSession` 嵌入方，不注入使用内置 `pi-go` 工具的原生 `local` bash 会话）、`PI_SESSION_ENDPOINT` 与 `PI_SESSION_TOKEN`（外部 ACP 宿主机及 `AttachSession` 专属 loopback 控制桥，绝不透传至非 `local` 环境） |
+
+按工具与后端细分的变量注入与清除规则见[当前模型、环境与会话](self-knowledge.md#当前模型、环境与会话)。
 
 ## 模型传输
 

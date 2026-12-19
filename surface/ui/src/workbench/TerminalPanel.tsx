@@ -2,19 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { FileText, LoaderCircle, Plus, RotateCw, Square, SquareTerminal } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import type { ApplicationClient } from "../contracts";
+import type { ApplicationClient, EnvironmentInfo, TerminalInfo } from "../contracts";
+import { environmentDisplayName, isRemoteEnvironment } from "../environments";
 import { SelectMenu } from "../primitives/SelectMenu";
 import { SidePanel } from "./SidePanel";
-
-interface TerminalInfo {
-  id: string;
-  title: string;
-  cwd: string;
-  state: "running" | "exited";
-  exitCode?: number;
-  error?: string;
-  logPath: string;
-}
 
 interface TerminalResult {
   terminal?: TerminalInfo;
@@ -30,6 +21,7 @@ interface TerminalPanelProps {
   client: ApplicationClient;
   sessionId: string;
   selectedId: string | null;
+  environments?: EnvironmentInfo[];
   readOnly: boolean;
   onSelect(id: string): void;
   onClose(): void;
@@ -125,6 +117,20 @@ export function TerminalPanel(props: TerminalPanelProps) {
       : [...current, info]);
   }, []);
 
+  const activeTerminal = selected ?? terminals[0];
+  const hasMultiEnv = (props.environments?.length ?? 0) > 1
+    || terminals.some((terminal) => isRemoteEnvironment(terminal.environmentId));
+  const terminalEnvLabel = (terminal: TerminalInfo | undefined) => (
+    environmentDisplayName(props.environments, terminal?.environmentId)
+  );
+  const activeTerminalEnv = activeTerminal ? terminalEnvLabel(activeTerminal) : "";
+  const showActiveEnvBadge = Boolean(activeTerminal && (hasMultiEnv || isRemoteEnvironment(activeTerminal.environmentId)));
+  const activeTooltip = activeTerminal
+    ? (showActiveEnvBadge
+      ? `${activeTerminalEnv}${activeTerminal.cwd ? `:${activeTerminal.cwd}` : ""} · ${activeTerminal.id}`
+      : activeTerminal.id)
+    : undefined;
+
   return (
     <SidePanel
       label="终端"
@@ -133,19 +139,32 @@ export function TerminalPanel(props: TerminalPanelProps) {
           ariaLabel="切换终端"
           value={selectedId ?? ""}
           placeholder="终端"
-          options={terminals.map((terminal, index) => ({
-            value: terminal.id,
-            label: `${index + 1} · ${terminal.title}${terminal.state === "exited" ? " · 已退出" : ""}`,
-          }))}
+          options={terminals.map((terminal, index) => {
+            const envSuffix = hasMultiEnv || isRemoteEnvironment(terminal.environmentId)
+              ? ` · ${terminalEnvLabel(terminal)}`
+              : "";
+            return {
+              value: terminal.id,
+              label: `${index + 1} · ${terminal.title}${envSuffix}${terminal.state === "exited" ? " · 已退出" : ""}`,
+            };
+          })}
           onChange={onSelect}
         />
-      ) : selected?.title ?? terminals[0]?.title ?? "终端"}
-      tooltip={selected?.id}
+      ) : activeTerminal?.title ?? "终端"}
+      tooltip={activeTooltip}
       icon={<SquareTerminal size={14} strokeWidth={1.8} />}
       closeLabel="关闭终端面板"
       onClose={props.onClose}
       actions={(
         <div className="pi-terminal-actions">
+          {showActiveEnvBadge && (
+            <span
+              className="pi-env-badge is-subtle pi-terminal-env-badge"
+              title={`终端执行环境：${activeTerminalEnv}${activeTerminal?.cwd ? ` (${activeTerminal.cwd})` : ""}`}
+            >
+              <span>{activeTerminalEnv}</span>
+            </span>
+          )}
           <button className="pi-icon-button" type="button" aria-label="新建终端" title="新建终端" disabled={pending || readOnly} onClick={() => void create()}><Plus size={15} /></button>
           <button className="pi-icon-button" type="button" aria-label="停止终端" title="停止终端" disabled={pending || readOnly || selected?.state !== "running"} onClick={() => void stop()}><Square size={13} /></button>
         </div>

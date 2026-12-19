@@ -111,10 +111,20 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			t.Errorf("call %d: static system prompt mutated across env switch", llmCalls)
 		}
 
-		lastContent := string(payload.Messages[len(payload.Messages)-1].Content)
-		var decoded string
-		if json.Unmarshal(payload.Messages[len(payload.Messages)-1].Content, &decoded) == nil {
-			lastContent = decoded
+		decodeMsgContent := func(raw json.RawMessage) string {
+			var decoded string
+			if json.Unmarshal(raw, &decoded) == nil {
+				return decoded
+			}
+			return string(raw)
+		}
+		lastContent := decodeMsgContent(payload.Messages[len(payload.Messages)-1].Content)
+		lastToolContent := ""
+		for i := len(payload.Messages) - 1; i >= 0; i-- {
+			if payload.Messages[i].Role == "tool" {
+				lastToolContent = decodeMsgContent(payload.Messages[i].Content)
+				break
+			}
 		}
 
 		toolName := ""
@@ -126,8 +136,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			toolName = "pi-go"
 			args = map[string]any{"args": []string{"env", "list"}}
 		case 2:
-			if !strings.Contains(lastContent, "oci-live") {
-				t.Errorf("env list did not include oci-live: %s", lastContent)
+			if !strings.Contains(lastToolContent, "oci-live") {
+				t.Errorf("env list did not include oci-live: %s", lastToolContent)
 			}
 			// One-shot cross-env copy local -> remote SSH without switching.
 			toolName = "pi-go"
@@ -137,8 +147,11 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			toolName = "pi-go"
 			args = map[string]any{"args": []string{"env", "use", "oci-live", remoteRoot}}
 		case 4:
-			if !strings.Contains(lastContent, "Switched active environment to oci-live") {
-				t.Errorf("expected switched confirmation on in-run env use, got: %s", lastContent)
+			if !strings.Contains(lastToolContent, "Switched active environment to oci-live") {
+				t.Errorf("expected switched confirmation on in-run env use, got: %s", lastToolContent)
+			}
+			if !strings.Contains(lastContent, "[Execution environment]") || !strings.Contains(lastContent, "Active: oci-live") || !strings.Contains(lastContent, remoteRoot) {
+				t.Errorf("expected dynamic [Execution environment] notice for oci-live on call 4, got: %s", lastContent)
 			}
 			// Now active on oci-live! Use native edit tool on remote file.
 			toolName = "edit"
@@ -147,8 +160,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 				"edits": []map[string]string{{"oldText": "from-local-host", "newText": "edited-on-remote-ssh"}},
 			}
 		case 5:
-			if !strings.Contains(lastContent, "Successfully replaced") {
-				t.Errorf("remote edit failed: %s", lastContent)
+			if !strings.Contains(lastToolContent, "Successfully replaced") {
+				t.Errorf("remote edit failed: %s", lastToolContent)
 			}
 			// Run native bash on oci-live producing >55KiB output + verify OPENAI_API_KEY is unset.
 			toolName = "bash"
@@ -156,12 +169,15 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 				"command": `printf 'KEY=%s\n' "${OPENAI_API_KEY:-CLEAN}"; i=1; while [ "$i" -le 2200 ]; do printf 'LINE_%04d_REMOTE_SPILL_PAYLOAD_XXXXXXXXXX\n' "$i"; i=$((i+1)); done`,
 			}
 		case 6:
-			if strings.Contains(lastContent, canarySecret) {
+			if strings.Contains(lastToolContent, canarySecret) {
 				t.Errorf("CRITICAL: OPENAI_API_KEY leaked into remote bash output!")
 			}
-			m := regexp.MustCompile(`Core artifact (pi-bash-[A-Za-z0-9._-]+\.log)`).FindStringSubmatch(lastContent)
-			if len(m) != 2 {
-				t.Errorf("expected Core artifact reference in remote bash truncation hint, got: %.400s", lastContent)
+			if strings.Contains(lastToolContent, agentDir) {
+				t.Errorf("CRITICAL: Core host agentDir path leaked into remote bash truncation hint: %.400s", lastToolContent)
+			}
+			m := regexp.MustCompile(`Full output archived on Core as (pi-bash-[A-Za-z0-9._-]+\.log) \(read via pi-go tool args \["artifact", "read", "(pi-bash-[A-Za-z0-9._-]+\.log)", "--offset", "1", "--limit", "100"\]\)`).FindStringSubmatch(lastToolContent)
+			if len(m) != 3 || m[1] != m[2] {
+				t.Errorf("expected unified Core artifact hint in remote bash truncation hint, got: %.400s", lastToolContent)
 				text = "FAIL"
 				break
 			}
@@ -170,8 +186,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			toolName = "pi-go"
 			args = map[string]any{"args": []string{"artifact", "read", spillRef, "--offset", "1", "--limit", "5"}}
 		case 7:
-			if !strings.Contains(lastContent, "KEY=CLEAN") || !strings.Contains(lastContent, "LINE_0001_REMOTE_SPILL") {
-				t.Errorf("artifact read did not return expected first lines: %s", lastContent)
+			if !strings.Contains(lastToolContent, "KEY=CLEAN") || !strings.Contains(lastToolContent, "LINE_0001_REMOTE_SPILL") {
+				t.Errorf("artifact read did not return expected first lines: %s", lastToolContent)
 			}
 			// Read Core docs & submit context handoff while active env is remote zero-install SSH!
 			toolName = "pi-go"
@@ -180,8 +196,16 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 				"stdin": "Remote SSH edit and artifact read verified cleanly.",
 			}
 		case 8:
-			if !strings.Contains(lastContent, "Continue the same task in context window") || !strings.Contains(lastContent, "Remote SSH edit and artifact read verified cleanly.") {
-				t.Errorf("expected new handoff context window on call 8, got: %s", lastContent)
+			allContents := make([]string, 0, len(payload.Messages))
+			for _, m := range payload.Messages {
+				allContents = append(allContents, decodeMsgContent(m.Content))
+			}
+			joined := strings.Join(allContents, "\n")
+			if !strings.Contains(joined, "Continue the same task in context window") || !strings.Contains(joined, "Remote SSH edit and artifact read verified cleanly.") {
+				t.Errorf("expected new handoff context window on call 8, got: %s", joined)
+			}
+			if !strings.Contains(lastContent, "[Execution environment]") || !strings.Contains(lastContent, "Active: oci-live") || !strings.Contains(lastContent, remoteRoot) {
+				t.Errorf("expected dynamic [Execution environment] notice in post-handoff window on call 8, got: %s", lastContent)
 			}
 			text = "LIVE_SSH_AGENT_E2E_OK"
 		default:
@@ -439,8 +463,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 
 	// 5. Full Workspace APIs (Files, Preview, Uploads, FileIndex, Git Status/Diff, Worktrees) over SSH.
 	t.Run("SSH_Workspace_Git_Worktrees_HTTP", func(t *testing.T) {
-		if _, err := service.AddProjectInEnv(ctx, "oci-live", remoteRoot); err != nil {
-			t.Fatalf("AddProjectInEnv: %v", err)
+		if _, err := service.AddProject(ctx, "oci-live", remoteRoot); err != nil {
+			t.Fatalf("AddProject: %v", err)
 		}
 		if _, err := drv.Exec(ctx, env.ExecRequest{
 			WorkingDir: remoteRoot,
@@ -448,46 +472,46 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 		}, nil); err != nil {
 			t.Fatalf("remote git init: %v", err)
 		}
-		browse, err := service.BrowseDirectoriesInEnv(ctx, "oci-live", remoteRoot)
+		browse, err := service.BrowseDirectories(ctx, "oci-live", remoteRoot)
 		if err != nil || browse.Path != remoteRoot {
-			t.Fatalf("BrowseDirectoriesInEnv = %+v, %v", browse, err)
+			t.Fatalf("BrowseDirectories = %+v, %v", browse, err)
 		}
-		files, err := service.ListFilesInEnv(ctx, "oci-live", remoteRoot)
+		files, err := service.ListFiles(ctx, "oci-live", remoteRoot)
 		if err != nil || len(files.Entries) == 0 {
-			t.Fatalf("ListFilesInEnv = %+v, %v", files, err)
+			t.Fatalf("ListFiles = %+v, %v", files, err)
 		}
 		preview, err := surfacewire.PreviewFileInEnv(ctx, service, "oci-live", remoteRoot+"/hello.txt")
 		if err != nil || !strings.Contains(preview.Content, "extra-line") {
 			t.Fatalf("PreviewFileInEnv = %+v, %v", preview, err)
 		}
-		uploadRes, err := service.SaveUploadsInEnv(ctx, "oci-live", remoteRoot, []application.UploadFile{
+		uploadRes, err := service.SaveUploads(ctx, "oci-live", remoteRoot, []application.UploadFile{
 			{Name: "uploaded.txt", Data: []byte("uploaded-via-core\n")},
 		}, application.UploadConflictOverwrite)
 		if err != nil || len(uploadRes.Uploaded) != 1 {
-			t.Fatalf("SaveUploadsInEnv = %+v, %v", uploadRes, err)
+			t.Fatalf("SaveUploads = %+v, %v", uploadRes, err)
 		}
-		idx, err := service.QueryFileIndexInEnv(ctx, "oci-live", remoteRoot, "hello")
+		idx, err := service.QueryFileIndex(ctx, "oci-live", remoteRoot, "hello")
 		if err != nil || len(idx.Matches) == 0 {
-			t.Fatalf("QueryFileIndexInEnv = %+v, %v", idx, err)
+			t.Fatalf("QueryFileIndex = %+v, %v", idx, err)
 		}
-		gitStatus, err := service.GetGitStatusInEnv(ctx, "oci-live", remoteRoot)
+		gitStatus, err := service.GetGitStatus(ctx, "oci-live", remoteRoot)
 		if err != nil || !gitStatus.IsGitRepository || len(gitStatus.Files) == 0 {
-			t.Fatalf("GetGitStatusInEnv = %+v, %v", gitStatus, err)
+			t.Fatalf("GetGitStatus = %+v, %v", gitStatus, err)
 		}
-		gitDiff, err := service.GetGitFileDiffInEnv(ctx, "oci-live", remoteRoot, remoteRoot+"/hello.txt")
+		gitDiff, err := service.GetGitFileDiff(ctx, "oci-live", remoteRoot, remoteRoot+"/hello.txt")
 		if err != nil || !gitDiff.Supported || !strings.Contains(gitDiff.Patch, "+extra-line") {
-			t.Fatalf("GetGitFileDiffInEnv = %+v, %v", gitDiff, err)
+			t.Fatalf("GetGitFileDiff = %+v, %v", gitDiff, err)
 		}
-		wtCreated, err := service.AddWorktreeInEnv(ctx, "oci-live", remoteRoot, "live-wt-branch")
+		wtCreated, err := service.AddWorktree(ctx, "oci-live", remoteRoot, "live-wt-branch")
 		if err != nil || wtCreated.Path == "" {
-			t.Fatalf("AddWorktreeInEnv = %+v, %v", wtCreated, err)
+			t.Fatalf("AddWorktree = %+v, %v", wtCreated, err)
 		}
-		wtList, err := service.ListWorktreesInEnv(ctx, "oci-live", remoteRoot)
+		wtList, err := service.ListWorktrees(ctx, "oci-live", remoteRoot)
 		if err != nil || len(wtList.Worktrees) < 2 {
-			t.Fatalf("ListWorktreesInEnv = %+v, %v", wtList, err)
+			t.Fatalf("ListWorktrees = %+v, %v", wtList, err)
 		}
-		if err := service.RemoveWorktreeInEnv(ctx, "oci-live", remoteRoot, wtCreated.Path, true); err != nil {
-			t.Fatalf("RemoveWorktreeInEnv: %v", err)
+		if err := service.RemoveWorktree(ctx, "oci-live", remoteRoot, wtCreated.Path, true); err != nil {
+			t.Fatalf("RemoveWorktree: %v", err)
 		}
 	})
 
@@ -736,7 +760,7 @@ func TestLiveDockerEnvironmentEndToEnd(t *testing.T) {
 	defer drv.Close()
 
 	info, err := drv.Ping(ctx)
-	if err != nil || info.Status != env.StatusOnline {
+	if err != nil || info.Status != env.StatusReady {
 		t.Fatalf("Docker Ping = %+v, %v", info, err)
 	}
 

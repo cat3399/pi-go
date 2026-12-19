@@ -220,6 +220,9 @@ func (s *Service) SnapshotSession(id, leafID string) (SessionSnapshot, error) {
 		if liveState.ActiveCWD != "" {
 			activeCWD = liveState.ActiveCWD
 		}
+		if s.envs != nil {
+			liveState.ActiveEnvOffline = isActiveEnvOffline(s.envs, activeEnvID, liveState.ActiveEnvOffline)
+		}
 	}
 	return SessionSnapshot{
 		Revision: revision, Version: snapshot.Version, SessionID: id, FilePath: snapshot.Info.Path,
@@ -237,7 +240,7 @@ func (s *ApplicationSession) snapshotHistory(options session.SnapshotOptions) (s
 		history, err := current.SessionManager().ReadSnapshot(options)
 		var state State
 		if err == nil {
-			state, err = snapshotSession(current, s.promptRunning())
+			state, err = snapshotSession(current, s.envManager(), s.promptRunning())
 		}
 		if !s.sameBinding(current, binding) {
 			continue

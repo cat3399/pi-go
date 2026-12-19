@@ -1,7 +1,14 @@
 import { KeyboardEvent, memo, MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
+import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, GitFork, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
 import type { BackendInfo, EnvironmentInfo, EnvironmentStatus, FileList, ProjectInfo, SessionInfo } from "../contracts";
-import { environmentDisplayName, isRemoteEnvironment, normalizeEnvironmentId, projectKey } from "../environments";
+import {
+  environmentDisplayName,
+  environmentStatusLabel,
+  isRemoteEnvironment,
+  normalizeEnvironmentId,
+  projectKey,
+  resolveEnvironmentStatus,
+} from "../environments";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { BackendIcon } from "../primitives/BackendIcon";
 import { IconAction } from "../primitives/InlineActions";
@@ -47,6 +54,7 @@ interface SidebarProps {
   onSelect(sessionId: string): void;
   onRename(sessionId: string, name: string): Promise<void>;
   onDelete(sessionId: string): Promise<void>;
+  onForkTo?(session: SessionInfo): void;
   onOpenSettings(): void;
 }
 
@@ -68,9 +76,11 @@ function SessionRow({
   readOnly,
   backendName,
   remoteDelete,
+  canForkTo,
   onSelect,
   onRename,
   onDelete,
+  onForkTo,
   running,
   unread,
   href,
@@ -80,9 +90,11 @@ function SessionRow({
   readOnly: boolean;
   backendName?: string;
   remoteDelete: boolean;
+  canForkTo: boolean;
   onSelect(): void;
   onRename(name: string): Promise<void>;
   onDelete(): Promise<void>;
+  onForkTo?(): void;
   running: boolean;
   unread: boolean;
   href?: string;
@@ -119,8 +131,9 @@ function SessionRow({
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const menu = useContextMenu<"rename" | "copy-id" | "delete", HTMLAnchorElement | HTMLButtonElement>((action) => {
+  const menu = useContextMenu<"rename" | "fork-to" | "copy-id" | "delete", HTMLAnchorElement | HTMLButtonElement>((action) => {
     if (action === "rename") startRename();
+    if (action === "fork-to") onForkTo?.();
     if (action === "copy-id") void copyID();
     if (action === "delete") { setError(""); setConfirmDelete(true); }
   });
@@ -228,6 +241,9 @@ function SessionRow({
         : <button {...triggerProps} className="pi-session-open" type="button" aria-current={active ? "true" : undefined} onClick={() => { menu.dismiss(); onSelect(); }}>{content}</button>}
       <ContextMenu name={sessionTitle(session)} menu={menu} items={[
         { id: "rename", label: "重命名", icon: <Pencil size={15} />, disabled: readOnly },
+        ...(!session.backend && canForkTo && onForkTo
+          ? [{ id: "fork-to" as const, label: "派生到其他环境…", icon: <GitFork size={15} /> }]
+          : []),
         { id: "copy-id", label: "复制对话 ID", icon: <Copy size={15} /> },
         { id: "delete", label: unbindOnly ? "从 pi-go 移除" : "删除", icon: <Trash2 size={15} />, disabled: readOnly, danger: true },
       ]} />
@@ -241,7 +257,7 @@ interface ProjectGroup {
   key: string;
   environmentId: string;
   environmentLabel?: string;
-  environmentStatus?: EnvironmentStatus;
+  environmentStatus: EnvironmentStatus;
   root: string;
   name: string;
   modified: string;
@@ -251,6 +267,7 @@ interface ProjectGroup {
 function ProjectSessions(props: {
   project: ProjectGroup;
   backendsById: Map<string, BackendInfo>;
+  canForkTo: boolean;
   activeSessionId: string | null;
   isSessionReadOnly(id: string): boolean;
   sessionHref?(sessionId: string): string;
@@ -264,6 +281,7 @@ function ProjectSessions(props: {
   onSelect(sessionId: string): void;
   onRename(sessionId: string, name: string): Promise<void>;
   onDelete(sessionId: string): Promise<void>;
+  onForkTo?(session: SessionInfo): void;
 }) {
   const containsActive = props.project.sessions.some((session) => session.id === props.activeSessionId);
   const [open, setOpen] = useState(containsActive);
@@ -332,8 +350,8 @@ function ProjectSessions(props: {
             <span className="pi-project-name">{props.project.name}</span>
             {remote && (
               <span
-                className={`pi-env-badge is-${props.project.environmentStatus ?? "offline"}`}
-                title={`执行环境：${props.project.environmentLabel || props.project.environmentId}`}
+                className={`pi-env-badge is-${props.project.environmentStatus}`}
+                title={`执行环境：${props.project.environmentLabel || props.project.environmentId}（${environmentStatusLabel(props.project.environmentStatus)}）`}
               >
                 <span className="pi-env-dot" aria-hidden="true" />
                 <span>{props.project.environmentLabel || props.project.environmentId}</span>
@@ -397,12 +415,14 @@ function ProjectSessions(props: {
               readOnly={props.isSessionReadOnly(session.id)}
               backendName={session.backend ? props.backendsById.get(session.backend)?.name : undefined}
               remoteDelete={session.backend ? Boolean(props.backendsById.get(session.backend)?.remoteDelete) : true}
+              canForkTo={props.canForkTo}
               href={props.sessionHref?.(session.id)}
               running={props.runningSessionIds.has(session.id)}
               unread={props.unreadSessionIds.has(session.id)}
               onSelect={() => props.onSelect(session.id)}
               onRename={(name) => props.onRename(session.id, name)}
               onDelete={() => props.onDelete(session.id)}
+              onForkTo={props.onForkTo ? () => props.onForkTo!(session) : undefined}
             />
           ))}
           {(directory?.next || loading || loadFailed) && (
@@ -477,7 +497,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
           key,
           environmentId: envId,
           environmentLabel: isRemoteEnvironment(envId) ? (envInfo?.name?.trim() || envId) : undefined,
-          environmentStatus: envInfo?.status,
+          environmentStatus: resolveEnvironmentStatus(envInfo, envId),
           root,
           name: pathName(root),
           modified: project.modified,
@@ -582,6 +602,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
                     key={project.key}
                     project={project}
                     backendsById={backendsById}
+                    canForkTo={(props.environments?.length ?? 0) > 1 && Boolean(props.onForkTo)}
                     activeSessionId={props.activeSessionId}
                     isSessionReadOnly={props.isSessionReadOnly}
                     sessionHref={props.sessionHref}
@@ -595,6 +616,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
                     onSelect={props.onSelect}
                     onRename={props.onRename}
                     onDelete={props.onDelete}
+                    onForkTo={props.onForkTo}
                   />
                 ))}
                 {(props.hasMoreProjects || projectsLoading || projectsFailed) && (

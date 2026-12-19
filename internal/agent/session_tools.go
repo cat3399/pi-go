@@ -50,6 +50,7 @@ func (t *sessionToolExecutor) ExecuteNamed(ctx context.Context, id, name string,
 func (t *sessionToolExecutor) executionContext(ctx context.Context) context.Context {
 	s := t.session
 	activeEnvID, _ := s.ActiveEnvironment()
+	activeEnvID = env.NormalizeID(activeEnvID)
 	isRemote := activeEnvID != env.LocalID
 	s.selectionMu.RLock()
 	state := s.loop.State()
@@ -64,9 +65,14 @@ func (t *sessionToolExecutor) executionContext(ctx context.Context) context.Cont
 	s.selectionMu.RUnlock()
 	if !isRemote {
 		metadata.Executable, _ = os.Executable()
-		_, environment := s.contextAccessSnapshot()
+		_, snapshotEnv := s.contextAccessSnapshot()
+		additional := make(map[string]string, len(snapshotEnv)+1)
+		for key, value := range snapshotEnv {
+			additional[key] = value
+		}
+		additional["PI_ENVIRONMENT_ID"] = activeEnvID
 		ctx = tool.WithBashSessionEnvironment(ctx, metadata)
-		return tool.WithAdditionalBashEnvironment(ctx, environment)
+		return tool.WithAdditionalBashEnvironment(ctx, additional)
 	}
 	ctx = tool.WithBashSessionEnvironment(ctx, metadata)
 	return tool.WithAdditionalBashEnvironment(ctx, map[string]string{

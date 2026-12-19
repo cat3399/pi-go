@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/resource"
 	yaml "go.yaml.in/yaml/v3"
@@ -173,7 +174,7 @@ func (s *Service) InstallSkill(ctx context.Context, request SkillInstallRequest)
 		if err != nil {
 			return SkillInfo{}, err
 		}
-		status, statusErr := s.ProjectTrust(ctx, cwd)
+		status, statusErr := s.ProjectTrust(ctx, env.LocalID, cwd)
 		if statusErr != nil {
 			return SkillInfo{}, statusErr
 		}
@@ -195,7 +196,7 @@ func (s *Service) InstallSkill(ctx context.Context, request SkillInstallRequest)
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
 	if request.Scope == SkillScopeProject {
-		status, statusErr := s.ProjectTrust(ctx, cwd)
+		status, statusErr := s.ProjectTrust(ctx, env.LocalID, cwd)
 		if statusErr != nil {
 			return SkillInfo{}, statusErr
 		}
@@ -228,7 +229,7 @@ func (s *Service) CheckSkillUpdates(ctx context.Context, request SkillUpdateRequ
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := s.ListSkills(ctx, cwd)
+	snapshot, err := s.ListSkills(ctx, env.LocalID, cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +266,7 @@ func (s *Service) UpdateSkill(ctx context.Context, request SkillUpdateRequest) (
 	}
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	snapshot, err := s.ListSkills(ctx, cwd)
+	snapshot, err := s.ListSkills(ctx, env.LocalID, cwd)
 	if err != nil {
 		return SkillInfo{}, err
 	}
@@ -296,7 +297,7 @@ func (s *Service) UpdateSkill(ctx context.Context, request SkillUpdateRequest) (
 }
 
 func (s *Service) findInstalledSkill(ctx context.Context, cwd string, scope SkillInstallScope, pkg string) (SkillInfo, error) {
-	snapshot, err := s.ListSkills(ctx, cwd)
+	snapshot, err := s.ListSkills(ctx, env.LocalID, cwd)
 	if err != nil {
 		return SkillInfo{}, err
 	}

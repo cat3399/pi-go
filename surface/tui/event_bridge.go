@@ -73,7 +73,7 @@ func loadFileCompletionsCmd(
 	generation uint64,
 ) tea.Cmd {
 	return func() tea.Msg {
-		result, err := api.QueryFileIndexInEnv(ctx, envID, cwd, target.query)
+		result, err := api.QueryFileIndex(ctx, envID, cwd, target.query)
 		return fileCompletionsLoadedMsg{generation: generation, target: target, result: result, err: err}
 	}
 }
@@ -584,14 +584,14 @@ func deleteSessionCmd(
 
 func projectTrustStatusCmd(ctx context.Context, api application.API, envID, cwd string) tea.Cmd {
 	return func() tea.Msg {
-		status, err := api.ProjectTrustInEnv(ctx, envID, cwd)
+		status, err := api.ProjectTrust(ctx, envID, cwd)
 		return projectTrustMsg{status: status, err: err}
 	}
 }
 
 func trustProjectCmd(ctx context.Context, api application.API, envID, cwd string) tea.Cmd {
 	return func() tea.Msg {
-		status, err := api.TrustProjectInEnv(ctx, envID, cwd)
+		status, err := api.TrustProject(ctx, envID, cwd)
 		return projectTrustMsg{status: status, applied: err == nil, err: err}
 	}
 }

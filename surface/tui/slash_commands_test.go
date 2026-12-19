@@ -164,11 +164,20 @@ func (a *envListTestAPI) ListEnvironments() []env.Info {
 	return append([]env.Info(nil), a.envs...)
 }
 
+func (a *envListTestAPI) GetEnvironment(id string) (env.Info, bool) {
+	for _, info := range a.envs {
+		if info.ID == id {
+			return info, true
+		}
+	}
+	return env.Info{}, false
+}
+
 func TestSlashPaletteIncludesEnvCommandAndCompletesEnvironments(t *testing.T) {
 	api := &envListTestAPI{
 		envs: []env.Info{
 			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline, DefaultCWD: "/workspace"},
-			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusOnline, DefaultCWD: "/srv/app", Description: "Production box"},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusReady, DefaultCWD: "/srv/app", Description: "Production box"},
 			{ID: "gpu-worker", Driver: env.DriverWorker, Status: env.StatusOffline, DefaultCWD: "/data/ml"},
 		},
 	}
@@ -193,6 +202,9 @@ func TestSlashPaletteIncludesEnvCommandAndCompletesEnvironments(t *testing.T) {
 	model.updateSlashPalette()
 	if !model.slashPalette.Visible() || !model.slashPalette.argumentMode {
 		t.Fatalf("expected /env argument completion palette: %#v", model.slashPalette)
+	}
+	if len(model.slashPalette.matches) != 1 || !strings.Contains(model.slashPalette.matches[0].description, "ready (on-demand)") {
+		t.Fatalf("expected ready (on-demand) label in /env completion: %#v", model.slashPalette.matches)
 	}
 	value, ok := model.slashPalette.Accept()
 	if !ok || value != "/env prod-ssh" {

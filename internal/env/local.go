@@ -84,7 +84,7 @@ func normalizeAllowedRoots(roots []string) []string {
 		if err != nil {
 			continue
 		}
-		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		if resolved, err := resolvePathWithExistingAncestor(abs); err == nil {
 			abs = resolved
 		}
 		out = append(out, filepath.Clean(abs))
@@ -211,7 +211,7 @@ func (d *LocalDriver) FileIO() FileIO {
 	return d.fileIO
 }
 
-func (d *LocalDriver) buildLocalEnv(inheritHostEnv bool, baseEnv []string, overlay []string) []string {
+func (d *LocalDriver) buildLocalEnv(inheritHostEnv bool, baseEnv []string, overlay []string, unsetEnv []string) []string {
 	d.mu.RLock()
 	cfgEnv := d.cfg.Env
 	d.mu.RUnlock()
@@ -226,8 +226,20 @@ func (d *LocalDriver) buildLocalEnv(inheritHostEnv bool, baseEnv []string, overl
 	default:
 		base = os.Environ()
 	}
-	cfgAndOverlay := mergeEnvOverlays(cfgEnv, overlay, foldCase)
-	return dedupeEnv(append(base, cfgAndOverlay...), foldCase)
+	if len(cfgEnv) > 0 {
+		base = append(base, mergeEnvOverlays(cfgEnv, nil, foldCase)...)
+	}
+	base = dedupeEnv(base, foldCase)
+	if len(unsetEnv) > 0 {
+		base = filterUnsetEnv(base, unsetEnv, foldCase)
+	}
+	if len(overlay) > 0 {
+		base = dedupeEnv(append(base, overlay...), foldCase)
+	}
+	if base == nil {
+		return []string{}
+	}
+	return base
 }
 
 func (d *LocalDriver) resolveLocalWorkingDir(requested string) (string, error) {
@@ -341,7 +353,7 @@ func (d *LocalDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink
 	if err != nil {
 		return ExitStatus{}, err
 	}
-	envSlice := d.buildLocalEnv(req.InheritHostEnv, req.BaseEnv, req.EnvOverlay)
+	envSlice := d.buildLocalEnv(req.InheritHostEnv, req.BaseEnv, req.EnvOverlay, req.UnsetEnv)
 
 	var cmd *exec.Cmd
 	if len(req.Args) > 0 {
@@ -707,7 +719,7 @@ func (d *LocalDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession,
 		shellPath = cfgShell
 	}
 
-	envSlice := d.buildLocalEnv(opts.InheritHostEnv, opts.BaseEnv, opts.EnvOverlay)
+	envSlice := d.buildLocalEnv(opts.InheritHostEnv, opts.BaseEnv, opts.EnvOverlay, opts.UnsetEnv)
 	if envLookup(envSlice, "TERM", runtime.GOOS == "windows") == "" {
 		envSlice = append(envSlice, "TERM=xterm-256color")
 	}

@@ -3,7 +3,9 @@ package env
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestWorkerEndToEndWebSocket(t *testing.T) {
@@ -761,4 +766,850 @@ func TestWorkerHubConfiguredAllowedRootsEnforcedWithoutCLIRoot(t *testing.T) {
 
 	wCancel()
 	<-wDone
+}
+
+func TestWorkerClientReadLoopNoDeadlockUnderStalledStream(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker client mux test")
+	}
+
+	// 1. Unit test: workerClientStream.deliverData never blocks and aborts ONLY
+	// the overflowing stream when workerStreamMaxOverflowBytes is exceeded.
+	t.Run("overflow_aborts_single_stream_without_blocking", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stCtx, stCancel := context.WithCancel(ctx)
+		st := &workerClientStream{
+			id:     42,
+			cancel: stCancel,
+			stop:   make(chan struct{}),
+			dataCh: make(chan []byte, 4), // never drained!
+		}
+		var wg sync.WaitGroup
+		chunk := bytes.Repeat([]byte("X"), 256*1024)
+		stalled := false
+		for i := 0; i < 128; i++ {
+			if st.deliverData(ctx, chunk, &wg) {
+				stalled = true
+				break
+			}
+		}
+		if !stalled {
+			t.Fatal("expected deliverData to abort stalled stream once overflow limit exceeded")
+		}
+		if st.stalledError() == nil {
+			t.Fatal("expected non-nil stalledError")
+		}
+		if stCtx.Err() == nil {
+			t.Fatal("expected stalled stream context to be canceled")
+		}
+		wg.Wait()
+	})
+
+	// 2. End-to-end WebSocket test: flood >100 frameData chunks into a stalled
+	// worker PTY stream whose process ignores stdin; verify concurrent Ping,
+	// Exec, AND frameCancel (pty.Close) never deadlock!
+	t.Run("e2e_stalled_pty_input_does_not_block_readloop", func(t *testing.T) {
+		workerRoot := t.TempDir()
+		mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		token, err := mgr.CreatePairingToken("stall-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+
+		wCtx, wCancel := context.WithCancel(context.Background())
+		defer wCancel()
+		connectedCh := make(chan struct{}, 1)
+		wDone := make(chan error, 1)
+		go func() {
+			wDone <- RunWorkerClient(wCtx, WorkerClientOptions{
+				HubURL:       wsURL,
+				Token:        token,
+				ID:           "stall-worker",
+				DefaultCWD:   workerRoot,
+				AllowedRoots: []string{workerRoot},
+				Once:         true,
+				OnConnected:  func() { connectedCh <- struct{}{} },
+			})
+		}()
+		select {
+		case <-connectedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker failed to connect")
+		}
+
+		ctx := context.Background()
+		var wDrv Driver
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			wDrv, err = mgr.Acquire(ctx, "stall-worker")
+			if err == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if err != nil {
+			t.Fatalf("Acquire stall-worker: %v", err)
+		}
+
+		// Launch a sleep script as PTY shell so nothing reads PTY stdin; kernel
+		// PTY input buffer fills immediately and blocks sess.Write on the worker!
+		sleepShell := filepath.Join(workerRoot, "ignore-stdin.sh")
+		if err := os.WriteFile(sleepShell, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ptySess, err := wDrv.OpenPTY(ctx, PTYOptions{
+			WorkingDir: workerRoot,
+			ShellPath:  sleepShell,
+			Cols:       80,
+			Rows:       24,
+		})
+		if err != nil {
+			t.Fatalf("OpenPTY: %v", err)
+		}
+
+		// Send 120 frames (> 64 channel capacity) to the stalled PTY stream.
+		// Previously frame #66+ deadlocked WorkerClient.readLoop permanently!
+		chunk := bytes.Repeat([]byte("A"), 4096)
+		for i := 0; i < 120; i++ {
+			if _, err := ptySess.Write(chunk); err != nil {
+				t.Fatalf("PTY Write %d failed: %v", i, err)
+			}
+		}
+
+		// Concurrent Ping and Exec MUST respond promptly (proving readLoop is NOT blocked!).
+		pingCtx, pingCancel := context.WithTimeout(ctx, 2*time.Second)
+		if _, err := wDrv.Ping(pingCtx); err != nil {
+			pingCancel()
+			_ = ptySess.Close()
+			t.Fatalf("Ping deadlocked while PTY stream was stalled: %v", err)
+		}
+		pingCancel()
+
+		var execOut bytes.Buffer
+		execCtx, execCancel := context.WithTimeout(ctx, 2*time.Second)
+		st, err := wDrv.Exec(execCtx, ExecRequest{Command: "echo ALIVE", WorkingDir: workerRoot}, func(b []byte) error {
+			execOut.Write(b)
+			return nil
+		})
+		execCancel()
+		if err != nil || !st.HasCode || st.Code != 0 || strings.TrimSpace(execOut.String()) != "ALIVE" {
+			_ = ptySess.Close()
+			t.Fatalf("Exec while PTY stalled = (%+v, %v, %q)", st, err, execOut.String())
+		}
+
+		// Closing PTY sends frameCancel -> readLoop MUST receive it and abort the stalled PTY!
+		if err := ptySess.Close(); err != nil {
+			t.Fatalf("ptySess.Close: %v", err)
+		}
+		waitDone := make(chan struct{})
+		go func() {
+			_, _ = ptySess.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("stalled PTY did not terminate after Close/frameCancel")
+		}
+
+		// Tunnel remains healthy after closing the stalled stream.
+		if _, err := wDrv.Ping(ctx); err != nil {
+			t.Fatalf("Ping after stalled PTY close: %v", err)
+		}
+
+		wCancel()
+		<-wDone
+	})
+}
+
+func TestWorkerLargeReadDirExceedingFrameLimit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX large ReadDir worker test")
+	}
+
+	workerRoot := t.TempDir()
+	hugeDir := filepath.Join(workerRoot, "huge_dir")
+	if err := os.MkdirAll(hugeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create 9,000 files with ~200-char names so JSON-serialized []DirEntry exceeds
+	// workerWSReadLimit (4 MiB) and MUST be chunked across multiple frameData frames.
+	const numFiles = 9000
+	pad := strings.Repeat("a", 180)
+	for i := 0; i < numFiles; i++ {
+		name := fmt.Sprintf("f_%05d_%s.txt", i, pad)
+		f, err := os.OpenFile(filepath.Join(hugeDir, name), os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatalf("create file %d: %v", i, err)
+		}
+		_ = f.Close()
+	}
+
+	mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), IdleTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	token, err := mgr.CreatePairingToken("bigdir-worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	defer wCancel()
+	connectedCh := make(chan struct{}, 1)
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- RunWorkerClient(wCtx, WorkerClientOptions{
+			HubURL:       wsURL,
+			Token:        token,
+			ID:           "bigdir-worker",
+			DefaultCWD:   workerRoot,
+			AllowedRoots: []string{workerRoot},
+			Once:         true,
+			OnConnected:  func() { connectedCh <- struct{}{} },
+		})
+	}()
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker failed to connect")
+	}
+
+	ctx := context.Background()
+	var wDrv Driver
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		wDrv, err = mgr.Acquire(ctx, "bigdir-worker")
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("Acquire bigdir-worker: %v", err)
+	}
+
+	entries, err := wDrv.FileIO().ReadDir(ctx, hugeDir)
+	if err != nil {
+		t.Fatalf("ReadDir(>4MiB) failed: %v", err)
+	}
+	if len(entries) != numFiles {
+		t.Fatalf("ReadDir count = %d, want %d", len(entries), numFiles)
+	}
+
+	// Confirm the combined JSON payload genuinely exceeds the 4 MiB WebSocket frame limit.
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= workerWSReadLimit {
+		t.Fatalf("test sanity check failed: serialized ReadDir = %d bytes, expected > %d", len(raw), workerWSReadLimit)
+	}
+
+	// Verify the WebSocket tunnel was NOT killed and still handles subsequent requests!
+	if _, err := wDrv.Ping(ctx); err != nil {
+		t.Fatalf("Ping after >4MiB ReadDir failed: %v", err)
+	}
+
+	wCancel()
+	<-wDone
+}
+
+func TestWorkerLiveAllowedRootsPushOnSaveConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX worker live AllowedRoots test")
+	}
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if realA, err := filepath.EvalSymlinks(dirA); err == nil {
+		dirA = realA
+	}
+	if realB, err := filepath.EvalSymlinks(dirB); err == nil {
+		dirB = realB
+	}
+	fileA := filepath.Join(dirA, "a.txt")
+	fileB := filepath.Join(dirB, "b.txt")
+	if err := os.WriteFile(fileA, []byte("from-A"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("from-B"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside dirA pointing to dirB/b.txt: ONLY WorkerClient's LocalDriver
+	// symlink-aware hubAllowedRoots check can catch this!
+	escapeFromA := filepath.Join(dirA, "escape_to_b")
+	if err := os.Symlink(fileB, escapeFromA); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), IdleTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	token, err := mgr.CreatePairingToken("live-roots-worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	defer wCancel()
+	connectedCh := make(chan struct{}, 4)
+	var connectCount atomic.Int32
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- RunWorkerClient(wCtx, WorkerClientOptions{
+			HubURL:       wsURL,
+			Token:        token,
+			ID:           "live-roots-worker",
+			AllowedRoots: nil, // No CLI roots; Hub drives roots live.
+			Once:         true,
+			OnConnected: func() {
+				connectCount.Add(1)
+				connectedCh <- struct{}{}
+			},
+		})
+	}()
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker failed to connect")
+	}
+
+	ctx := context.Background()
+	var wDrv Driver
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		wDrv, err = mgr.Acquire(ctx, "live-roots-worker")
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("Acquire live-roots-worker: %v", err)
+	}
+
+	readFile := func(p string) (string, error) {
+		rc, _, err := wDrv.FileIO().OpenRead(ctx, p)
+		if err != nil {
+			return "", err
+		}
+		defer rc.Close()
+		b, err := io.ReadAll(rc)
+		return string(b), err
+	}
+
+	// Initially unrestricted: both dirA, dirB, and symlink work.
+	if s, err := readFile(fileA); err != nil || s != "from-A" {
+		t.Fatalf("initial read fileA = (%q, %v)", s, err)
+	}
+	if s, err := readFile(fileB); err != nil || s != "from-B" {
+		t.Fatalf("initial read fileB = (%q, %v)", s, err)
+	}
+	if s, err := readFile(escapeFromA); err != nil || s != "from-B" {
+		t.Fatalf("initial read escapeFromA = (%q, %v)", s, err)
+	}
+
+	// 1. Tighten AllowedRoots to [dirA] via SaveConfig WITHOUT reconnecting!
+	if _, err := mgr.SaveConfig(Config{
+		ID:     "live-roots-worker",
+		Name:   "Live Roots Worker",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{AllowedRoots: []string{dirA}},
+	}); err != nil {
+		t.Fatalf("SaveConfig([dirA]): %v", err)
+	}
+	if s, err := readFile(fileA); err != nil || s != "from-A" {
+		t.Fatalf("after [dirA], read fileA = (%q, %v)", s, err)
+	}
+	if _, err := readFile(fileB); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("after [dirA], read fileB = %v, want ErrAccessDenied", err)
+	}
+	// Symlink inside dirA pointing to dirB/b.txt MUST be rejected live by WorkerClient!
+	if _, err := readFile(escapeFromA); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("after [dirA], read escapeFromA symlink = %v, want ErrAccessDenied (WorkerClient live hubAllowedRoots not updated!)", err)
+	}
+
+	// 2. Switch AllowedRoots to [dirB] live WITHOUT reconnecting!
+	if _, err := mgr.SaveConfig(Config{
+		ID:     "live-roots-worker",
+		Name:   "Live Roots Worker",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{AllowedRoots: []string{dirB}},
+	}); err != nil {
+		t.Fatalf("SaveConfig([dirB]): %v", err)
+	}
+	if s, err := readFile(fileB); err != nil || s != "from-B" {
+		t.Fatalf("after [dirB], read fileB = (%q, %v)", s, err)
+	}
+	if _, err := readFile(fileA); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("after [dirB], read fileA = %v, want ErrAccessDenied", err)
+	}
+
+	// 3. Clear AllowedRoots live WITHOUT reconnecting!
+	if _, err := mgr.SaveConfig(Config{
+		ID:     "live-roots-worker",
+		Name:   "Live Roots Worker",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{AllowedRoots: nil},
+	}); err != nil {
+		t.Fatalf("SaveConfig(nil): %v", err)
+	}
+	if s, err := readFile(escapeFromA); err != nil || s != "from-B" {
+		t.Fatalf("after clearing AllowedRoots, read escapeFromA = (%q, %v)", s, err)
+	}
+
+	// Verify the worker stayed on the SAME single connection throughout (zero reconnects)!
+	if got := connectCount.Load(); got != 1 {
+		t.Fatalf("expected single worker connection without reconnect, got %d", got)
+	}
+
+	wCancel()
+	<-wDone
+}
+
+func TestWorkerDriverUnsetEnvEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell worker UnsetEnv test")
+	}
+
+	// Simulate variables present in the worker process's own inherited environment.
+	t.Setenv("PI_WORKER_TEST_SECRET", "from-worker-host")
+	t.Setenv("PI_WORKER_TEST_OVERRIDE", "from-worker-host-old")
+
+	mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), IdleTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	token, err := mgr.CreatePairingToken("unset-worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/worker"
+
+	wCtx, wCancel := context.WithCancel(context.Background())
+	defer wCancel()
+	connectedCh := make(chan struct{}, 1)
+	wDone := make(chan error, 1)
+	go func() {
+		wDone <- RunWorkerClient(wCtx, WorkerClientOptions{
+			HubURL:      wsURL,
+			Token:       token,
+			ID:          "unset-worker",
+			Once:        true,
+			OnConnected: func() { connectedCh <- struct{}{} },
+		})
+	}()
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker failed to connect")
+	}
+
+	ctx := context.Background()
+	var wDrv Driver
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		wDrv, err = mgr.Acquire(ctx, "unset-worker")
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("Acquire unset-worker: %v", err)
+	}
+
+	// 1. Baseline Exec without UnsetEnv sees worker process env.
+	var baseOut bytes.Buffer
+	st, err := wDrv.Exec(ctx, ExecRequest{
+		Command: `printf '%s|%s\n' "${PI_WORKER_TEST_SECRET:-unset}" "${PI_WORKER_TEST_OVERRIDE:-unset}"`,
+	}, func(b []byte) error {
+		baseOut.Write(b)
+		return nil
+	})
+	if err != nil || !st.HasCode || st.Code != 0 {
+		t.Fatalf("baseline Exec = (%+v, %v)", st, err)
+	}
+	if got := strings.TrimSpace(baseOut.String()); got != "from-worker-host|from-worker-host-old" {
+		t.Fatalf("baseline Exec env = %q", got)
+	}
+
+	// 2. Exec with UnsetEnv strips PI_WORKER_TEST_SECRET and overrides PI_WORKER_TEST_OVERRIDE.
+	var unsetOut bytes.Buffer
+	st, err = wDrv.Exec(ctx, ExecRequest{
+		Command:    `printf '%s|%s\n' "${PI_WORKER_TEST_SECRET:-unset}" "${PI_WORKER_TEST_OVERRIDE:-unset}"`,
+		UnsetEnv:   []string{"PI_WORKER_TEST_SECRET", "PI_WORKER_TEST_OVERRIDE"},
+		EnvOverlay: []string{"PI_WORKER_TEST_OVERRIDE=from-overlay"},
+	}, func(b []byte) error {
+		unsetOut.Write(b)
+		return nil
+	})
+	if err != nil || !st.HasCode || st.Code != 0 {
+		t.Fatalf("UnsetEnv Exec = (%+v, %v)", st, err)
+	}
+	if got := strings.TrimSpace(unsetOut.String()); got != "unset|from-overlay" {
+		t.Fatalf("UnsetEnv Exec env = %q, want %q", got, "unset|from-overlay")
+	}
+
+	// 3. OpenPTY with UnsetEnv strips PI_WORKER_TEST_SECRET and applies EnvOverlay.
+	ptySess, err := wDrv.OpenPTY(ctx, PTYOptions{
+		ShellPath:  "/bin/sh",
+		Cols:       80,
+		Rows:       24,
+		UnsetEnv:   []string{"PI_WORKER_TEST_SECRET", "PI_WORKER_TEST_OVERRIDE"},
+		EnvOverlay: []string{"PI_WORKER_TEST_OVERRIDE=from-pty-overlay"},
+	})
+	if err != nil {
+		t.Fatalf("Worker OpenPTY: %v", err)
+	}
+	defer ptySess.Close()
+
+	var ptyBuf bytes.Buffer
+	var ptyMu sync.Mutex
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, rErr := ptySess.Read(tmp)
+			if n > 0 {
+				ptyMu.Lock()
+				ptyBuf.Write(tmp[:n])
+				ptyMu.Unlock()
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	_, _ = ptySess.Write([]byte(`printf 'WPTY:%s|%s\n' "${PI_WORKER_TEST_SECRET:-unset}" "${PI_WORKER_TEST_OVERRIDE:-unset}"` + "\nexit 0\n"))
+	_, _ = ptySess.Wait()
+	_ = ptySess.Close()
+	<-readDone
+	ptyMu.Lock()
+	ptyOut := ptyBuf.String()
+	ptyMu.Unlock()
+	if !strings.Contains(ptyOut, "WPTY:unset|from-pty-overlay") {
+		t.Fatalf("Worker OpenPTY UnsetEnv output = %q", ptyOut)
+	}
+
+	wCancel()
+	<-wDone
+}
+
+func makeTestWSPair(t *testing.T) (serverWS, clientWS *websocket.Conn, cleanup func()) {
+	t.Helper()
+	serverCh := make(chan *websocket.Conn, 1)
+	holdCh := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		serverCh <- ws
+		<-holdCh
+	}))
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cws, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		close(holdCh)
+		srv.Close()
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	sws := <-serverCh
+	return sws, cws, func() {
+		_ = cws.CloseNow()
+		_ = sws.CloseNow()
+		close(holdCh)
+		srv.Close()
+	}
+}
+
+func TestWorkerDriverPingClampsDefaultCWDToHubAllowedRoots(t *testing.T) {
+	sws, cws, cleanup := makeTestWSPair(t)
+	defer cleanup()
+
+	wd, err := NewWorkerDriver(Config{
+		ID:     "clamp-worker",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{AllowedRoots: []string{"/allowed/root"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wd.Close()
+
+	attachCtx, attachCancel := context.WithCancel(context.Background())
+	defer attachCancel()
+	attachDone := make(chan struct{})
+	go func() {
+		defer close(attachDone)
+		wd.attach(attachCtx, sws, workerHello{
+			ID:         "clamp-worker",
+			OS:         "linux",
+			Arch:       "amd64",
+			PathStyle:  PathStylePOSIX,
+			DefaultCWD: "/etc/outside-hello",
+		}, []string{"/allowed/root"})
+	}()
+
+	// Serve two Pings from the client side: #1 reports an out-of-root DefaultCWD,
+	// #2 reports a valid in-root DefaultCWD.
+	clientDone := make(chan struct{})
+	go func() {
+		defer close(clientDone)
+		responses := []workerPong{
+			{OS: "linux", Arch: "amd64", PathStyle: PathStylePOSIX, DefaultCWD: "/etc/outside-pong"},
+			{OS: "linux", Arch: "amd64", PathStyle: PathStylePOSIX, DefaultCWD: "/allowed/root/sub"},
+		}
+		for _, pong := range responses {
+			_, raw, err := cws.Read(attachCtx)
+			if err != nil {
+				return
+			}
+			frame, err := decodeWorkerFrame(raw)
+			if err != nil || frame.typ != framePing {
+				return
+			}
+			payload, _ := json.Marshal(pong)
+			_ = cws.Write(attachCtx, websocket.MessageBinary, encodeWorkerFrame(frame.streamID, framePong, payload))
+		}
+	}()
+
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		if wd.isOnline() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !wd.isOnline() {
+		t.Fatal("worker did not attach")
+	}
+	if got := wd.SnapshotInfo().DefaultCWD; got != "/allowed/root" {
+		t.Fatalf("after attach, DefaultCWD = %q, want /allowed/root", got)
+	}
+
+	// Ping #1 reports out-of-root path -> MUST stay clamped to /allowed/root!
+	info1, err := wd.Ping(context.Background())
+	if err != nil {
+		t.Fatalf("Ping #1: %v", err)
+	}
+	if info1.DefaultCWD != "/allowed/root" || wd.SnapshotInfo().DefaultCWD != "/allowed/root" {
+		t.Fatalf("Ping #1 overwrote clamped DefaultCWD: info=%q snapshot=%q", info1.DefaultCWD, wd.SnapshotInfo().DefaultCWD)
+	}
+
+	// Ping #2 reports in-root path -> MUST update cleanly to /allowed/root/sub!
+	info2, err := wd.Ping(context.Background())
+	if err != nil {
+		t.Fatalf("Ping #2: %v", err)
+	}
+	if info2.DefaultCWD != "/allowed/root/sub" {
+		t.Fatalf("Ping #2 DefaultCWD = %q, want /allowed/root/sub", info2.DefaultCWD)
+	}
+
+	attachCancel()
+	_ = cws.CloseNow()
+	<-clientDone
+	<-attachDone
+}
+
+func TestWorkerDriverPushCurrentConfigClosesOnWriteError(t *testing.T) {
+	sws, cws, cleanup := makeTestWSPair(t)
+	defer cleanup()
+
+	wd, err := NewWorkerDriver(Config{
+		ID:     "push-fail-worker",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{AllowedRoots: []string{"/tight-root"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wd.Close()
+
+	wc := newWorkerHubConn(sws)
+	wd.mu.Lock()
+	wd.conn = wc
+	wd.info.Status = StatusOnline
+	wd.mu.Unlock()
+
+	// Force underlying WebSocket write failure while wc.done is still open.
+	_ = cws.CloseNow()
+	_ = sws.CloseNow()
+	select {
+	case <-wc.done:
+		t.Fatal("wc.done should still be open before pushCurrentConfig")
+	default:
+	}
+
+	wd.pushCurrentConfig()
+
+	select {
+	case <-wc.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pushCurrentConfig did not close connection on write error")
+	}
+}
+
+func TestWorkerDriverAttachSendsConfigUpdateBeforePublishingConn(t *testing.T) {
+	// 1. When sentRoots != current Hub AllowedRoots, attach MUST write
+	// frameConfigUpdate strictly BEFORE publishing d.conn = wc (so any Ping/frameReq
+	// issued once wd.isOnline() arrives strictly AFTER frameConfigUpdate).
+	t.Run("ordering_before_publish", func(t *testing.T) {
+		sws, cws, cleanup := makeTestWSPair(t)
+		defer cleanup()
+
+		wd, err := NewWorkerDriver(Config{
+			ID:     "order-worker",
+			Driver: DriverWorker,
+			Worker: &WorkerConfig{AllowedRoots: []string{"/new-root"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wd.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		onlineCh := make(chan struct{}, 1)
+		wd.onStatusChange = func(info Info) {
+			if info.Status == StatusOnline {
+				select {
+				case onlineCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+
+		attachDone := make(chan struct{})
+		go func() {
+			defer close(attachDone)
+			wd.attach(ctx, sws, workerHello{ID: "order-worker", PathStyle: PathStylePOSIX}, []string{"/stale-root"})
+		}()
+
+		// Immediately trigger a Ping as soon as wd transitions to StatusOnline.
+		pingDone := make(chan error, 1)
+		go func() {
+			select {
+			case <-onlineCh:
+				_, err := wd.Ping(ctx)
+				pingDone <- err
+			case <-ctx.Done():
+				pingDone <- ctx.Err()
+			}
+		}()
+
+		// First frame received on client WebSocket MUST be frameConfigUpdate with ["/new-root"]!
+		_, raw1, err := cws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read frame 1: %v", err)
+		}
+		f1, err := decodeWorkerFrame(raw1)
+		if err != nil {
+			t.Fatalf("decode frame 1: %v", err)
+		}
+		if f1.typ != frameConfigUpdate {
+			t.Fatalf("first frame type = %d, want frameConfigUpdate (%d)", f1.typ, frameConfigUpdate)
+		}
+		var upd workerConfigUpdate
+		if err := json.Unmarshal(f1.payload, &upd); err != nil {
+			t.Fatalf("unmarshal config update: %v", err)
+		}
+		if !stringSlicesEqual(upd.AllowedRoots, []string{"/new-root"}) {
+			t.Fatalf("config update roots = %v, want [/new-root]", upd.AllowedRoots)
+		}
+
+		// Second frame is the Ping sent after publish; reply with Pong.
+		_, raw2, err := cws.Read(ctx)
+		if err != nil {
+			t.Fatalf("read frame 2: %v", err)
+		}
+		f2, err := decodeWorkerFrame(raw2)
+		if err != nil || f2.typ != framePing {
+			t.Fatalf("second frame = (%+v, %v), want framePing", f2, err)
+		}
+		_ = cws.Write(ctx, websocket.MessageBinary, encodeWorkerFrame(f2.streamID, framePong, []byte("{}")))
+
+		if err := <-pingDone; err != nil {
+			t.Fatalf("Ping after attach: %v", err)
+		}
+		cancel()
+		_ = cws.CloseNow()
+		<-attachDone
+	})
+
+	// 2. If writing frameConfigUpdate fails during attach, attach MUST fail closed
+	// without publishing d.conn or marking StatusOnline.
+	t.Run("fail_closed_on_config_update_write_error", func(t *testing.T) {
+		sws, cws, cleanup := makeTestWSPair(t)
+		defer cleanup()
+
+		wd, err := NewWorkerDriver(Config{
+			ID:     "fail-attach-worker",
+			Driver: DriverWorker,
+			Worker: &WorkerConfig{AllowedRoots: []string{"/new-root"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wd.Close()
+
+		var sawOnline atomic.Bool
+		wd.onStatusChange = func(info Info) {
+			if info.Status == StatusOnline {
+				sawOnline.Store(true)
+			}
+		}
+
+		// Break the WebSocket before attach writes frameConfigUpdate.
+		_ = cws.CloseNow()
+		_ = sws.CloseNow()
+
+		wd.attach(context.Background(), sws, workerHello{ID: "fail-attach-worker"}, []string{"/stale-root"})
+
+		if sawOnline.Load() || wd.isOnline() || wd.SnapshotInfo().Status == StatusOnline {
+			t.Fatalf("attach should have failed closed without going online: status=%s", wd.SnapshotInfo().Status)
+		}
+		wd.mu.Lock()
+		conn := wd.conn
+		wd.mu.Unlock()
+		if conn != nil {
+			t.Fatalf("attach should not have published d.conn on write failure")
+		}
+	})
 }

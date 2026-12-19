@@ -19,6 +19,23 @@ type StagedDownload struct {
 	MIMEType string `json:"mimeType"`
 }
 
+func isValidDownloadReference(reference *url.URL) bool {
+	if reference == nil || reference.IsAbs() || reference.Host != "" {
+		return false
+	}
+	query := reference.Query()
+	if query.Get("type") != "download" {
+		return false
+	}
+	if strings.HasPrefix(reference.Path, "/api/v1/files/") {
+		return len(reference.Path) > len("/api/v1/files/")
+	}
+	if reference.Path == "/api/v1/files" {
+		return strings.TrimSpace(query.Get("path")) != ""
+	}
+	return false
+}
+
 // The Go bridge owns authentication and streams to private app storage. Only
 // the staged file path crosses into the WebView for the Android save picker.
 func (b *RemoteBridge) DownloadFileWithID(requestID, endpoint, requestPath, token, name string) (StagedDownload, error) {
@@ -26,7 +43,7 @@ func (b *RemoteBridge) DownloadFileWithID(requestID, endpoint, requestPath, toke
 		return StagedDownload{}, errors.New("download request ID is required")
 	}
 	reference, err := url.Parse(requestPath)
-	if err != nil || !strings.HasPrefix(reference.Path, "/api/v1/files/") || reference.Query().Get("type") != "download" {
+	if err != nil || !isValidDownloadReference(reference) {
 		return StagedDownload{}, errors.New("invalid file download path")
 	}
 	target, err := remoteAPIURL(endpoint, requestPath)

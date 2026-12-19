@@ -89,6 +89,55 @@ type ProjectTrustView struct {
 	Trusted       bool `json:"trusted"`
 }
 
+type SkillSourceView struct {
+	Source string `json:"source"`
+	Scope  string `json:"scope"`
+}
+
+type SkillInstallView struct {
+	Package            string                            `json:"package"`
+	Scope              coreapplication.SkillInstallScope `json:"scope"`
+	Source             string                            `json:"source"`
+	SourceType         string                            `json:"sourceType,omitempty"`
+	SkillsShURL        string                            `json:"skillsShUrl,omitempty"`
+	SkillPath          string                            `json:"skillPath,omitempty"`
+	Ref                string                            `json:"ref,omitempty"`
+	VersionHash        string                            `json:"versionHash,omitempty"`
+	CanCheckForUpdates bool                              `json:"canCheckForUpdates"`
+}
+
+type SkillView struct {
+	Name                   string            `json:"name"`
+	Description            string            `json:"description"`
+	FilePath               string            `json:"filePath"`
+	BaseDir                string            `json:"baseDir"`
+	DisableModelInvocation bool              `json:"disableModelInvocation"`
+	SourceInfo             SkillSourceView   `json:"sourceInfo"`
+	Install                *SkillInstallView `json:"install,omitempty"`
+}
+
+type ResourceCollisionView struct {
+	ResourceType string `json:"resourceType"`
+	Name         string `json:"name"`
+	WinnerPath   string `json:"winnerPath"`
+	LoserPath    string `json:"loserPath"`
+	WinnerSource string `json:"winnerSource"`
+	LoserSource  string `json:"loserSource"`
+}
+
+type ResourceDiagnosticView struct {
+	Type      string                 `json:"type"`
+	Message   string                 `json:"message"`
+	Path      string                 `json:"path,omitempty"`
+	Collision *ResourceCollisionView `json:"collision,omitempty"`
+}
+
+type SkillsView struct {
+	Skills                 []SkillView              `json:"skills"`
+	Diagnostics            []ResourceDiagnosticView `json:"diagnostics"`
+	ProjectResourcesLoaded bool                     `json:"projectResourcesLoaded"`
+}
+
 type encodedUploadFile struct {
 	Name string `json:"name"`
 	Data string `json:"data"`
@@ -428,11 +477,7 @@ func (b *GUIBridge) WriteDraftText(key string, input surfacewire.DraftTextUpdate
 	return surfacewire.WriteDraftText(b.context(), api, key, input)
 }
 
-func (b *GUIBridge) BrowseDirectories(path string) (surfacewire.DirectoryView, error) {
-	return b.BrowseDirectoriesInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) BrowseDirectoriesInEnv(envID, path string) (surfacewire.DirectoryView, error) {
+func (b *GUIBridge) BrowseDirectories(envID, path string) (surfacewire.DirectoryView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.DirectoryView{}, err
@@ -440,11 +485,7 @@ func (b *GUIBridge) BrowseDirectoriesInEnv(envID, path string) (surfacewire.Dire
 	return surfacewire.BrowseDirectoriesInEnv(b.context(), api, envID, path)
 }
 
-func (b *GUIBridge) ListFiles(path string) (surfacewire.FileList, error) {
-	return b.ListFilesInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) ListFilesInEnv(envID, path string) (surfacewire.FileList, error) {
+func (b *GUIBridge) ListFiles(envID, path string) (surfacewire.FileList, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.FileList{}, err
@@ -452,11 +493,7 @@ func (b *GUIBridge) ListFilesInEnv(envID, path string) (surfacewire.FileList, er
 	return surfacewire.ListFilesInEnv(b.context(), api, envID, path)
 }
 
-func (b *GUIBridge) PreviewFile(path string) (surfacewire.FilePreview, error) {
-	return b.PreviewFileInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) PreviewFileInEnv(envID, path string) (surfacewire.FilePreview, error) {
+func (b *GUIBridge) PreviewFile(envID, path string) (surfacewire.FilePreview, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.FilePreview{}, err
@@ -464,35 +501,23 @@ func (b *GUIBridge) PreviewFileInEnv(envID, path string) (surfacewire.FilePrevie
 	return surfacewire.PreviewFileInEnv(b.context(), api, envID, path)
 }
 
-func (b *GUIBridge) DeleteFile(path string) error {
-	return b.DeleteFileInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) DeleteFileInEnv(envID, path string) error {
+func (b *GUIBridge) DeleteFile(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	return api.DeleteFileInEnv(b.context(), envID, path)
+	return api.DeleteFile(b.context(), envID, path)
 }
 
-func (b *GUIBridge) InspectUploadTargets(directory string, fileNames []string) (coreapplication.UploadTargetInspection, error) {
-	return b.InspectUploadTargetsInEnv(env.LocalID, directory, fileNames)
-}
-
-func (b *GUIBridge) InspectUploadTargetsInEnv(envID, directory string, fileNames []string) (coreapplication.UploadTargetInspection, error) {
+func (b *GUIBridge) InspectUploadTargets(envID, directory string, fileNames []string) (coreapplication.UploadTargetInspection, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return coreapplication.UploadTargetInspection{}, err
 	}
-	return api.InspectUploadTargetsInEnv(b.context(), envID, directory, fileNames)
+	return api.InspectUploadTargets(b.context(), envID, directory, fileNames)
 }
 
-func (b *GUIBridge) UploadFiles(directory, filesJSON, strategy string) (UploadResponse, error) {
-	return b.SaveUploadsInEnv(env.LocalID, directory, filesJSON, strategy)
-}
-
-func (b *GUIBridge) SaveUploadsInEnv(envID, directory, filesJSON, strategy string) (UploadResponse, error) {
+func (b *GUIBridge) UploadFiles(envID, directory, filesJSON, strategy string) (UploadResponse, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return UploadResponse{}, err
@@ -501,7 +526,7 @@ func (b *GUIBridge) SaveUploadsInEnv(envID, directory, filesJSON, strategy strin
 	if err != nil {
 		return UploadResponse{}, err
 	}
-	result, err := api.SaveUploadsInEnv(
+	result, err := api.SaveUploads(
 		b.context(), envID, directory, files, coreapplication.UploadConflictStrategy(strategy),
 	)
 	response := UploadResponse{
@@ -515,16 +540,12 @@ func (b *GUIBridge) SaveUploadsInEnv(envID, directory, filesJSON, strategy strin
 	return response, err
 }
 
-func (b *GUIBridge) QueryFileIndex(cwd, query string) (FileIndexView, error) {
-	return b.QueryFileIndexInEnv(env.LocalID, cwd, query)
-}
-
-func (b *GUIBridge) QueryFileIndexInEnv(envID, cwd, query string) (FileIndexView, error) {
+func (b *GUIBridge) QueryFileIndex(envID, cwd, query string) (FileIndexView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return FileIndexView{}, err
 	}
-	result, err := api.QueryFileIndexInEnv(b.context(), envID, cwd, query)
+	result, err := api.QueryFileIndex(b.context(), envID, cwd, query)
 	if err != nil {
 		return FileIndexView{}, err
 	}
@@ -536,40 +557,28 @@ func (b *GUIBridge) QueryFileIndexInEnv(envID, cwd, query string) (FileIndexView
 	}, nil
 }
 
-func (b *GUIBridge) GetGitStatus(cwd string) (coreapplication.GitStatus, error) {
-	return b.GetGitStatusInEnv(env.LocalID, cwd)
-}
-
-func (b *GUIBridge) GetGitStatusInEnv(envID, cwd string) (coreapplication.GitStatus, error) {
+func (b *GUIBridge) GetGitStatus(envID, cwd string) (coreapplication.GitStatus, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return coreapplication.GitStatus{}, err
 	}
-	return api.GetGitStatusInEnv(b.context(), envID, cwd)
+	return api.GetGitStatus(b.context(), envID, cwd)
 }
 
-func (b *GUIBridge) GetGitFileDiff(cwd, filePath string) (coreapplication.GitFileDiff, error) {
-	return b.GetGitFileDiffInEnv(env.LocalID, cwd, filePath)
-}
-
-func (b *GUIBridge) GetGitFileDiffInEnv(envID, cwd, filePath string) (coreapplication.GitFileDiff, error) {
+func (b *GUIBridge) GetGitFileDiff(envID, cwd, filePath string) (coreapplication.GitFileDiff, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return coreapplication.GitFileDiff{}, err
 	}
-	return api.GetGitFileDiffInEnv(b.context(), envID, cwd, filePath)
+	return api.GetGitFileDiff(b.context(), envID, cwd, filePath)
 }
 
-func (b *GUIBridge) ListWorktrees(cwd string) (WorktreeListView, error) {
-	return b.ListWorktreesInEnv(env.LocalID, cwd)
-}
-
-func (b *GUIBridge) ListWorktreesInEnv(envID, cwd string) (WorktreeListView, error) {
+func (b *GUIBridge) ListWorktrees(envID, cwd string) (WorktreeListView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return WorktreeListView{}, err
 	}
-	result, err := api.ListWorktreesInEnv(b.context(), envID, cwd)
+	result, err := api.ListWorktrees(b.context(), envID, cwd)
 	if err != nil {
 		return WorktreeListView{}, err
 	}
@@ -581,39 +590,27 @@ func (b *GUIBridge) ListWorktreesInEnv(envID, cwd string) (WorktreeListView, err
 	}, nil
 }
 
-func (b *GUIBridge) AddWorktree(cwd, branch string) (WorktreeCreatedView, error) {
-	return b.AddWorktreeInEnv(env.LocalID, cwd, branch)
-}
-
-func (b *GUIBridge) AddWorktreeInEnv(envID, cwd, branch string) (WorktreeCreatedView, error) {
+func (b *GUIBridge) AddWorktree(envID, cwd, branch string) (WorktreeCreatedView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return WorktreeCreatedView{}, err
 	}
-	result, err := api.AddWorktreeInEnv(b.context(), envID, cwd, branch)
+	result, err := api.AddWorktree(b.context(), envID, cwd, branch)
 	if err != nil {
 		return WorktreeCreatedView{}, err
 	}
 	return WorktreeCreatedView{Path: result.Path, Branch: result.Branch}, nil
 }
 
-func (b *GUIBridge) RemoveWorktree(cwd, path string, force bool) error {
-	return b.RemoveWorktreeInEnv(env.LocalID, cwd, path, force)
-}
-
-func (b *GUIBridge) RemoveWorktreeInEnv(envID, cwd, path string, force bool) error {
+func (b *GUIBridge) RemoveWorktree(envID, cwd, path string, force bool) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	return api.RemoveWorktreeInEnv(b.context(), envID, cwd, path, force)
+	return api.RemoveWorktree(b.context(), envID, cwd, path, force)
 }
 
-func (b *GUIBridge) AddProject(path string) (surfacewire.ProjectInfo, error) {
-	return b.AddProjectInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) AddProjectInEnv(envID, path string) (surfacewire.ProjectInfo, error) {
+func (b *GUIBridge) AddProject(envID, path string) (surfacewire.ProjectInfo, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.ProjectInfo{}, err
@@ -621,52 +618,133 @@ func (b *GUIBridge) AddProjectInEnv(envID, path string) (surfacewire.ProjectInfo
 	return surfacewire.AddProjectInEnv(b.context(), api, envID, path)
 }
 
-func (b *GUIBridge) ProjectTrust(cwd string) (ProjectTrustView, error) {
-	return b.ProjectTrustInEnv(env.LocalID, cwd)
-}
-
-func (b *GUIBridge) ProjectTrustInEnv(envID, cwd string) (ProjectTrustView, error) {
+func (b *GUIBridge) ProjectTrust(envID, cwd string) (ProjectTrustView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return ProjectTrustView{}, err
 	}
-	target := strings.TrimSpace(cwd)
-	if env.NormalizeID(envID) == env.LocalID {
-		resolved, normErr := surfacewire.NormalizeUserCWD(target)
-		if normErr != nil {
-			return ProjectTrustView{}, normErr
-		}
-		target = resolved
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return ProjectTrustView{}, err
 	}
-	status, err := api.ProjectTrustInEnv(b.context(), envID, target)
+	status, err := api.ProjectTrust(b.context(), envID, target)
 	if err != nil {
 		return ProjectTrustView{}, err
 	}
 	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
 }
 
-func (b *GUIBridge) TrustProject(cwd string) (ProjectTrustView, error) {
-	return b.TrustProjectInEnv(env.LocalID, cwd)
-}
-
-func (b *GUIBridge) TrustProjectInEnv(envID, cwd string) (ProjectTrustView, error) {
+func (b *GUIBridge) TrustProject(envID, cwd string) (ProjectTrustView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return ProjectTrustView{}, err
 	}
-	target := strings.TrimSpace(cwd)
-	if env.NormalizeID(envID) == env.LocalID {
-		resolved, normErr := surfacewire.NormalizeUserCWD(target)
-		if normErr != nil {
-			return ProjectTrustView{}, normErr
-		}
-		target = resolved
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return ProjectTrustView{}, err
 	}
-	status, err := api.TrustProjectInEnv(b.context(), envID, target)
+	status, err := api.TrustProject(b.context(), envID, target)
 	if err != nil {
 		return ProjectTrustView{}, err
 	}
 	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
+}
+
+func (b *GUIBridge) ListSkills(envID, cwd string) (SkillsView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return SkillsView{}, err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return SkillsView{}, err
+	}
+	snapshot, err := api.ListSkills(b.context(), envID, target)
+	if err != nil {
+		return SkillsView{}, err
+	}
+	return skillsViewFromApplication(snapshot), nil
+}
+
+func (b *GUIBridge) SetSkillModelInvocation(envID, cwd, filePath string, disabled bool) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(filePath) == "" {
+		return errors.New("filePath is required")
+	}
+	return api.SetSkillModelInvocation(b.context(), envID, target, filePath, disabled)
+}
+
+func normalizeEnvCWD(envID, cwd string) (string, error) {
+	target := strings.TrimSpace(cwd)
+	if env.NormalizeID(envID) == env.LocalID {
+		return surfacewire.NormalizeUserCWD(target)
+	}
+	if target == "" {
+		return "", errors.New("cwd is required")
+	}
+	return target, nil
+}
+
+func skillsViewFromApplication(snapshot coreapplication.SkillsSnapshot) SkillsView {
+	skills := make([]SkillView, 0, len(snapshot.Skills))
+	for _, skill := range snapshot.Skills {
+		item := SkillView{
+			Name:                   skill.Name,
+			Description:            skill.Description,
+			FilePath:               skill.FilePath,
+			BaseDir:                skill.BaseDir,
+			DisableModelInvocation: skill.DisableModelInvocation,
+			SourceInfo: SkillSourceView{
+				Source: skill.SourceInfo.Source,
+				Scope:  skill.SourceInfo.Scope,
+			},
+		}
+		if skill.Install != nil {
+			item.Install = &SkillInstallView{
+				Package:            skill.Install.Package,
+				Scope:              skill.Install.Scope,
+				Source:             skill.Install.Source,
+				SourceType:         skill.Install.SourceType,
+				SkillsShURL:        skill.Install.SkillsShURL,
+				SkillPath:          skill.Install.SkillPath,
+				Ref:                skill.Install.Ref,
+				VersionHash:        skill.Install.VersionHash,
+				CanCheckForUpdates: skill.Install.CanCheckForUpdates,
+			}
+		}
+		skills = append(skills, item)
+	}
+	diagnostics := make([]ResourceDiagnosticView, 0, len(snapshot.Diagnostics))
+	for _, diagnostic := range snapshot.Diagnostics {
+		item := ResourceDiagnosticView{
+			Type:    diagnostic.Type,
+			Message: diagnostic.Message,
+			Path:    diagnostic.Path,
+		}
+		if diagnostic.Collision != nil {
+			item.Collision = &ResourceCollisionView{
+				ResourceType: diagnostic.Collision.ResourceType,
+				Name:         diagnostic.Collision.Name,
+				WinnerPath:   diagnostic.Collision.WinnerPath,
+				LoserPath:    diagnostic.Collision.LoserPath,
+				WinnerSource: diagnostic.Collision.WinnerSource,
+				LoserSource:  diagnostic.Collision.LoserSource,
+			}
+		}
+		diagnostics = append(diagnostics, item)
+	}
+	return SkillsView{
+		Skills:                 skills,
+		Diagnostics:            diagnostics,
+		ProjectResourcesLoaded: snapshot.ProjectResourcesLoaded,
+	}
 }
 
 func decodeUploadFiles(payload string) ([]coreapplication.UploadFile, error) {
@@ -695,11 +773,7 @@ func decodeUploadFiles(payload string) ([]coreapplication.UploadFile, error) {
 	return files, nil
 }
 
-func (b *GUIBridge) RemoveProject(path string) error {
-	return b.RemoveProjectInEnv(env.LocalID, path)
-}
-
-func (b *GUIBridge) RemoveProjectInEnv(envID, path string) error {
+func (b *GUIBridge) RemoveProject(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err

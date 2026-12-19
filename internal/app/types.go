@@ -74,19 +74,22 @@ type Dependencies struct {
 }
 
 type runtimeDependencies struct {
-	workingDir         string
-	hostWorkingDir     string
-	environmentID      string
-	pathStyle          env.PathStyle
-	envManager         *env.Manager
-	agentDir           string
-	defaultSessionPath SessionPathFactory
-	sessionID          string
-	sessionNow         session.Clock
-	sessionCreateTime  time.Time
-	newSessionEntryID  session.IDGenerator
-	expandPrompt       func(string) string
-	factory            agentruntime.Factory
+	workingDir            string
+	hostWorkingDir        string
+	environmentID         string
+	explicitEnvironmentID string
+	explicitWorkingDir    string
+	pathStyle             env.PathStyle
+	envManager            *env.Manager
+	closeOwned            func() error
+	agentDir              string
+	defaultSessionPath    SessionPathFactory
+	sessionID             string
+	sessionNow            session.Clock
+	sessionCreateTime     time.Time
+	newSessionEntryID     session.IDGenerator
+	expandPrompt          func(string) string
+	factory               agentruntime.Factory
 }
 
 func cloneStringMap(values map[string]string) map[string]string {

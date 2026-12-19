@@ -3,13 +3,16 @@ package resource
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -444,24 +447,28 @@ func TestRemoteServiceDiscoversProjectAssetsSkillsAndExpandsViaDriver(t *testing
 		t.Fatalf("ExpandSkillCommand(nil driver) unexpectedly expanded remote skill: %q", unchanged)
 	}
 
-	// Remote system prompt must NOT instruct "$PI_EXECUTABLE" or expose Core local
-	// docs or Core global skill paths for remote read.
+	// Remote system prompt must NOT instruct "$PI_EXECUTABLE", expose Core local
+	// docs paths, or duplicate pi-go control tool instructions in Guidelines:.
 	if strings.Contains(snap.SystemPrompt, "PI_EXECUTABLE") ||
 		strings.Contains(snap.SystemPrompt, "Documentation root:") ||
 		strings.Contains(snap.SystemPrompt, filepath.Join(root, "docs")) ||
-		strings.Contains(snap.SystemPrompt, filepath.Join(agentDir, "skills")) {
-		t.Fatalf("remote system prompt leaked Core local instructions/paths:\n%s", snap.SystemPrompt)
+		strings.Contains(snap.SystemPrompt, "Use the pi-go control tool") ||
+		strings.Contains(snap.SystemPrompt, `["skill", ...]`) ||
+		strings.Contains(snap.SystemPrompt, "<env>") {
+		t.Fatalf("remote system prompt leaked obsolete local docs or redundant control-tool wording:\n%s", snap.SystemPrompt)
 	}
-	if !strings.Contains(snap.SystemPrompt, `["--help"]`) ||
-		!strings.Contains(snap.SystemPrompt, `["session", ...]`) ||
-		!strings.Contains(snap.SystemPrompt, `["env", ...]`) ||
-		!strings.Contains(snap.SystemPrompt, `["docs", ...]`) ||
-		!strings.Contains(snap.SystemPrompt, `["skill", ...]`) {
-		t.Fatalf("remote system prompt missing pi control tool progressive disclosure:\n%s", snap.SystemPrompt)
-	}
-	// Remote workspace skill keeps its remote path, while Core global skill omits Core host <location>.
-	if !strings.Contains(snap.SystemPrompt, "/workspace/app/.pi-go/skills/shared/SKILL.md") {
-		t.Fatalf("remote workspace skill location missing from prompt:\n%s", snap.SystemPrompt)
+	// Skills are orthogonal to execution environments: <available_skills> keeps
+	// the original instruction and emits <location> for both remote workspace
+	// skills and Core global skills.
+	coreGlobalSkillPath := filepath.Join(agentDir, "skills", "global-only", "SKILL.md")
+	for _, want := range []string{
+		"Use the read tool to load a skill's file when the task matches its description.",
+		"<location>/workspace/app/.pi-go/skills/shared/SKILL.md</location>",
+		"<location>" + coreGlobalSkillPath + "</location>",
+	} {
+		if !strings.Contains(snap.SystemPrompt, want) {
+			t.Fatalf("remote system prompt missing %q:\n%s", want, snap.SystemPrompt)
+		}
 	}
 }
 
@@ -528,19 +535,35 @@ func TestSystemPromptProgressiveDisclosureControlToolToggle(t *testing.T) {
 		t.Fatalf("local prompt broke existing bash/docs/skill guidance:\n%s", localPrompt)
 	}
 
-	// With HasControlTool: true on local, suppresses "$PI_EXECUTABLE", local doc paths,
-	// and Core AgentDir skill <location>, pointing to pi control tool instead.
+	// With HasControlTool: true on local, suppresses "$PI_EXECUTABLE" and local doc paths,
+	// does NOT duplicate pi-go tool guidance in Guidelines:, and preserves the clean
+	// <available_skills> block including Core skill <location>.
 	ctrlOpts := baseOpts
 	ctrlOpts.HasControlTool = true
 	ctrlPrompt := BuildSystemPrompt(ctrlOpts)
 	if strings.Contains(ctrlPrompt, "PI_EXECUTABLE") ||
 		strings.Contains(ctrlPrompt, "Documentation root:") ||
 		strings.Contains(ctrlPrompt, "docs/context-management.md") ||
-		strings.Contains(ctrlPrompt, coreSkillPath) {
-		t.Fatalf("control-tool prompt leaked local bash/docs/core-skill paths:\n%s", ctrlPrompt)
+		strings.Contains(ctrlPrompt, "Use the pi-go control tool") ||
+		strings.Contains(ctrlPrompt, `["--help"]`) ||
+		strings.Contains(ctrlPrompt, `["skill", ...]`) {
+		t.Fatalf("control-tool prompt leaked obsolete local bash/docs or duplicate Guidelines: wording:\n%s", ctrlPrompt)
 	}
-	if !strings.Contains(ctrlPrompt, "Use the pi-go control tool") || !strings.Contains(ctrlPrompt, `["--help"]`) || !strings.Contains(ctrlPrompt, `["docs", ...]`) {
-		t.Fatalf("control-tool prompt missing pi guidance:\n%s", ctrlPrompt)
+	for _, want := range []string{
+		"Use the read tool to load a skill's file when the task matches its description.",
+		"<location>" + coreSkillPath + "</location>",
+	} {
+		if !strings.Contains(ctrlPrompt, want) {
+			t.Fatalf("control-tool prompt missing %q:\n%s", want, ctrlPrompt)
+		}
+	}
+
+	// Without the read tool selected, <available_skills> is omitted even when HasControlTool is true.
+	noReadOpts := ctrlOpts
+	noReadOpts.SelectedTools = []string{"bash", "pi-go"}
+	noReadPrompt := BuildSystemPrompt(noReadOpts)
+	if strings.Contains(noReadPrompt, "<available_skills>") {
+		t.Fatalf("prompt without read tool unexpectedly included <available_skills>:\n%s", noReadPrompt)
 	}
 }
 
@@ -634,5 +657,519 @@ func TestHasTrustRequiringProjectResourcesForEnvFailClosed(t *testing.T) {
 				t.Fatalf("ancestor Stat %s error bypassed trust (returned false, want true)", errCase.name)
 			}
 		})
+	}
+}
+
+func TestEnvResolverPrecedenceFreshDriverAndFaultIsolation(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	homeDir := filepath.Join(root, "home")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Static fallback driver should NOT be used when EnvResolver is provided.
+	staleDrv := newFakeRemoteDriver("ssh-stale", env.PathStylePOSIX, "/home/stale")
+	staleDrv.fio.putFile("/work/app/AGENTS.md", "stale instruction")
+
+	drvV1 := newFakeRemoteDriver("ssh-dyn", env.PathStylePOSIX, "/home/dyn")
+	drvV1.fio.putFile("/work/app/AGENTS.md", "v1 instruction")
+	drvV1.fio.putFile("/work/app/.pi-go/APPEND_SYSTEM.md", "v1 appendix")
+	drvV1.fio.putFile("/work/app/.pi-go/skills/dyn/SKILL.md", "---\nname: dyn\ndescription: dynamic skill\n---\nv1 skill body")
+
+	drvV2 := newFakeRemoteDriver("ssh-dyn", env.PathStylePOSIX, "/home/dyn")
+	drvV2.fio.putFile("/work/app/AGENTS.md", "v2 instruction")
+	drvV2.fio.putFile("/work/app/.pi-go/APPEND_SYSTEM.md", "v2 appendix")
+	drvV2.fio.putFile("/work/app/.pi-go/skills/dyn/SKILL.md", "---\nname: dyn\ndescription: dynamic skill\n---\nv2 skill body")
+
+	var mu sync.Mutex
+	var currentDrv env.Driver = drvV1
+	var currentErr error
+	var resolverCalls atomic.Int32
+
+	svc, err := New(Config{
+		CWD:      "/work/app",
+		AgentDir: agentDir,
+		HomeDir:  homeDir,
+		Env:      staleDrv,
+		EnvResolver: func(context.Context) (env.Driver, error) {
+			resolverCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return currentDrv, currentErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Trust().SetForEnv(ctx, "ssh-dyn", env.PathStylePOSIX, "/work/app", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial reload acquires drvV1 via EnvResolver (taking precedence over staleDrv).
+	if err := svc.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Instructions) != 1 || snap.Instructions[0].Content != "v1 instruction" {
+		t.Fatalf("v1 instructions = %#v", snap.Instructions)
+	}
+	if len(snap.AppendSystem) != 1 || snap.AppendSystem[0] != "v1 appendix" {
+		t.Fatalf("v1 appendix = %#v", snap.AppendSystem)
+	}
+	if strings.Contains(snap.SystemPrompt, "stale instruction") {
+		t.Fatalf("static Env leaked despite EnvResolver")
+	}
+
+	// 2. Normal prompt text does NOT unnecessarily invoke EnvResolver.
+	callsBeforePlain := resolverCalls.Load()
+	if got, err := svc.ExpandInputWithContext(ctx, "ordinary text"); err != nil || got != "ordinary text" {
+		t.Fatalf("ordinary expand = (%q, %v)", got, err)
+	}
+	if resolverCalls.Load() != callsBeforePlain {
+		t.Fatalf("ordinary input invoked EnvResolver unnecessarily")
+	}
+
+	// 3. Swap resolver to reconnected drvV2: remote /skill:dyn expansion acquires drvV2 immediately!
+	mu.Lock()
+	currentDrv = drvV2
+	mu.Unlock()
+
+	expanded, err := svc.ExpandInputWithContext(ctx, "/skill:dyn")
+	if err != nil || !strings.Contains(expanded, "v2 skill body") {
+		t.Fatalf("reconnected remote skill expand = (%q, %v)", expanded, err)
+	}
+	if err := svc.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap2.Instructions) != 1 || snap2.Instructions[0].Content != "v2 instruction" {
+		t.Fatalf("v2 instructions = %#v", snap2.Instructions)
+	}
+
+	// 4. Resolver failure leaves last healthy snapshot intact and leaves remote /skill: unchanged.
+	mu.Lock()
+	currentDrv = nil
+	currentErr = env.ErrOffline
+	mu.Unlock()
+
+	if err := svc.Reload(ctx); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("offline Reload() = %v, want env.ErrOffline", err)
+	}
+	snapAfterErr, err := svc.Snapshot()
+	if err != nil || len(snapAfterErr.Instructions) != 1 || snapAfterErr.Instructions[0].Content != "v2 instruction" {
+		t.Fatalf("failed reload corrupted healthy snapshot: %#v, %v", snapAfterErr, err)
+	}
+	if unchanged, err := svc.ExpandInputWithContext(ctx, "/skill:dyn"); err != nil || unchanged != "/skill:dyn" {
+		t.Fatalf("offline skill expand = (%q, %v), want unchanged", unchanged, err)
+	}
+
+	// 5. EnvResolver-only remote Windows service (Env == nil, EnvironmentID == "", PathStyle == ""):
+	// BuildSystemPromptForTools retains resolved Windows PathStyle & remote env without calling resolver.
+	winDrv := newFakeRemoteDriver("win-res", env.PathStyleWindows, `C:\Users\dev`)
+	winDrv.fio.putFile(`C:\Projects\App\AGENTS.md`, "win resolver rule")
+	winSvc, err := New(Config{
+		CWD:       `C:\Projects\App\`,
+		AgentDir:  agentDir,
+		HomeDir:   homeDir,
+		PathStyle: env.PathStyleWindows,
+		EnvResolver: func(context.Context) (env.Driver, error) {
+			return winDrv, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := winSvc.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, opts, err := winSvc.BuildSystemPromptForTools([]string{"read", "bash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.EnvironmentID != "win-res" || opts.PathStyle != env.PathStyleWindows {
+		t.Fatalf("BuildSystemPromptForTools resolved env = (%q, %q)", opts.EnvironmentID, opts.PathStyle)
+	}
+	if !strings.Contains(rebuilt, `Current working directory: C:\Projects\App`) {
+		t.Fatalf("rebuilt Windows prompt munged CWD:\n%s", rebuilt)
+	}
+}
+
+func TestUnifiedLocalDriverFileIODiscoveryParity(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	homeDir := filepath.Join(root, "home")
+	project := filepath.Join(root, "repo", "sub")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agentDir, "AGENTS.md"), "core rule")
+	write(t, filepath.Join(root, "repo", "AGENTS.md"), "repo rule")
+	write(t, filepath.Join(project, "AGENTS.md"), "sub rule")
+	write(t, filepath.Join(project, ".pi-go", "APPEND_SYSTEM.md"), "local appendix")
+	write(t, filepath.Join(project, ".pi-go", "prompts", "ship.md"), "---\ndescription: ship\n---\nship $1")
+	write(t, filepath.Join(project, ".pi-go", "skills", "local-sk", "SKILL.md"), "---\nname: local-sk\ndescription: local skill\n---\nbody")
+	write(t, filepath.Join(root, "repo", ".agents", "skills", "anc-sk", "SKILL.md"), "---\nname: anc-sk\ndescription: ancestor skill\n---\nanc")
+
+	localDrv := env.NewLocalDriver(env.Config{ID: env.LocalID, Driver: env.DriverLocal})
+	if !HasTrustRequiringProjectResources(project) || !HasTrustRequiringProjectResourcesForEnv(ctx, localDrv, project) {
+		t.Fatal("expected local project with .pi-go/APPEND_SYSTEM.md to require trust")
+	}
+
+	svcNilEnv, err := New(Config{CWD: project, AgentDir: agentDir, HomeDir: homeDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcLocalDrv, err := New(Config{CWD: project, AgentDir: agentDir, HomeDir: homeDir, Env: localDrv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svcNilEnv.Trust().Set(ctx, project, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := svcNilEnv.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svcLocalDrv.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapA, err := svcNilEnv.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapB, err := svcLocalDrv.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(snapA, snapB) {
+		t.Fatalf("Env:nil vs LocalDriver snapshot mismatch:\nA=%#v\nB=%#v", snapA, snapB)
+	}
+}
+
+func TestDiscoverCoreSkillsExtraPathsFrontmatterAndDisableModelInvocation(t *testing.T) {
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	homeDir := filepath.Join(root, "home")
+	extraDir := filepath.Join(root, "extra-skills")
+	relExtra := "rel-skills"
+
+	// Core agentDir skills: folded YAML description, disabled-model-invocation, invalid non-bool, ignored dir, collision winner.
+	write(t, filepath.Join(agentDir, "skills", ".gitignore"), "ignored-dir/\n")
+	write(t, filepath.Join(agentDir, "skills", "folded", "SKILL.md"), "---\nname: folded\ndescription: >\n  multiline folded\n  description\n---\nbody")
+	write(t, filepath.Join(agentDir, "skills", "hidden", "SKILL.md"), "---\nname: hidden\ndescription: user only\ndisable-model-invocation: true\n---\nbody")
+	write(t, filepath.Join(agentDir, "skills", "bad-bool", "SKILL.md"), "---\nname: bad-bool\ndescription: bad\ndisable-model-invocation: 'true'\n---\nbody")
+	write(t, filepath.Join(agentDir, "skills", "no-desc", "SKILL.md"), "---\nname: no-desc\n---\nbody")
+	write(t, filepath.Join(agentDir, "skills", "ignored-dir", "SKILL.md"), "---\nname: ignored-dir\ndescription: should be skipped\n---\nbody")
+	write(t, filepath.Join(agentDir, "skills", "dup", "SKILL.md"), "---\nname: dup\ndescription: agent winner\n---\nbody")
+
+	// Home ~/.agents/skills
+	write(t, filepath.Join(homeDir, ".agents", "skills", "home-sk", "SKILL.md"), "---\nname: home-sk\ndescription: from home\n---\nbody")
+
+	// Extra paths (settings.skills): directory, relative path, collision loser, missing path.
+	write(t, filepath.Join(extraDir, "from-extra", "SKILL.md"), "---\nname: from-extra\ndescription: from extra settings\n---\nbody")
+	write(t, filepath.Join(extraDir, "dup", "SKILL.md"), "---\nname: dup\ndescription: extra loser\n---\nbody")
+	write(t, filepath.Join(agentDir, relExtra, "rel-sk", "SKILL.md"), "---\nname: rel-sk\ndescription: relative extra\n---\nbody")
+
+	missingPath := filepath.Join(root, "does-not-exist")
+	skills, diagnostics := DiscoverCoreSkillsWithOptions(context.Background(), CoreSkillOptions{
+		AgentDir:   agentDir,
+		HomeDir:    homeDir,
+		ExtraPaths: []string{extraDir, relExtra, missingPath},
+	})
+
+	byName := map[string]Skill{}
+	for _, sk := range skills {
+		byName[sk.Name] = sk
+	}
+	if len(byName) != 6 {
+		t.Fatalf("DiscoverCoreSkillsWithOptions skills = %#v (diagnostics=%#v)", skills, diagnostics)
+	}
+	if sk := byName["folded"]; sk.Description != "multiline folded description" || sk.DisableModelInvocation {
+		t.Fatalf("folded skill = %#v", sk)
+	}
+	if sk := byName["hidden"]; !sk.DisableModelInvocation || sk.Description != "user only" {
+		t.Fatalf("hidden skill = %#v", sk)
+	}
+	if sk := byName["dup"]; sk.Description != "agent winner" {
+		t.Fatalf("collision winner = %#v", sk)
+	}
+	if _, ok := byName["home-sk"]; !ok {
+		t.Fatalf("missing home-sk: %#v", byName)
+	}
+	if _, ok := byName["from-extra"]; !ok {
+		t.Fatalf("missing from-extra: %#v", byName)
+	}
+	if _, ok := byName["rel-sk"]; !ok {
+		t.Fatalf("missing rel-sk: %#v", byName)
+	}
+	for _, skipped := range []string{"bad-bool", "no-desc", "ignored-dir"} {
+		if _, found := byName[skipped]; found {
+			t.Fatalf("invalid/ignored skill %q unexpectedly discovered", skipped)
+		}
+	}
+
+	// Verify collision & warnings were reported.
+	var sawCollision, sawMissing, sawBoolErr, sawDescErr bool
+	for _, d := range diagnostics {
+		switch {
+		case d.Kind == "collision" && d.Name == "dup":
+			sawCollision = true
+		case d.Kind == "warning" && strings.Contains(d.Message, "does not exist"):
+			sawMissing = true
+		case d.Kind == "warning" && strings.Contains(d.Message, "must be a boolean"):
+			sawBoolErr = true
+		case d.Kind == "warning" && strings.Contains(d.Message, "description is required"):
+			sawDescErr = true
+		}
+	}
+	if !sawCollision || !sawMissing || !sawBoolErr || !sawDescErr {
+		t.Fatalf("missing expected diagnostics: collision=%v missing=%v bool=%v desc=%v; all=%#v",
+			sawCollision, sawMissing, sawBoolErr, sawDescErr, diagnostics)
+	}
+
+	// Smoke-check the shorthand DiscoverCoreSkills(agentDir, extraPaths).
+	shortSkills, _ := DiscoverCoreSkills(agentDir, []string{extraDir})
+	foundExtra := false
+	for _, sk := range shortSkills {
+		if sk.Name == "from-extra" {
+			foundExtra = true
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("DiscoverCoreSkills shorthand missed extraPaths skill: %#v", shortSkills)
+	}
+}
+
+func TestLoadAppendSystemPromptForEnvRemoteAndLocal(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	localCWD := filepath.Join(root, "local-project")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localCWD, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agentDir, "APPEND_SYSTEM.md"), "core fallback append")
+
+	store, err := NewTrustStore(agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote POSIX driver.
+	posixDrv := newFakeRemoteDriver("ssh-acp", env.PathStylePOSIX, "/home/u")
+	posixDrv.fio.putFile("/remote/repo/.pi-go/APPEND_SYSTEM.md", "remote trusted append")
+
+	// Untrusted remote -> ignores remote file, falls back to Core agentDir APPEND_SYSTEM.md.
+	got, err := LoadAppendSystemPromptForEnv(ctx, posixDrv, "ssh-acp", "/remote/repo", agentDir, store)
+	if err != nil || got != "core fallback append" {
+		t.Fatalf("untrusted remote append = (%q, %v), want core fallback", got, err)
+	}
+
+	// Trust remote workspace -> loads remote APPEND_SYSTEM.md via FileIO.
+	if err := store.SetForEnv(ctx, "ssh-acp", env.PathStylePOSIX, "/remote/repo", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadAppendSystemPromptForEnv(ctx, posixDrv, "ssh-acp", "/remote/repo", agentDir, store)
+	if err != nil || got != "remote trusted append" {
+		t.Fatalf("trusted remote append = (%q, %v), want remote trusted append", got, err)
+	}
+	// Passing nil trustStore opens agentDir trust store automatically.
+	got, err = LoadAppendSystemPromptForEnv(ctx, posixDrv, "ssh-acp", "/remote/repo", agentDir, nil)
+	if err != nil || got != "remote trusted append" {
+		t.Fatalf("trusted remote append (nil store) = (%q, %v)", got, err)
+	}
+	// Trusted remote workspace without remote APPEND_SYSTEM.md falls back to Core agentDir.
+	if err := store.SetForEnv(ctx, "ssh-acp", env.PathStylePOSIX, "/remote/empty", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadAppendSystemPromptForEnv(ctx, posixDrv, "ssh-acp", "/remote/empty", agentDir, store)
+	if err != nil || got != "core fallback append" {
+		t.Fatalf("trusted remote fallback = (%q, %v)", got, err)
+	}
+
+	// Remote Windows driver with cross-OS path.
+	winDrv := newFakeRemoteDriver("win-acp", env.PathStyleWindows, `C:\Users\dev`)
+	winDrv.fio.putFile(`C:\Projects\App\.pi-go\APPEND_SYSTEM.md`, "windows remote append")
+	if err := store.SetForEnv(ctx, "win-acp", env.PathStyleWindows, `C:\Projects\App`, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadAppendSystemPromptForEnv(ctx, winDrv, "win-acp", `C:\Projects\App\`, agentDir, store)
+	if err != nil || got != "windows remote append" {
+		t.Fatalf("trusted windows remote append = (%q, %v)", got, err)
+	}
+
+	// Local nil driver matches LoadAppendSystemPrompt.
+	write(t, filepath.Join(localCWD, ".pi-go", "APPEND_SYSTEM.md"), "local trusted append")
+	if err := store.Set(ctx, localCWD, true); err != nil {
+		t.Fatal(err)
+	}
+	gotLocal, err := LoadAppendSystemPrompt(ctx, localCWD, agentDir)
+	if err != nil || gotLocal != "local trusted append" {
+		t.Fatalf("local LoadAppendSystemPrompt = (%q, %v)", gotLocal, err)
+	}
+}
+
+func TestBuildSystemPromptWindowsPathsAndOracleCompat(t *testing.T) {
+	// 1. Control-tool remote prompt: preserves Windows CWD and keeps clean <available_skills>
+	// with <location> for both Core and remote workspace skills.
+	winPrompt := BuildSystemPrompt(BuildSystemPromptOptions{
+		CWD:            `C:\Projects\App`,
+		EnvironmentID:  "win-worker",
+		PathStyle:      env.PathStyleWindows,
+		HasControlTool: true,
+		ContextFiles: []Instruction{
+			{Source: Source{Path: "/Users/dev/.pi-go/agent/AGENTS.md", Source: "local", Scope: ScopeUser}, Content: "core global rule"},
+			{Source: Source{Path: `C:\Projects\App\AGENTS.md`, Source: "win-worker", Scope: ScopeProject}, Content: "win project rule"},
+		},
+		Skills: []Skill{
+			{Source: Source{Path: "/Users/dev/.pi-go/agent/skills/core-sk/SKILL.md", Scope: ScopeUser}, Name: "core-sk", Description: "core desc"},
+			{Source: Source{Path: `C:\Projects\App\.pi-go\skills\win-sk\SKILL.md`, Scope: ScopeProject}, Name: "win-sk", Description: "win desc", EnvironmentID: "win-worker"},
+		},
+	})
+	for _, want := range []string{
+		`<project_instructions path="/Users/dev/.pi-go/agent/AGENTS.md">`,
+		`<project_instructions path="C:\Projects\App\AGENTS.md">`,
+		"Use the read tool to load a skill's file when the task matches its description.",
+		`<location>/Users/dev/.pi-go/agent/skills/core-sk/SKILL.md</location>`,
+		`<location>C:\Projects\App\.pi-go\skills\win-sk\SKILL.md</location>`,
+		`Current working directory: C:\Projects\App`,
+	} {
+		if !strings.Contains(winPrompt, want) {
+			t.Fatalf("control-tool Windows prompt missing %q:\n%s", want, winPrompt)
+		}
+	}
+	if strings.Contains(winPrompt, "C:/Projects/App") {
+		t.Fatalf("Windows CWD was munged to forward slashes:\n%s", winPrompt)
+	}
+	if strings.Contains(winPrompt, "Use the pi-go control tool") || strings.Contains(winPrompt, "<env>") {
+		t.Fatalf("control-tool prompt included redundant guidelines or <env> tag:\n%s", winPrompt)
+	}
+
+	// 2. Control-tool local with Windows drive path preserves backslashes and keeps <location> for all skills.
+	localWinCtrl := BuildSystemPrompt(BuildSystemPromptOptions{
+		CWD:            `D:\Work\Repo`,
+		HasControlTool: true,
+		ContextFiles: []Instruction{
+			{Source: Source{Path: `D:\Work\Repo\AGENTS.md`, Scope: ScopeProject}, Content: "local repo rule"},
+		},
+		Skills: []Skill{
+			{Source: Source{Path: "/Users/dev/.pi-go/agent/skills/core-only/SKILL.md", Scope: ScopeUser}, Name: "core-only", Description: "core desc"},
+			{Source: Source{Path: `D:\Work\Repo\.pi-go\skills\local-sk\SKILL.md`, Scope: ScopeProject}, Name: "local-sk", Description: "local desc"},
+		},
+	})
+	for _, want := range []string{
+		`Current working directory: D:\Work\Repo`,
+		`<project_instructions path="D:\Work\Repo\AGENTS.md">`,
+		`<location>/Users/dev/.pi-go/agent/skills/core-only/SKILL.md</location>`,
+		`<location>D:\Work\Repo\.pi-go\skills\local-sk\SKILL.md</location>`,
+	} {
+		if !strings.Contains(localWinCtrl, want) {
+			t.Fatalf("control-tool local prompt missing %q:\n%s", want, localWinCtrl)
+		}
+	}
+
+	// 3. Non-control-tool local prompt includes docs/environments.md and docs/context-management.md
+	// in the local documentation topic map and keeps legacy skill XML.
+	nonCtrlRoot := t.TempDir()
+	nonCtrlPrompt := BuildSystemPrompt(BuildSystemPromptOptions{
+		CWD:           "/work",
+		SelectedTools: []string{"read"},
+		ReadmePath:    filepath.Join(nonCtrlRoot, "README.md"),
+		DocsPath:      filepath.Join(nonCtrlRoot, "docs"),
+		Skills: []Skill{
+			{Source: Source{Path: "/work/.pi-go/skills/s/SKILL.md", Scope: ScopeProject}, Name: "s", Description: "desc"},
+		},
+	})
+	for _, want := range []string{"docs/environments.md", "docs/context-management.md", "<location>/work/.pi-go/skills/s/SKILL.md</location>"} {
+		if !strings.Contains(nonCtrlPrompt, want) {
+			t.Fatalf("non-control-tool prompt missing %q:\n%s", want, nonCtrlPrompt)
+		}
+	}
+
+	// 4. Upstream oracle parity (CustomPrompt != nil and useControlTool == false): exact legacy tags.
+	custom := "Oracle custom base"
+	oraclePrompt := BuildSystemPrompt(BuildSystemPromptOptions{
+		CustomPrompt: &custom,
+		CWD:          "/work",
+		ContextFiles: []Instruction{
+			{Source: Source{Path: "/work/AGENTS.md", Scope: ScopeProject}, Content: "rule"},
+		},
+		Skills: []Skill{
+			{Source: Source{Path: "/work/.pi-go/skills/s/SKILL.md", Scope: ScopeProject}, Name: "s", Description: "desc"},
+		},
+	})
+	if !strings.Contains(oraclePrompt, `<project_instructions path="/work/AGENTS.md">`) ||
+		strings.Contains(oraclePrompt, `scope="`) ||
+		strings.Contains(oraclePrompt, `<env>`) {
+		t.Fatalf("oracle custom prompt format changed:\n%s", oraclePrompt)
+	}
+}
+
+func TestBuildExternalSystemPromptRemoteWorkspace(t *testing.T) {
+	docRoot := t.TempDir()
+	localExt := BuildExternalSystemPrompt(BuildExternalSystemPromptOptions{
+		Backend:           "codex",
+		Executable:        "/usr/local/bin/pi-go",
+		SessionID:         "sess-local",
+		ReadmePath:        filepath.Join(docRoot, "README.md"),
+		DocsPath:          filepath.Join(docRoot, "docs"),
+		HasLiveEndpoint:   true,
+		IsRemoteWorkspace: false,
+	})
+	for _, want := range []string{
+		"Keep using your own native tools and workflows; native pi-go tool names and JSONL persistence do not apply to this session.",
+		"env list|info|test|exec|read|write|edit|ls|grep|find|cp",
+		"docs/environments.md",
+		"docs/context-management.md",
+	} {
+		if !strings.Contains(localExt, want) {
+			t.Fatalf("local external prompt missing %q:\n%s", want, localExt)
+		}
+	}
+
+	remoteExt := BuildExternalSystemPrompt(BuildExternalSystemPromptOptions{
+		Backend:            "codex",
+		Executable:         "/usr/local/bin/pi-go",
+		SessionID:          "sess-remote",
+		ReadmePath:         filepath.Join(docRoot, "README.md"),
+		DocsPath:           filepath.Join(docRoot, "docs"),
+		HasLiveEndpoint:    true,
+		IsRemoteWorkspace:  true,
+		AppendSystemPrompt: "Remote Target Workspace: ssh-alpha (/srv/app)",
+	})
+	if strings.Contains(remoteExt, "Keep using your own native tools and workflows") {
+		t.Fatalf("remote external prompt still contains contradictory native tools sentence:\n%s", remoteExt)
+	}
+	for _, want := range []string{
+		"Native pi-go tool names and JSONL persistence do not apply to this session.",
+		"Remote Target Workspace",
+		`"$PI_EXECUTABLE" env ...`,
+		"env list|info|test|exec|read|write|edit|ls|grep|find|cp",
+		"docs/environments.md",
+		"docs/context-management.md",
+	} {
+		if !strings.Contains(remoteExt, want) {
+			t.Fatalf("remote external prompt missing %q:\n%s", want, remoteExt)
+		}
 	}
 }

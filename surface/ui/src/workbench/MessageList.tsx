@@ -17,14 +17,15 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, Languages, LoaderCircle, Pencil, RotateCcw, Search, SquareTerminal, X } from "lucide-react";
-import type { AgentMessage, HistoryRun, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
+import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, Languages, LoaderCircle, Pencil, RotateCcw, Search, Server, SquareTerminal, X } from "lucide-react";
+import type { AgentMessage, EnvironmentInfo, HistoryRun, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
+import { environmentDisplayName } from "../environments";
 import { MarkdownBody, MarkdownMediaContext } from "../content/MarkdownBody";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { ImagePreview } from "../primitives/ImagePreview";
 import { MiddleTruncate } from "../primitives/MiddleTruncate";
 import { OverlayScrollbar } from "../primitives/OverlayScrollbar";
-import { messageText, visibleMessage } from "./message";
+import { ENVIRONMENT_CHANGE_CUSTOM_TYPE, messageText, parseEnvironmentChangeMessage, visibleMessage } from "./message";
 import { ElapsedClock, elapsedBetween } from "./elapsed-time";
 import { ComposerCancelButton, ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { MessageAnchors, type MessageAnchorsHandle } from "./MessageAnchors";
@@ -37,7 +38,7 @@ import type { SessionImageCache } from "./session-images";
 import type { ApplicationDataStore, HistoryWindow, RunDetailWindow, ScrollPosition } from "./application-data";
 
 const ImageCacheContext = createContext<SessionImageCache | null>(null);
-const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string } | null>(null);
+const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string; environments?: EnvironmentInfo[] } | null>(null);
 const RunningTurnContext = createContext(false);
 const TurnIDContext = createContext("");
 type ThinkingTranslationController = ReturnType<typeof useThinkingTranslation>;
@@ -87,6 +88,7 @@ interface MessageListProps {
   mobile: boolean;
   anchorsEnabled: boolean;
   cwd?: string;
+  environments?: EnvironmentInfo[];
   onPreviewFile?(path: string): void;
   peekLocalImage?(path: string): string | null;
   resolveLocalImage?(path: string): Promise<string | null>;
@@ -955,6 +957,9 @@ const Message = memo(function Message({
     </article>;
   }
   if (!visibleMessage(message)) return null;
+  if (message.role === "custom" && message.customType === ENVIRONMENT_CHANGE_CUSTOM_TYPE) {
+    return <EnvironmentChangeRecord message={message} entryId={entryId} />;
+  }
   if (message.role === "custom" && (message.customType === "compaction" || message.customType === "pi-go.context-reminder.v1")) {
     return <ContextRecord message={message} entryId={entryId} />;
   }
@@ -1281,6 +1286,31 @@ function elapsedLabel(elapsed: number | null): string | null {
   return minutes > 0 ? `耗时 ${minutes}分钟 ${remainder}秒` : `耗时 ${seconds}秒`;
 }
 
+function EnvironmentChangeRecord({ message, entryId }: IndexedMessage) {
+  const history = useContext(HistoryContext);
+  const parsed = parseEnvironmentChangeMessage(message);
+  const envId = parsed?.environmentId ?? "";
+  const envLabel = envId ? environmentDisplayName(history?.environments, envId) : "";
+  const cwd = parsed?.cwd ?? "";
+  const targetDisplay = envLabel && envLabel !== envId
+    ? `${envLabel} (${envId})`
+    : envLabel || envId;
+  const fallbackText = !targetDisplay && !cwd ? messageText(message).trim() : "";
+  const tooltip = [targetDisplay, cwd].filter(Boolean).join(" · ") || fallbackText || "已切换执行环境";
+  return (
+    <article className="pi-compaction-result pi-env-change-record" data-entry-id={entryId}>
+      <div className="pi-env-change-summary" title={tooltip}>
+        <Server size={14} aria-hidden="true" />
+        <span className="pi-env-change-title">已切换执行环境</span>
+        {parsed?.sourceLabel && <span className="pi-env-change-origin">{parsed.sourceLabel}</span>}
+        {targetDisplay && <span className="pi-env-change-env">{targetDisplay}</span>}
+        {cwd && <code className="pi-env-change-cwd">{cwd}</code>}
+        {fallbackText && <span className="pi-compaction-tokens">{fallbackText}</span>}
+      </div>
+    </article>
+  );
+}
+
 function ContextRecord({ message, entryId }: IndexedMessage) {
   const [expanded, setExpanded] = useDisclosure("context-record", entryId ?? String(message.id ?? message.timestamp ?? ""), false);
   const details = recordValue(message.details);
@@ -1527,8 +1557,8 @@ const Turn = memo(function Turn(props: {
 
 export function MessageList(props: MessageListProps) {
   const history = useMemo(() => ({ data: props.data, sessionId: props.sessionId,
-    generation: props.historyWindow?.version.generation ?? "", cwd: props.cwd, onPreviewFile: props.onPreviewFile,
-  }), [props.data, props.sessionId, props.historyWindow?.version.generation, props.cwd, props.onPreviewFile]);
+    generation: props.historyWindow?.version.generation ?? "", cwd: props.cwd, environments: props.environments, onPreviewFile: props.onPreviewFile,
+  }), [props.data, props.sessionId, props.historyWindow?.version.generation, props.cwd, props.environments, props.onPreviewFile]);
   const markdownMedia = useMemo(() => ({
     baseDir: props.cwd,
     onPreviewFile: props.onPreviewFile,

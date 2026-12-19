@@ -1,8 +1,8 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChevronUp, Folder, HardDrive, Server, X } from "lucide-react";
-import type { DirectoryView, EnvironmentInfo, EnvironmentStatus } from "../contracts";
-import { isRemoteEnvironment, normalizeEnvironmentId } from "../environments";
+import type { DirectoryView, EnvironmentInfo } from "../contracts";
+import { environmentStatusLabel, isRemoteEnvironment, normalizeEnvironmentId } from "../environments";
 import { useDialogFocus } from "../primitives/useDialogFocus";
 import { useBackNavigation } from "../primitives/useBackNavigation";
 
@@ -16,13 +16,6 @@ interface DirectoryPickerProps {
   onCancel(): void;
   onSelect(path: string, environmentId: string): Promise<void>;
 }
-
-const STATUS_LABELS: Record<EnvironmentStatus, string> = {
-  online: "在线",
-  offline: "离线",
-  connecting: "连接中",
-  error: "错误",
-};
 
 function isWindowsDriveRoot(directory: string): boolean {
   return /^[a-zA-Z]:[\\/]?$/.test(directory);
@@ -167,7 +160,7 @@ export function DirectoryPicker({
               )}
               {envOptions.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.name || item.id} ({item.driver} · {STATUS_LABELS[item.status] ?? item.status})
+                  {item.name || item.id} ({item.driver} · {environmentStatusLabel(item.status)})
                 </option>
               ))}
               {envOptions.length > 0 && !envOptions.some((item) => item.id === selectedEnvId) && (

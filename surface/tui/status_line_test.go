@@ -7,6 +7,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 )
@@ -178,7 +179,13 @@ func TestRestoreQueuedMessagesRejectsDuplicateRequest(t *testing.T) {
 }
 
 func TestStateLineDisplaysNonLocalEnvironmentTagAndActiveCWD(t *testing.T) {
-	model := newModelForTest(t)
+	api := &envSwitchRecordingAPI{
+		envs: []env.Info{
+			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusReady},
+		},
+	}
+	model := newModelWithAPIForTest(t, api)
 	model.width, model.height = 100, 16
 	model.composer.SetWidth(100)
 

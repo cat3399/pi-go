@@ -95,7 +95,7 @@ func TestApplicationSnapshotKeepsLiveAndDurableCatalogConsistent(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("catalog flushed user-only session: %v", err)
 	}
-	if _, err := service.ListFiles(context.Background(), cwd); err != nil {
+	if _, err := service.ListFiles(context.Background(), "", cwd); err != nil {
 		t.Fatalf("pending session CWD not authorized: %v", err)
 	}
 	appendCatalogMessage(t, manager, "answer", time.UnixMilli(2000), true)
@@ -202,33 +202,33 @@ func TestResourceDirectoriesRespectLiveCWDOverridesAndHiddenProjects(t *testing.
 		t.Fatal(err)
 	}
 	addCatalogManagedSession(t, service, manager)
-	if _, err := service.ListFiles(context.Background(), override); err != nil {
+	if _, err := service.ListFiles(context.Background(), "", override); err != nil {
 		t.Fatalf("live CWD = %v", err)
 	}
-	if _, err := service.ListFiles(context.Background(), original); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.ListFiles(context.Background(), "", original); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("stale header CWD was authorized: %v", err)
 	}
 	for _, project := range []string{explicit, override} {
-		if _, err := service.AddProject(context.Background(), project); err != nil {
+		if _, err := service.AddProject(context.Background(), "", project); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := service.ListFiles(context.Background(), project); err != nil {
+		if _, err := service.ListFiles(context.Background(), "", project); err != nil {
 			t.Fatal(err)
 		}
-		if err := service.RemoveProject(context.Background(), project); err != nil {
+		if err := service.RemoveProject(context.Background(), "", project); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := service.ListFiles(context.Background(), explicit); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.ListFiles(context.Background(), "", explicit); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("hidden project was authorized: %v", err)
 	}
-	if _, err := service.ListFiles(context.Background(), override); err != nil {
+	if _, err := service.ListFiles(context.Background(), "", override); err != nil {
 		t.Fatalf("hiding a project revoked its live session CWD: %v", err)
 	}
 	if _, err := manager.AppendSessionInfo(context.Background(), "new name"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ListFiles(context.Background(), original); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.ListFiles(context.Background(), "", original); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("header refresh lost live override: %v", err)
 	}
 }
@@ -255,7 +255,7 @@ func TestResourceDirectoriesPreserveCatalogChoiceForDuplicateSessionIDs(t *testi
 		t.Fatalf("duplicate discovery = %#v, %v", listed, err)
 	}
 	for _, cwd := range paths {
-		_, err := service.ListFiles(context.Background(), cwd)
+		_, err := service.ListFiles(context.Background(), "", cwd)
 		if cwd == listed[0].CWD && err != nil || cwd != listed[0].CWD && !errors.Is(err, ErrResourceAccessDenied) {
 			t.Fatalf("resource root %q differs from catalog %q: %v", cwd, listed[0].CWD, err)
 		}

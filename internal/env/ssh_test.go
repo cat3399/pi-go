@@ -39,6 +39,11 @@ type testSSHServer struct {
 	rejectNextChannels atomic.Int32
 	sftpMu             sync.Mutex
 	activeSFTPChan     ssh.Channel
+	sftpInitHook       func(ssh.Channel) bool
+	execMu             sync.Mutex
+	execHook           func(ssh.Channel, string) bool
+	connsMu            sync.Mutex
+	activeConns        []*ssh.ServerConn
 	connCount          atomic.Int64
 	ptyResized         atomic.Bool
 	wg                 sync.WaitGroup
@@ -113,10 +118,21 @@ func (s *testSSHServer) addr() (string, int) {
 	return host, port
 }
 
+func (s *testSSHServer) dropActiveConns() {
+	s.connsMu.Lock()
+	conns := append([]*ssh.ServerConn(nil), s.activeConns...)
+	s.activeConns = nil
+	s.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
 func (s *testSSHServer) Close() {
 	s.stopOnce.Do(func() {
 		close(s.closed)
 		_ = s.listener.Close()
+		s.dropActiveConns()
 	})
 	s.wg.Wait()
 }
@@ -127,6 +143,9 @@ func (s *testSSHServer) handleConn(nc net.Conn, cfg *ssh.ServerConfig) {
 	if err != nil {
 		return
 	}
+	s.connsMu.Lock()
+	s.activeConns = append(s.activeConns, sconn)
+	s.connsMu.Unlock()
 	defer sconn.Close()
 
 	go func() {
@@ -174,6 +193,12 @@ func (s *testSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) 
 			}
 			cmdStr := string(req.Payload[4 : 4+cmdLen])
 			_ = req.Reply(true, nil)
+			s.execMu.Lock()
+			eh := s.execHook
+			s.execMu.Unlock()
+			if eh != nil && eh(ch, cmdStr) {
+				return
+			}
 			go func() {
 				defer ch.Close()
 				s.runExec(ch, cmdStr)
@@ -206,7 +231,11 @@ func (s *testSSHServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) 
 			_ = req.Reply(true, nil)
 			s.sftpMu.Lock()
 			s.activeSFTPChan = ch
+			hook := s.sftpInitHook
 			s.sftpMu.Unlock()
+			if hook != nil && hook(ch) {
+				return
+			}
 			serveTestSFTP(ch)
 			return
 
@@ -729,10 +758,10 @@ func TestSSHDriverPoolRefcountSecurityAndSFTP(t *testing.T) {
 	}
 	defer drv.Close()
 
-	// SnapshotInfo before connect must do zero network I/O.
+	// SnapshotInfo before connect must do zero network I/O and report StatusReady.
 	snap := drv.SnapshotInfo()
-	if snap.Status != StatusOffline || srv.connCount.Load() != 0 {
-		t.Fatalf("expected lazy offline before connect; status=%q conns=%d", snap.Status, srv.connCount.Load())
+	if snap.Status != StatusReady || srv.connCount.Load() != 0 {
+		t.Fatalf("expected lazy ready before connect; status=%q conns=%d", snap.Status, srv.connCount.Load())
 	}
 
 	ctx := context.Background()
@@ -935,8 +964,8 @@ func TestSSHDriverPoolRefcountSecurityAndSFTP(t *testing.T) {
 	if !drv.EvictIfIdle(0) {
 		t.Fatalf("expected EvictIfIdle(0) to evict idle pooled client")
 	}
-	if drv.SnapshotInfo().Status != StatusOffline {
-		t.Fatalf("expected StatusOffline after eviction, got %q", drv.SnapshotInfo().Status)
+	if drv.SnapshotInfo().Status != StatusReady {
+		t.Fatalf("expected StatusReady after eviction, got %q", drv.SnapshotInfo().Status)
 	}
 	var reconnOut bytes.Buffer
 	st, err := drv.Exec(ctx, ExecRequest{Command: "echo reconnected"}, func(b []byte) error {
@@ -1520,4 +1549,861 @@ func TestSSHDriverOpenChannelErrorPreservesPoolAndArgsAndOpenReadRetry(t *testin
 	if _, err := decodeSFTPNames(badPkt[:]); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("decodeSFTPNames(malicious count) = %v, want io.ErrUnexpectedEOF", err)
 	}
+}
+
+func TestSSHDriverKeepaliveFailureStatusEventsAndReconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SSH keepalive test")
+	}
+
+	makeDriver := func(t *testing.T, srv *testSSHServer) (*SSHDriver, chan Info) {
+		t.Helper()
+		host, port := srv.addr()
+		useCfgFalse := false
+		drv, err := NewSSHDriver(Config{
+			ID:     "ssh-ka",
+			Driver: DriverSSH,
+			SSH: &SSHConfig{
+				Host:                  host,
+				Port:                  port,
+				User:                  srv.username,
+				Password:              srv.password,
+				InsecureIgnoreHostKey: true,
+				UseSSHConfig:          &useCfgFalse,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv.keepaliveInterval = 25 * time.Millisecond
+		events := make(chan Info, 32)
+		drv.onStatusChange = func(info Info) {
+			select {
+			case events <- info:
+			default:
+			}
+		}
+		t.Cleanup(func() { _ = drv.Close() })
+		return drv, events
+	}
+
+	waitForStatus := func(t *testing.T, ch <-chan Info, want Status) Info {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case info := <-ch:
+				if info.Status == want {
+					return info
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for status %q", want)
+			}
+		}
+	}
+
+	t.Run("idle_keepalive_drop_emits_error_and_reconnects", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv, events := makeDriver(t, srv)
+		ctx := context.Background()
+
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatalf("initial Ping: %v", err)
+		}
+		waitForStatus(t, events, StatusOnline)
+		if drv.ActiveOps() != 0 {
+			t.Fatalf("expected ActiveOps == 0, got %d", drv.ActiveOps())
+		}
+
+		// Drop server-side connection while idle -> keepalive MUST emit StatusError with LastError!
+		srv.dropActiveConns()
+		errInfo := waitForStatus(t, events, StatusError)
+		if errInfo.LastError == "" {
+			t.Fatalf("expected non-empty LastError on keepalive failure: %+v", errInfo)
+		}
+		if snap := drv.SnapshotInfo(); snap.Status != StatusError || snap.LastError == "" {
+			t.Fatalf("SnapshotInfo after keepalive drop = %+v, want StatusError", snap)
+		}
+
+		// Next ensureConnected / Ping MUST auto-reconnect cleanly!
+		if err := drv.ensureConnected(ctx); err != nil {
+			t.Fatalf("ensureConnected after keepalive drop: %v", err)
+		}
+		if snap := drv.SnapshotInfo(); snap.Status != StatusOnline || snap.LastError != "" {
+			t.Fatalf("SnapshotInfo after reconnect = %+v, want StatusOnline with empty LastError", snap)
+		}
+	})
+
+	t.Run("active_ops_keepalive_drop_emits_error_and_reconnects", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv, events := makeDriver(t, srv)
+		ctx := context.Background()
+
+		testFile := filepath.Join(srv.homeDir, "ka_active.txt")
+		if err := os.WriteFile(testFile, []byte("active-op-payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// OpenRead holds ActiveOps == 1 until caller closes rc!
+		rc, _, err := drv.FileIO().OpenRead(ctx, testFile)
+		if err != nil {
+			t.Fatalf("OpenRead: %v", err)
+		}
+		waitForStatus(t, events, StatusOnline)
+		if drv.ActiveOps() < 1 {
+			_ = rc.Close()
+			t.Fatalf("expected ActiveOps >= 1 while OpenRead open, got %d", drv.ActiveOps())
+		}
+
+		// Drop server-side connection WHILE activeOps > 0!
+		// runKeepalive MUST NOT silently exit leaving StatusOnline stale!
+		srv.dropActiveConns()
+		errInfo := waitForStatus(t, events, StatusError)
+		if errInfo.LastError == "" {
+			_ = rc.Close()
+			t.Fatalf("expected non-empty LastError on active-op keepalive drop: %+v", errInfo)
+		}
+		if snap := drv.SnapshotInfo(); snap.Status != StatusError {
+			_ = rc.Close()
+			t.Fatalf("SnapshotInfo = %q, want StatusError", snap.Status)
+		}
+
+		// Closing the old handle releases its refcount cleanly.
+		_ = rc.Close()
+		if drv.ActiveOps() != 0 {
+			t.Fatalf("expected ActiveOps == 0 after rc.Close, got %d", drv.ActiveOps())
+		}
+
+		// Driver auto-reconnects cleanly on next Ping / Exec.
+		info, err := drv.Ping(ctx)
+		if err != nil || info.Status != StatusOnline || info.LastError != "" {
+			t.Fatalf("Ping after active-op keepalive recovery = (%+v, %v)", info, err)
+		}
+	})
+}
+
+func TestSSHDriverAcquireSFTPDoesNotDisableOnCancelOrDisconnect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SSH SFTP test")
+	}
+
+	makeDriver := func(t *testing.T, srv *testSSHServer) *SSHDriver {
+		t.Helper()
+		host, port := srv.addr()
+		useCfgFalse := false
+		drv, err := NewSSHDriver(Config{
+			ID:     "ssh-sftp-guard",
+			Driver: DriverSSH,
+			SSH: &SSHConfig{
+				Host:                  host,
+				Port:                  port,
+				User:                  srv.username,
+				Password:              srv.password,
+				InsecureIgnoreHostKey: true,
+				UseSSHConfig:          &useCfgFalse,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = drv.Close() })
+		return drv
+	}
+
+	t.Run("context_canceled_during_sftp_init_preserves_sftp", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv := makeDriver(t, srv)
+		ctx := context.Background()
+
+		target := filepath.Join(srv.homeDir, "sftp_cancel.txt")
+		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Warm up SSH transport first so cancel happens specifically inside SFTP init!
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatalf("Ping: %v", err)
+		}
+
+		entered := make(chan struct{})
+		releaseHook := make(chan struct{})
+		var enteredOnce sync.Once
+		srv.sftpMu.Lock()
+		srv.sftpInitHook = func(ch ssh.Channel) bool {
+			enteredOnce.Do(func() { close(entered) })
+			<-releaseHook
+			return true
+		}
+		srv.sftpMu.Unlock()
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		statErrCh := make(chan error, 1)
+		go func() {
+			_, err := drv.FileIO().Stat(cancelCtx, target)
+			statErrCh <- err
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			close(releaseHook)
+			t.Fatal("timed out waiting for SFTP init hook")
+		}
+		cancel()
+		close(releaseHook)
+
+		statErr := <-statErrCh
+		if !errors.Is(statErr, ErrInterrupted) || !errors.Is(statErr, context.Canceled) {
+			t.Fatalf("Stat(canceled) = %v, want ErrInterrupted/context.Canceled", statErr)
+		}
+
+		drv.mu.Lock()
+		disabled := drv.sftpUnsupported
+		drv.mu.Unlock()
+		if disabled {
+			t.Fatal("acquireSFTP permanently set sftpUnsupported=true on context.Canceled!")
+		}
+
+		// Remove hook: subsequent Stat MUST initialize and use SFTP cleanly!
+		srv.sftpMu.Lock()
+		srv.sftpInitHook = nil
+		srv.sftpMu.Unlock()
+
+		fi, err := drv.FileIO().Stat(ctx, target)
+		if err != nil || !fi.IsRegular || fi.Size != 2 {
+			t.Fatalf("Stat after canceled SFTP init = (%+v, %v)", fi, err)
+		}
+		drv.mu.Lock()
+		hasSFTP := drv.sftp != nil && !drv.sftpUnsupported
+		drv.mu.Unlock()
+		if !hasSFTP {
+			t.Fatal("expected pooled SFTP client active after recovery from canceled init")
+		}
+	})
+
+	t.Run("context_deadline_exceeded_during_sftp_init_preserves_sftp", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv := makeDriver(t, srv)
+		ctx := context.Background()
+
+		target := filepath.Join(srv.homeDir, "sftp_timeout.txt")
+		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		releaseHook := make(chan struct{})
+		srv.sftpMu.Lock()
+		srv.sftpInitHook = func(ch ssh.Channel) bool {
+			<-releaseHook
+			return true
+		}
+		srv.sftpMu.Unlock()
+
+		toCtx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+		_, statErr := drv.FileIO().Stat(toCtx, target)
+		cancel()
+		close(releaseHook)
+
+		if !errors.Is(statErr, ErrInterrupted) || !errors.Is(statErr, context.DeadlineExceeded) {
+			t.Fatalf("Stat(deadline) = %v, want ErrInterrupted/context.DeadlineExceeded", statErr)
+		}
+		drv.mu.Lock()
+		disabled := drv.sftpUnsupported
+		drv.mu.Unlock()
+		if disabled {
+			t.Fatal("acquireSFTP permanently set sftpUnsupported=true on context.DeadlineExceeded!")
+		}
+	})
+
+	t.Run("transport_disconnect_during_sftp_init_preserves_sftp", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv := makeDriver(t, srv)
+		ctx := context.Background()
+
+		target := filepath.Join(srv.homeDir, "sftp_drop.txt")
+		if err := os.WriteFile(target, []byte("drop-recover"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		var once sync.Once
+		srv.sftpMu.Lock()
+		srv.sftpInitHook = func(ch ssh.Channel) bool {
+			handled := false
+			once.Do(func() {
+				// Kill the entire SSH transport mid-SFTP init!
+				srv.dropActiveConns()
+				handled = true
+			})
+			return handled
+		}
+		srv.sftpMu.Unlock()
+
+		if _, err := drv.FileIO().Stat(ctx, target); err == nil {
+			t.Fatal("expected error on transport disconnect mid-SFTP init")
+		}
+		drv.mu.Lock()
+		disabled := drv.sftpUnsupported
+		drv.mu.Unlock()
+		if disabled {
+			t.Fatal("acquireSFTP set sftpUnsupported=true on transport disconnect!")
+		}
+
+		// Next Stat reconnects cleanly and uses SFTP!
+		fi, err := drv.FileIO().Stat(ctx, target)
+		if err != nil || fi.Size != int64(len("drop-recover")) {
+			t.Fatalf("Stat after disconnect recovery = (%+v, %v)", fi, err)
+		}
+		drv.mu.Lock()
+		hasSFTP := drv.sftp != nil && !drv.sftpUnsupported
+		drv.mu.Unlock()
+		if !hasSFTP {
+			t.Fatal("expected SFTP active after reconnecting from mid-init transport drop")
+		}
+	})
+
+	t.Run("broken_sftp_subsystem_on_healthy_conn_falls_back_to_shell", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv := makeDriver(t, srv)
+		ctx := context.Background()
+
+		target := filepath.Join(srv.homeDir, "sftp_broken_subsys.txt")
+		if err := os.WriteFile(target, []byte("shell-fallback-ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Server accepts subsystem "sftp" on a healthy live connection, emits non-SFTP output and closes channel.
+		srv.sftpMu.Lock()
+		srv.sftpInitHook = func(ch ssh.Channel) bool {
+			_, _ = ch.Write([]byte("sftp-server not installed\n"))
+			_ = ch.Close()
+			return true
+		}
+		srv.sftpMu.Unlock()
+
+		fi, err := drv.FileIO().Stat(ctx, target)
+		if err != nil || fi.Size != int64(len("shell-fallback-ok")) {
+			t.Fatalf("Stat via shell fallback = (%+v, %v)", fi, err)
+		}
+		drv.mu.Lock()
+		disabled := drv.sftpUnsupported
+		drv.mu.Unlock()
+		if !disabled {
+			t.Fatal("expected sftpUnsupported=true after broken SFTP subsystem on healthy live connection")
+		}
+	})
+}
+
+func TestSSHUnsetEnvHelpersAndExecution(t *testing.T) {
+	// 1. Direct verification of generated SSH Exec & PTY commands.
+	cfgEnv := map[string]string{"CFG_DROP": "1", "CFG_KEEP": "2"}
+	unsetList := []string{"REMOTE_NATIVE", "CFG_DROP", "REOVERRIDE", "1INVALID", "BAD;id"}
+	overlayList := []string{"REOVERRIDE=fresh"}
+
+	execCmd, err := buildSSHExecRemoteCmd(cfgEnv, "", "", "", ExecRequest{
+		Command:    "env",
+		UnsetEnv:   unsetList,
+		EnvOverlay: overlayList,
+	}, "tok")
+	if err != nil {
+		t.Fatalf("buildSSHExecRemoteCmd: %v", err)
+	}
+	wantPrefix := "unset REMOTE_NATIVE CFG_DROP 2>/dev/null || true; "
+	if !strings.Contains(execCmd, wantPrefix) {
+		t.Fatalf("buildSSHExecRemoteCmd missing %q:\n%s", wantPrefix, execCmd)
+	}
+	if strings.Contains(execCmd, "1INVALID") || strings.Contains(execCmd, "BAD;id") || strings.Contains(execCmd, "unset REMOTE_NATIVE CFG_DROP REOVERRIDE") {
+		t.Fatalf("buildSSHExecRemoteCmd leaked invalid or overridden key:\n%s", execCmd)
+	}
+
+	if bare := buildSSHPTYStartCmd("", "", nil, nil); bare != "" {
+		t.Fatalf("expected empty PTY start cmd for sess.Shell fast path, got %q", bare)
+	}
+	mergedOverlay := mergeEnvOverlaysWithUnset(cfgEnv, unsetList, overlayList, false)
+	ptyCmd := buildSSHPTYStartCmd("", "", unsetList, mergedOverlay)
+	if !strings.HasPrefix(ptyCmd, wantPrefix) || !strings.Contains(ptyCmd, "export REOVERRIDE='fresh'; ") {
+		t.Fatalf("buildSSHPTYStartCmd = %q", ptyCmd)
+	}
+	if strings.Contains(ptyCmd, "1INVALID") || strings.Contains(ptyCmd, "BAD;id") {
+		t.Fatalf("buildSSHPTYStartCmd leaked invalid key: %q", ptyCmd)
+	}
+
+	// 2. End-to-end execution against testSSHServer (which injects REMOTE_NATIVE=from_remote_host).
+	if runtime.GOOS == "windows" {
+		return
+	}
+	srv := startTestSSHServer(t)
+	host, port := srv.addr()
+	useCfg := false
+	drv, err := NewSSHDriver(Config{
+		ID:     "ssh-unset-e2e",
+		Driver: DriverSSH,
+		Env:    map[string]string{"CFG_DROP": "from-cfg", "CFG_KEEP": "keep-cfg"},
+		SSH: &SSHConfig{
+			Host:                  host,
+			Port:                  port,
+			User:                  srv.username,
+			Password:              srv.password,
+			InsecureIgnoreHostKey: true,
+			UseSSHConfig:          &useCfg,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer drv.Close()
+
+	ctx := context.Background()
+	runCheck := func(req ExecRequest) string {
+		t.Helper()
+		var out bytes.Buffer
+		st, err := drv.Exec(ctx, req, func(b []byte) error {
+			out.Write(b)
+			return nil
+		})
+		if err != nil || !st.HasCode || st.Code != 0 {
+			t.Fatalf("SSH Exec = (%+v, %v), out=%q", st, err, out.String())
+		}
+		return out.String()
+	}
+
+	// Command mode
+	cmdOut := runCheck(ExecRequest{
+		Command:    `printf 'N=%s|D=%s|K=%s|R=%s\n' "${REMOTE_NATIVE:-unset}" "${CFG_DROP:-unset}" "${CFG_KEEP:-unset}" "${REOVERRIDE:-unset}"`,
+		UnsetEnv:   unsetList,
+		EnvOverlay: overlayList,
+	})
+	if strings.TrimSpace(cmdOut) != "N=unset|D=unset|K=keep-cfg|R=fresh" {
+		t.Fatalf("SSH Command UnsetEnv output = %q", cmdOut)
+	}
+
+	// Args mode
+	argsOut := runCheck(ExecRequest{
+		Args:       []string{"sh", "-c", `printf 'N=%s|D=%s|K=%s|R=%s\n' "${REMOTE_NATIVE:-unset}" "${CFG_DROP:-unset}" "${CFG_KEEP:-unset}" "${REOVERRIDE:-unset}"`},
+		UnsetEnv:   unsetList,
+		EnvOverlay: overlayList,
+	})
+	if strings.TrimSpace(argsOut) != "N=unset|D=unset|K=keep-cfg|R=fresh" {
+		t.Fatalf("SSH Args UnsetEnv output = %q", argsOut)
+	}
+
+	// OpenPTY mode
+	ptySess, err := drv.OpenPTY(ctx, PTYOptions{
+		ShellPath:  "/bin/sh",
+		Cols:       80,
+		Rows:       24,
+		UnsetEnv:   unsetList,
+		EnvOverlay: overlayList,
+	})
+	if err != nil {
+		t.Fatalf("SSH OpenPTY: %v", err)
+	}
+	defer ptySess.Close()
+
+	var ptyBuf bytes.Buffer
+	var ptyMu sync.Mutex
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tmp := make([]byte, 4096)
+		for {
+			n, rErr := ptySess.Read(tmp)
+			if n > 0 {
+				ptyMu.Lock()
+				ptyBuf.Write(tmp[:n])
+				ptyMu.Unlock()
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	_, _ = ptySess.Write([]byte(`printf 'SPTY:%s|%s|%s|%s\n' "${REMOTE_NATIVE:-unset}" "${CFG_DROP:-unset}" "${CFG_KEEP:-unset}" "${REOVERRIDE:-unset}"` + "\nexit 0\n"))
+	_, _ = ptySess.Wait()
+	_ = ptySess.Close()
+	<-readDone
+	ptyMu.Lock()
+	ptyOut := ptyBuf.String()
+	ptyMu.Unlock()
+	if !strings.Contains(ptyOut, "SPTY:unset|unset|keep-cfg|fresh") {
+		t.Fatalf("SSH OpenPTY UnsetEnv output = %q", ptyOut)
+	}
+}
+
+func TestSSHDialCoalescingAndCancelStatusPreservation(t *testing.T) {
+	// 1. Caller canceling a slow dial MUST restore StatusReady instead of poisoning
+	// the driver with StatusError("env: interrupted: context canceled").
+	t.Run("cancel_during_dial_restores_status_ready", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		accepted := make(chan struct{}, 1)
+		releasePeer := make(chan struct{})
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					<-releasePeer
+				}(conn)
+			}
+		}()
+		defer close(releasePeer)
+
+		host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+		port, _ := strconv.Atoi(portStr)
+		useCfg := false
+		drv, err := NewSSHDriver(Config{
+			ID:     "ssh-cancel-dial",
+			Driver: DriverSSH,
+			SSH: &SSHConfig{
+				Host:                  host,
+				Port:                  port,
+				User:                  "tester",
+				Password:              "pw",
+				InsecureIgnoreHostKey: true,
+				UseSSHConfig:          &useCfg,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer drv.Close()
+
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, pErr := drv.Ping(dialCtx)
+			errCh <- pErr
+		}()
+
+		select {
+		case <-accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSH TCP accept")
+		}
+		dialCancel()
+
+		select {
+		case pErr := <-errCh:
+			if !errors.Is(pErr, ErrInterrupted) {
+				t.Fatalf("canceled dial Ping err = %v, want ErrInterrupted", pErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceled dial Ping did not return promptly")
+		}
+
+		info := drv.SnapshotInfo()
+		if info.Status != StatusReady || info.LastError != "" {
+			t.Fatalf("canceled dial poisoned driver status: %+v (want StatusReady with empty LastError)", info)
+		}
+	})
+
+	// 2. Concurrent callers on an idle/unconnected SSHDriver MUST coalesce into a
+	// single SSH dial handshake.
+	t.Run("coalesces_concurrent_dials", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX testSSHServer test")
+		}
+		srv := startTestSSHServer(t)
+		host, port := srv.addr()
+		useCfg := false
+		drv, err := NewSSHDriver(Config{
+			ID:     "ssh-coalesce",
+			Driver: DriverSSH,
+			SSH: &SSHConfig{
+				Host:                  host,
+				Port:                  port,
+				User:                  srv.username,
+				Password:              srv.password,
+				InsecureIgnoreHostKey: true,
+				UseSSHConfig:          &useCfg,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer drv.Close()
+
+		const callers = 8
+		startGate := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, callers)
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startGate
+				_, pErr := drv.Ping(context.Background())
+				errCh <- pErr
+			}()
+		}
+		close(startGate)
+		wg.Wait()
+		close(errCh)
+
+		for pErr := range errCh {
+			if pErr != nil {
+				t.Fatalf("concurrent Ping failed: %v", pErr)
+			}
+		}
+		if got := drv.connectCount.Load(); got != 1 {
+			t.Fatalf("drv.connectCount = %d, want 1 (dials were not coalesced)", got)
+		}
+		if got := srv.connCount.Load(); got != 1 {
+			t.Fatalf("srv.connCount = %d, want 1 (dials were not coalesced)", got)
+		}
+	})
+}
+
+func TestSSHPingDetachAndBoundedCancelWaits(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX testSSHServer test")
+	}
+
+	makeDrv := func(t *testing.T, srv *testSSHServer) *SSHDriver {
+		t.Helper()
+		host, port := srv.addr()
+		useCfg := false
+		drv, err := NewSSHDriver(Config{
+			ID:     "ssh-bound",
+			Driver: DriverSSH,
+			SSH: &SSHConfig{
+				Host:                  host,
+				Port:                  port,
+				User:                  srv.username,
+				Password:              srv.password,
+				InsecureIgnoreHostKey: true,
+				UseSSHConfig:          &useCfg,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drv.killTimeout = 120 * time.Millisecond
+		t.Cleanup(func() { _ = drv.Close() })
+		return drv
+	}
+
+	// 1. Ping non-exit transport error MUST detach the dead pooled client so
+	// subsequent calls reconnect cleanly instead of reusing a dead client.
+	t.Run("ping_detaches_dead_client_on_transport_error", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		drv := makeDrv(t, srv)
+		ctx := context.Background()
+
+		if _, err := drv.Ping(ctx); err != nil {
+			t.Fatalf("initial Ping: %v", err)
+		}
+		var dropOnce sync.Once
+		srv.execMu.Lock()
+		srv.execHook = func(ch ssh.Channel, _ string) bool {
+			dropped := false
+			dropOnce.Do(func() {
+				// Abruptly close transport mid-Ping without exit-status.
+				srv.dropActiveConns()
+				dropped = true
+			})
+			return dropped
+		}
+		srv.execMu.Unlock()
+
+		info, err := drv.Ping(ctx)
+		if err == nil {
+			t.Fatal("expected transport error from Ping after abrupt drop")
+		}
+		if info.Status != StatusError {
+			t.Fatalf("Ping failure status = %s, want StatusError", info.Status)
+		}
+		drv.mu.Lock()
+		cachedClient := drv.client
+		drv.mu.Unlock()
+		if cachedClient != nil {
+			t.Fatal("dead pooled SSH client remained cached after Ping transport error")
+		}
+		if drv.ActiveOps() != 0 {
+			t.Fatalf("ActiveOps = %d after failed Ping, want 0", drv.ActiveOps())
+		}
+
+		// Subsequent Ping reconnects cleanly.
+		info2, err := drv.Ping(ctx)
+		if err != nil || info2.Status != StatusOnline {
+			t.Fatalf("recovery Ping = (%+v, %v)", info2, err)
+		}
+	})
+
+	// 2. Hung remote sessions MUST NOT hang Exec cancel, Ping cancel, runShellFileOp
+	// cancel, or sshStreamReadCloser.Close, and MUST NEVER leak activeOps.
+	t.Run("bounded_waits_unblock_and_never_leak_activeOps", func(t *testing.T) {
+		srv := startTestSSHServer(t)
+		srv.disableSFTP.Store(true)
+		drv := makeDrv(t, srv)
+
+		// Helper that installs a hung exec hook (accepts exec, ignores signals/close
+		// until release is closed).
+		installHang := func(matchSubstr string) (started chan struct{}, release func()) {
+			started = make(chan struct{}, 4)
+			relCh := make(chan struct{})
+			var relOnce sync.Once
+			srv.execMu.Lock()
+			srv.execHook = func(ch ssh.Channel, cmdStr string) bool {
+				if matchSubstr != "" && !strings.Contains(cmdStr, matchSubstr) {
+					return false
+				}
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				// Hold the channel open without sending EOF or exit-status until release.
+				select {
+				case <-relCh:
+				case <-srv.closed:
+				}
+				return true
+			}
+			srv.execMu.Unlock()
+			return started, func() {
+				relOnce.Do(func() {
+					srv.execMu.Lock()
+					srv.execHook = nil
+					srv.execMu.Unlock()
+					close(relCh)
+				})
+			}
+		}
+
+		// 2a. Exec cancel with hung remote stdout/stderr
+		started, rel := installHang("HUNG_EXEC")
+		execCtx, execCancel := context.WithCancel(context.Background())
+		execDone := make(chan error, 1)
+		go func() {
+			_, e := drv.Exec(execCtx, ExecRequest{Command: "echo HUNG_EXEC"}, nil)
+			execDone <- e
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for hung Exec start")
+		}
+		execCancel()
+		select {
+		case e := <-execDone:
+			if !errors.Is(e, ErrInterrupted) {
+				t.Fatalf("hung Exec cancel err = %v, want ErrInterrupted", e)
+			}
+		case <-time.After(2 * time.Second):
+			rel()
+			t.Fatal("hung Exec did not unblock within bounded cancel timeout")
+		}
+		rel()
+		if ops := drv.ActiveOps(); ops != 0 {
+			t.Fatalf("ActiveOps after hung Exec cancel = %d, want 0", ops)
+		}
+
+		// 2b. Ping cancel with hung remote session
+		started, rel = installHang("uname -s")
+		pingCtx, pingCancel := context.WithCancel(context.Background())
+		pingDone := make(chan error, 1)
+		go func() {
+			_, e := drv.Ping(pingCtx)
+			pingDone <- e
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for hung Ping start")
+		}
+		pingCancel()
+		select {
+		case e := <-pingDone:
+			if !errors.Is(e, ErrInterrupted) {
+				t.Fatalf("hung Ping cancel err = %v, want ErrInterrupted", e)
+			}
+		case <-time.After(2 * time.Second):
+			rel()
+			t.Fatal("hung Ping did not unblock within bounded cancel timeout")
+		}
+		rel()
+		if ops := drv.ActiveOps(); ops != 0 {
+			t.Fatalf("ActiveOps after hung Ping cancel = %d, want 0", ops)
+		}
+
+		// 2c. runShellFileOp (Stat via shell fallback) cancel with hung remote session
+		started, rel = installHang("follow=")
+		statCtx, statCancel := context.WithCancel(context.Background())
+		statDone := make(chan error, 1)
+		go func() {
+			_, e := drv.FileIO().Stat(statCtx, filepath.Join(srv.homeDir, "any.txt"))
+			statDone <- e
+		}()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for hung Stat start")
+		}
+		statCancel()
+		select {
+		case e := <-statDone:
+			if !errors.Is(e, ErrInterrupted) {
+				t.Fatalf("hung Stat cancel err = %v, want ErrInterrupted", e)
+			}
+		case <-time.After(2 * time.Second):
+			rel()
+			t.Fatal("hung runShellFileOp did not unblock within bounded cancel timeout")
+		}
+		rel()
+		if ops := drv.ActiveOps(); ops != 0 {
+			t.Fatalf("ActiveOps after hung Stat cancel = %d, want 0", ops)
+		}
+
+		// 2d. sshStreamReadCloser.Close() (OpenRead via shell fallback) with hung cat
+		streamTarget := filepath.Join(srv.homeDir, "stream_hung.txt")
+		if err := os.WriteFile(streamTarget, []byte("hello"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		started, rel = installHang("exec cat")
+		rc, _, err := drv.FileIO().OpenRead(context.Background(), streamTarget)
+		if err != nil {
+			rel()
+			t.Fatalf("OpenRead(shell fallback): %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			rel()
+			t.Fatal("timed out waiting for hung cat start")
+		}
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- rc.Close()
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			rel()
+			t.Fatal("sshStreamReadCloser.Close hung on stuck remote session")
+		}
+		rel()
+		if ops := drv.ActiveOps(); ops != 0 {
+			t.Fatalf("ActiveOps after hung stream Close = %d, want 0", ops)
+		}
+	})
 }

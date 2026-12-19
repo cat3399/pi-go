@@ -5,7 +5,10 @@
 package agentruntime
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -107,6 +110,7 @@ type SwitchOptions struct {
 type NewOptions struct {
 	ParentSession string
 	EnvironmentID string
+	CWD           string
 	PathStyle     env.PathStyle
 	Setup         func(context.Context, *session.SessionManager) error
 	WithSession   WithSession
@@ -328,13 +332,89 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 	}
 	previous := managerFile(current.SessionManager())
 	manager := current.SessionManager()
-	envID := manager.EnvironmentID()
+	currentEnvID := env.NormalizeID(services.EnvironmentID)
+	if strings.TrimSpace(services.EnvironmentID) == "" {
+		currentEnvID = env.NormalizeID(manager.EnvironmentID())
+	}
+	envID := env.NormalizeID(manager.EnvironmentID())
 	if strings.TrimSpace(options.EnvironmentID) != "" {
 		envID = env.NormalizeID(options.EnvironmentID)
+		if err := env.ValidateID(envID); err != nil {
+			return ReplacementResult{}, err
+		}
 	}
+	explicitCWD := strings.TrimSpace(options.CWD)
+	crossEnv := envID != currentEnvID
+
+	targetCWD := explicitCWD
 	pathStyle := options.PathStyle
-	if pathStyle == "" {
-		pathStyle = primarySessionPathStyle(manager, envID)
+	targetSessionDir := manager.SessionDir()
+	if !crossEnv && explicitCWD == "" {
+		targetCWD = services.CWD
+		if targetCWD == "" {
+			targetCWD = manager.Cwd()
+		}
+		if pathStyle == "" {
+			pathStyle = primarySessionPathStyle(manager, envID)
+		}
+	} else {
+		if crossEnv {
+			if services.Envs != nil {
+				drv, acqErr := services.Envs.Acquire(ctx, envID)
+				if acqErr != nil {
+					return ReplacementResult{}, acqErr
+				}
+				if pathStyle == "" {
+					pathStyle = drv.PathStyle()
+				}
+				resolved, resErr := env.ResolveEnvPath(ctx, drv, "", targetCWD)
+				if resErr != nil {
+					return ReplacementResult{}, resErr
+				}
+				targetCWD = resolved
+			} else if envID == env.LocalID {
+				if pathStyle == "" {
+					pathStyle = env.LocalPathStyle()
+				}
+				if targetCWD == "" {
+					wd, wdErr := os.Getwd()
+					if wdErr != nil {
+						return ReplacementResult{}, wdErr
+					}
+					targetCWD = wd
+				}
+			} else {
+				if targetCWD == "" {
+					return ReplacementResult{}, fmt.Errorf("cannot resolve working directory for environment %q without an environment acquirer", envID)
+				}
+				if pathStyle == "" {
+					pathStyle = inferPathStyle(envID, targetCWD)
+				}
+			}
+		} else {
+			if pathStyle == "" {
+				pathStyle = primarySessionPathStyle(manager, envID)
+			}
+			if services.Envs != nil {
+				if drv, acqErr := services.Envs.Acquire(ctx, envID); acqErr == nil && drv != nil {
+					if pathStyle == "" {
+						pathStyle = drv.PathStyle()
+					}
+					if resolved, resErr := env.ResolveEnvPath(ctx, drv, "", targetCWD); resErr == nil && resolved != "" {
+						targetCWD = resolved
+					}
+				}
+			}
+			if pathStyle == "" {
+				pathStyle = inferPathStyle(envID, targetCWD)
+			}
+		}
+		if manager.IsPersisted() {
+			targetSessionDir, err = resolveBucketSessionDir(envID, pathStyle, targetCWD, services, manager)
+			if err != nil {
+				return ReplacementResult{}, err
+			}
+		}
 	}
 	newSessionOpts := session.NewSessionOptions{
 		ParentSession: options.ParentSession,
@@ -343,9 +423,9 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 	}
 	var nextManager *session.SessionManager
 	if manager.IsPersisted() {
-		nextManager, err = session.CreateSessionManager(services.CWD, manager.SessionDir(), newSessionOpts)
+		nextManager, err = session.CreateSessionManager(targetCWD, targetSessionDir, newSessionOpts)
 	} else {
-		nextManager, err = session.InMemorySessionManager(services.CWD, newSessionOpts)
+		nextManager, err = session.InMemorySessionManager(targetCWD, newSessionOpts)
 	}
 	if err != nil {
 		return ReplacementResult{}, err
@@ -360,7 +440,7 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 		return ReplacementResult{}, err
 	}
 	result, err := r.factory(ctx, CreateOptions{
-		CWD: services.CWD, AgentDir: services.AgentDir, SessionManager: nextManager,
+		CWD: nextManager.Cwd(), AgentDir: services.AgentDir, SessionManager: nextManager,
 		SessionStartEvent: startEvent(agent.SessionNew, previous),
 	})
 	if err != nil {
@@ -562,7 +642,32 @@ func (r *Runtime) ImportFromJSONL(ctx context.Context, inputPath, cwdOverride st
 	if !info.Mode().IsRegular() {
 		return ReplacementResult{}, fmt.Errorf("import path is not a regular file: %s", resolvedPath)
 	}
-	sessionDir := current.SessionManager().SessionDir()
+	currentManager := current.SessionManager()
+	sessionDir := currentManager.SessionDir()
+	if importedEnvID, importedCWD, hasHeader := peekImportedSessionHeader(resolvedPath); hasHeader {
+		if err := env.ValidateID(importedEnvID); err != nil {
+			return ReplacementResult{}, err
+		}
+		effectiveCWD := importedCWD
+		if strings.TrimSpace(cwdOverride) != "" {
+			effectiveCWD = strings.TrimSpace(cwdOverride)
+		}
+		pathStyle := inferPathStyle(importedEnvID, effectiveCWD)
+		currentEnvID := env.NormalizeID(currentManager.EnvironmentID())
+		currentCWD := currentManager.Cwd()
+		sameWorkspace := importedEnvID == currentEnvID && sameWorkspacePath(importedEnvID, pathStyle, effectiveCWD, currentCWD)
+		if effectiveCWD != "" && (!sameWorkspace || sessionDir == "") {
+			bucketDir, bucketErr := resolveBucketSessionDir(importedEnvID, pathStyle, effectiveCWD, services, currentManager)
+			if bucketErr != nil {
+				return ReplacementResult{}, bucketErr
+			}
+			if bucketDir != "" {
+				sessionDir = bucketDir
+			} else if sessionDir != "" && filepath.Base(filepath.Clean(sessionDir)) == "sessions" {
+				sessionDir = filepath.Join(filepath.Clean(sessionDir), env.EncodePathBucket(importedEnvID, pathStyle, effectiveCWD))
+			}
+		}
+	}
 	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
 		return ReplacementResult{}, err
 	}
@@ -731,17 +836,129 @@ func AssertSessionWorkspaceExists(ctx context.Context, manager *session.SessionM
 	}
 	driver, err := envs.Acquire(ctx, envID)
 	if err != nil {
-		return err
+		if isCallerCancelled(ctx, err) {
+			return err
+		}
+		// Non-local target is offline or unreachable: allow fail-closed opening
+		// so the runtime can mount offlineEnvironmentToolExecutor instead of
+		// blocking history viewing and environment switching.
+		return nil
 	}
-	if fio := driver.FileIO(); fio != nil {
-		info, statErr := fio.Stat(ctx, sessionCWD)
-		if statErr != nil || !info.IsDir {
-			return &MissingSessionCwdError{Issue: SessionCwdIssue{
-				SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
-			}}
+	if driver != nil {
+		if fio := driver.FileIO(); fio != nil {
+			info, statErr := fio.Stat(ctx, sessionCWD)
+			if statErr != nil {
+				if isCallerCancelled(ctx, statErr) {
+					return statErr
+				}
+				if errors.Is(statErr, env.ErrOffline) {
+					return nil
+				}
+				if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, env.ErrNotFound) || errors.Is(statErr, env.ErrNotRegularFile) {
+					return &MissingSessionCwdError{Issue: SessionCwdIssue{
+						SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
+					}}
+				}
+				// Treat other non-existence remote stat/transport errors as
+				// offline/unreachable rather than claiming the directory was deleted.
+				return nil
+			}
+			if !info.IsDir {
+				return &MissingSessionCwdError{Issue: SessionCwdIssue{
+					SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
+				}}
+			}
 		}
 	}
 	return nil
+}
+
+func isCallerCancelled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
+}
+
+func inferPathStyle(envID, cwd string) env.PathStyle {
+	if env.NormalizeID(envID) == env.LocalID {
+		return env.LocalPathStyle()
+	}
+	if env.IsAbsPath(env.PathStyleWindows, cwd) {
+		return env.PathStyleWindows
+	}
+	if env.IsAbsPath(env.PathStylePOSIX, cwd) {
+		return env.PathStylePOSIX
+	}
+	return ""
+}
+
+func sameWorkspacePath(envID string, style env.PathStyle, left, right string) bool {
+	if left == right {
+		return true
+	}
+	if env.NormalizeID(envID) == env.LocalID {
+		absLeft, errL := filepath.Abs(left)
+		absRight, errR := filepath.Abs(right)
+		if errL == nil && errR == nil {
+			return filepath.Clean(absLeft) == filepath.Clean(absRight)
+		}
+		return filepath.Clean(left) == filepath.Clean(right)
+	}
+	if style == "" {
+		style = inferPathStyle(envID, left)
+	}
+	return env.CleanPath(style, left) == env.CleanPath(style, right)
+}
+
+func resolveBucketSessionDir(
+	envID string,
+	style env.PathStyle,
+	cwd string,
+	services *Services,
+	currentManager *session.SessionManager,
+) (string, error) {
+	agentDir := ""
+	if services != nil {
+		agentDir = strings.TrimSpace(services.AgentDir)
+	}
+	if agentDir == "" && currentManager != nil {
+		curDir := filepath.Clean(currentManager.SessionDir())
+		if curDir != "" && curDir != "." && filepath.Base(filepath.Dir(curDir)) == "sessions" {
+			agentDir = filepath.Dir(filepath.Dir(curDir))
+		}
+	}
+	if agentDir != "" {
+		return session.SessionDirForEnvAgentDir(envID, style, cwd, agentDir)
+	}
+	return "", nil
+}
+
+func peekImportedSessionHeader(path string) (envID string, cwd string, ok bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", "", false
+	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && json.Valid(trimmed) {
+			var header struct {
+				Type          string `json:"type"`
+				CWD           string `json:"cwd"`
+				EnvironmentID string `json:"environmentId"`
+			}
+			if json.Unmarshal(trimmed, &header) == nil && header.Type == "session" {
+				return env.NormalizeID(header.EnvironmentID), header.CWD, true
+			}
+			return "", "", false
+		}
+		if readErr != nil {
+			return "", "", false
+		}
+	}
 }
 
 func primarySessionPathStyle(manager *session.SessionManager, envID string) env.PathStyle {

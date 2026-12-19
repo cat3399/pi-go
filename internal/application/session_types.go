@@ -403,6 +403,7 @@ type State struct {
 	CWD                 string
 	ActiveEnvironmentID string
 	ActiveCWD           string
+	ActiveEnvOffline    bool `json:"activeEnvOffline,omitempty"`
 
 	Model         provider.Model
 	HasModel      bool

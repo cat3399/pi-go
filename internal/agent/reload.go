@@ -156,27 +156,41 @@ func (s *AgentSession) Reload(ctx context.Context, options ReloadOptions) error 
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
 	}
-	var rebuilt *ToolRuntime
-	if reloadTools != nil {
-		runtime, err := reloadTools(ctx)
-		if err != nil {
-			return fmt.Errorf("reload tool runtime: %w", err)
+	const maxToolReloadAttempts = 4
+	for attempt := 0; ; attempt++ {
+		beforeGen := s.currentEnvGeneration()
+		var rebuilt *ToolRuntime
+		if reloadTools != nil {
+			runtime, reloadErr := reloadTools(ctx)
+			if reloadErr != nil {
+				return fmt.Errorf("reload tool runtime: %w", reloadErr)
+			}
+			rebuilt = &runtime
 		}
-		rebuilt = &runtime
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		// Public active-tool changes and environment switches share controlMu.
+		// Sampling and publication in one short critical section preserves the
+		// latest concurrent user choice and prevents a stale tool runtime built
+		// for an earlier execution environment from overwriting a newer switch.
+		s.controlMu.Lock()
+		if reloadTools != nil && s.currentEnvGeneration() != beforeGen {
+			s.controlMu.Unlock()
+			if attempt >= maxToolReloadAttempts-1 {
+				return fmt.Errorf("reload tool runtime: %w: execution environment changed concurrently", ErrBusy)
+			}
+			continue
+		}
+		activeToolNames := s.ActiveToolNames()
+		if rebuilt == nil {
+			err = s.setActiveToolsByName(activeToolNames)
+		} else {
+			err = s.replaceToolRuntime(*rebuilt, activeToolNames)
+		}
+		s.controlMu.Unlock()
+		break
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	// Public active-tool changes share controlMu. Sampling and publication in
-	// one short critical section preserves the latest concurrent user choice.
-	s.controlMu.Lock()
-	activeToolNames := s.ActiveToolNames()
-	if rebuilt == nil {
-		err = s.setActiveToolsByName(activeToolNames)
-	} else {
-		err = s.replaceToolRuntime(*rebuilt, activeToolNames)
-	}
-	s.controlMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("reload active tools and system prompt: %w", err)
 	}

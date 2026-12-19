@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/installation"
@@ -22,35 +21,26 @@ type ProjectTrustStatus struct {
 	Trusted       bool
 }
 
-func (s *Service) ProjectTrust(ctx context.Context, cwd string) (ProjectTrustStatus, error) {
-	return s.ProjectTrustInEnv(ctx, env.LocalID, cwd)
-}
-
-func (s *Service) ProjectTrustInEnv(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
+func (s *Service) ProjectTrust(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
 	ctx = normalizeContext(ctx)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return ProjectTrustStatus{}, err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return ProjectTrustStatus{}, err
 	}
-	normID := env.NormalizeID(envID)
 	resolved, style, err := s.validateCWDInEnv(ctx, normID, cwd)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	var requires bool
+	driver, err := s.acquireEnvDriver(ctx, normID)
+	if err != nil {
+		return ProjectTrustStatus{}, err
+	}
 	if normID == env.LocalID {
 		if err := installation.InitializeProject(ctx, resolved); err != nil {
 			return ProjectTrustStatus{}, err
 		}
-		requires = resource.HasTrustRequiringProjectResources(resolved)
-	} else {
-		driver, err := s.envs.Acquire(ctx, normID)
-		if err != nil {
-			return ProjectTrustStatus{}, err
-		}
-		requires = resource.HasTrustRequiringProjectResourcesForEnv(ctx, driver, resolved)
 	}
+	requires := resource.HasTrustRequiringProjectResourcesForEnv(ctx, driver, resolved)
 	if !requires {
 		return ProjectTrustStatus{Trusted: true}, nil
 	}
@@ -65,25 +55,19 @@ func (s *Service) ProjectTrustInEnv(ctx context.Context, envID, cwd string) (Pro
 	return ProjectTrustStatus{RequiresTrust: true, Trusted: trusted}, nil
 }
 
-func (s *Service) TrustProject(ctx context.Context, cwd string) (ProjectTrustStatus, error) {
-	return s.TrustProjectInEnv(ctx, env.LocalID, cwd)
-}
-
-func (s *Service) TrustProjectInEnv(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
+func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
 	ctx = normalizeContext(ctx)
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return ProjectTrustStatus{}, err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return ProjectTrustStatus{}, err
 	}
-	normID := env.NormalizeID(envID)
 	resolved, style, err := s.validateCWDInEnv(ctx, normID, cwd)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	status, err := s.ProjectTrustInEnv(ctx, normID, resolved)
+	status, err := s.ProjectTrust(ctx, normID, resolved)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
@@ -131,38 +115,70 @@ func (s *Service) TrustProjectInEnv(ctx context.Context, envID, cwd string) (Pro
 	return ProjectTrustStatus{RequiresTrust: true, Trusted: true}, nil
 }
 
-func (s *Service) loadResourceSnapshot(ctx context.Context, cwd string) (resource.Snapshot, error) {
-	cwd, err := ValidateCWD(cwd)
+func (s *Service) loadResourceSnapshot(ctx context.Context, envID, cwd string) (resource.Snapshot, env.Driver, string, env.PathStyle, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return resource.Snapshot{}, nil, "", "", err
+	}
+	normID, err := validateOptionalEnvID(envID)
 	if err != nil {
-		return resource.Snapshot{}, err
+		return resource.Snapshot{}, nil, "", "", err
 	}
-	if err := installation.InitializeProject(normalizeContext(ctx), cwd); err != nil {
-		return resource.Snapshot{}, err
-	}
-	bootstrap, err := resource.New(resource.Config{CWD: cwd, AgentDir: s.paths.AgentDir})
+	resolved, style, err := s.validateCWDInEnv(ctx, normID, cwd)
 	if err != nil {
-		return resource.Snapshot{}, err
+		return resource.Snapshot{}, nil, "", "", err
 	}
-	if err := bootstrap.Reload(normalizeContext(ctx)); err != nil {
-		return resource.Snapshot{}, err
+	driver, err := s.acquireEnvDriver(ctx, normID)
+	if err != nil {
+		return resource.Snapshot{}, nil, "", "", err
+	}
+	if normID == env.LocalID {
+		if err := installation.InitializeProject(ctx, resolved); err != nil {
+			return resource.Snapshot{}, nil, "", "", err
+		}
+	}
+	envResolver := func(resolveCtx context.Context) (env.Driver, error) {
+		return s.envs.Acquire(resolveCtx, normID)
+	}
+	bootstrap, err := resource.New(resource.Config{
+		CWD:           resolved,
+		AgentDir:      s.paths.AgentDir,
+		EnvironmentID: normID,
+		PathStyle:     style,
+		EnvResolver:   envResolver,
+	})
+	if err != nil {
+		return resource.Snapshot{}, nil, "", "", err
+	}
+	if err := bootstrap.Reload(ctx); err != nil {
+		return resource.Snapshot{}, nil, "", "", err
 	}
 	admission, err := bootstrap.Snapshot()
 	if err != nil {
-		return resource.Snapshot{}, err
+		return resource.Snapshot{}, nil, "", "", err
 	}
-	settings, err := modelcatalog.LoadEffectiveSettings(s.paths.AgentDir, cwd, admission.Trusted)
+	settings, err := modelcatalog.LoadEffectiveSettingsForEnv(ctx, s.paths.AgentDir, resolved, admission.Trusted, driver)
 	if err != nil {
-		return resource.Snapshot{}, fmt.Errorf("load resource settings: %w", err)
+		return resource.Snapshot{}, nil, "", "", fmt.Errorf("load resource settings: %w", err)
 	}
 	service, err := resource.New(resource.Config{
-		CWD: cwd, AgentDir: s.paths.AgentDir,
-		SkillPaths: append([]string(nil), settings.Skills...), PromptPaths: append([]string(nil), settings.Prompts...),
+		CWD:           resolved,
+		AgentDir:      s.paths.AgentDir,
+		EnvironmentID: normID,
+		PathStyle:     style,
+		EnvResolver:   envResolver,
+		SkillPaths:    append([]string(nil), settings.Skills...),
+		PromptPaths:   append([]string(nil), settings.Prompts...),
 	})
 	if err != nil {
-		return resource.Snapshot{}, err
+		return resource.Snapshot{}, nil, "", "", err
 	}
-	if err := service.Reload(normalizeContext(ctx)); err != nil {
-		return resource.Snapshot{}, err
+	if err := service.Reload(ctx); err != nil {
+		return resource.Snapshot{}, nil, "", "", err
 	}
-	return service.Snapshot()
+	snapshot, err := service.Snapshot()
+	if err != nil {
+		return resource.Snapshot{}, nil, "", "", err
+	}
+	return snapshot, driver, resolved, style, nil
 }

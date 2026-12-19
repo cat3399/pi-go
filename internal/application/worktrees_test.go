@@ -40,7 +40,7 @@ func TestWorktreesMatchGitProjectAndCreateBranch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
 
-	listed, err := service.ListWorktrees(context.Background(), repository)
+	listed, err := service.ListWorktrees(context.Background(), "", repository)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestWorktreesMatchGitProjectAndCreateBranch(t *testing.T) {
 		t.Fatalf("main worktree = %#v", listed.Worktrees[0])
 	}
 
-	created, err := service.AddWorktree(context.Background(), repository, "feature/api-test")
+	created, err := service.AddWorktree(context.Background(), "", repository, "feature/api-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestWorktreesMatchGitProjectAndCreateBranch(t *testing.T) {
 		t.Fatalf("created path stat = %#v, %v", info, err)
 	}
 
-	listed, err = service.ListWorktrees(context.Background(), created.Path)
+	listed, err = service.ListWorktrees(context.Background(), "", created.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestListWorktreesRejectsPathsOutsideApplicationRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
-	if _, err := service.ListWorktrees(context.Background(), filepath.Dir(root)); err != ErrResourceAccessDenied {
+	if _, err := service.ListWorktrees(context.Background(), "", filepath.Dir(root)); err != ErrResourceAccessDenied {
 		t.Fatalf("outside-root error = %v", err)
 	}
 }

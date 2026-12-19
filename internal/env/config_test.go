@@ -3,6 +3,8 @@ package env
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/filelock"
 )
 
 func TestConfigRedactionAndPersistence(t *testing.T) {
@@ -312,4 +316,574 @@ func TestManagerDoesNotFreezeRuntimeLocalCWDInEnvironmentsJSON(t *testing.T) {
 	if !ok || infoB.DefaultCWD != launchDirB {
 		t.Fatalf("mgrB local DefaultCWD = %q, want %q (not frozen %q)", infoB.DefaultCWD, launchDirB, launchDirA)
 	}
+}
+
+func TestManagerStatusModelAndTestConfigIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake docker test")
+	}
+	agentDir := t.TempDir()
+	containerHome := t.TempDir()
+	fakeDocker := writeFakeDockerCLI(t, containerHome)
+
+	mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Verify honest status model for all 4 driver kinds.
+	localInfo, ok := mgr.GetInfo(LocalID)
+	if !ok || localInfo.Status != StatusOnline {
+		t.Fatalf("local status = %q, want online", localInfo.Status)
+	}
+	sshInfo, err := mgr.SaveConfig(Config{
+		ID:     "ssh-status",
+		Driver: DriverSSH,
+		SSH:    &SSHConfig{Host: "192.0.2.1", Port: 22, User: "u", InsecureIgnoreHostKey: true},
+	})
+	if err != nil || sshInfo.Status != StatusReady {
+		t.Fatalf("SSH initial status = (%q, %v), want ready", sshInfo.Status, err)
+	}
+	dockerInfo, err := mgr.SaveConfig(Config{
+		ID:     "docker-status",
+		Driver: DriverDocker,
+		Docker: &DockerConfig{Container: "test-container", Binary: fakeDocker},
+	})
+	if err != nil || dockerInfo.Status != StatusReady {
+		t.Fatalf("Docker initial status = (%q, %v), want ready", dockerInfo.Status, err)
+	}
+	workerInfo, err := mgr.SaveConfig(Config{
+		ID:     "worker-status",
+		Driver: DriverWorker,
+		Worker: &WorkerConfig{},
+	})
+	if err != nil || workerInfo.Status != StatusOffline {
+		t.Fatalf("Worker initial status = (%q, %v), want offline", workerInfo.Status, err)
+	}
+
+	// Subscribe AFTER setup: TestConfig MUST emit ZERO events onto Manager's live stream!
+	var evMu sync.Mutex
+	var events []Event
+	unsub := mgr.Subscribe(func(ev Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	})
+	defer unsub()
+
+	ctx := context.Background()
+	// 1. Successful Docker TestConfig using an EXISTING ID.
+	okProbe, err := mgr.TestConfig(ctx, Config{
+		ID:     "docker-status",
+		Driver: DriverDocker,
+		Docker: &DockerConfig{Container: "test-container", Binary: fakeDocker},
+	})
+	if err != nil || okProbe.Status != StatusReady {
+		t.Fatalf("TestConfig(good docker) = (%+v, %v)", okProbe, err)
+	}
+	// 2. Failing Docker TestConfig (missing container) using an EXISTING ID.
+	failProbe, err := mgr.TestConfig(ctx, Config{
+		ID:     "docker-status",
+		Driver: DriverDocker,
+		Docker: &DockerConfig{Container: "does-not-exist", Binary: fakeDocker},
+	})
+	if err == nil || failProbe.Status != StatusError {
+		t.Fatalf("TestConfig(bad docker) = (%+v, %v), want error + StatusError", failProbe, err)
+	}
+	// 3. Failing SSH TestConfig (refused localhost port) using an unsaved ID.
+	sshProbeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, _ = mgr.TestConfig(sshProbeCtx, Config{
+		ID:     "unsaved-ssh-probe",
+		Driver: DriverSSH,
+		SSH:    &SSHConfig{Host: "127.0.0.1", Port: 1, User: "u", InsecureIgnoreHostKey: true},
+	})
+	cancel()
+
+	evMu.Lock()
+	gotEvents := append([]Event(nil), events...)
+	evMu.Unlock()
+	if len(gotEvents) != 0 {
+		t.Fatalf("TestConfig emitted %d spurious live Manager events: %+v", len(gotEvents), gotEvents)
+	}
+
+	// Existing live docker-status MUST still be untouched StatusReady (no LastError)!
+	liveDocker, ok := mgr.GetInfo("docker-status")
+	if !ok || liveDocker.Status != StatusReady || liveDocker.LastError != "" {
+		t.Fatalf("live docker-status corrupted by TestConfig: %+v", liveDocker)
+	}
+}
+
+func TestManagerSaveConfigAtomicityAndFaultTolerantStartup(t *testing.T) {
+	// 1. SaveConfig atomicity when disk write fails: live state & events stay untouched!
+	t.Run("save_config_disk_failure_preserves_live_state", func(t *testing.T) {
+		agentDir := t.TempDir()
+		mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		initialCfg := Config{
+			ID:     "ssh-atomic",
+			Name:   "Original Name",
+			Driver: DriverSSH,
+			SSH:    &SSHConfig{Host: "192.0.2.1", Port: 22, User: "dev", InsecureIgnoreHostKey: true},
+		}
+		if _, err := mgr.SaveConfig(initialCfg); err != nil {
+			t.Fatalf("initial SaveConfig: %v", err)
+		}
+
+		var evMu sync.Mutex
+		var events []Event
+		unsub := mgr.Subscribe(func(ev Event) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		})
+		defer unsub()
+
+		// Point manager at an impossible agentDir (path under a regular file) so
+		// SaveConfigs deterministically fails even when running as root.
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mgr.mu.Lock()
+		origDir := mgr.agentDir
+		mgr.agentDir = filepath.Join(blocker, "nested")
+		mgr.mu.Unlock()
+
+		updated := initialCfg.Clone()
+		updated.Name = "Mutated Name That Must Not Stick"
+		if _, err := mgr.SaveConfig(updated); err == nil {
+			t.Fatal("expected SaveConfig to fail when disk write fails")
+		}
+
+		// Live state MUST still hold the original config & driver!
+		live, ok := mgr.GetInfo("ssh-atomic")
+		if !ok || live.Name != "Original Name" {
+			t.Fatalf("live state mutated after failed disk write: %+v", live)
+		}
+		if _, ok := mgr.GetInfo("brand-new-failed"); ok {
+			t.Fatal("unexpected env registered after failed disk write")
+		}
+		// New env SaveConfig failure must also not register it!
+		if _, err := mgr.SaveConfig(Config{
+			ID:     "brand-new-failed",
+			Driver: DriverDocker,
+			Docker: &DockerConfig{Container: "c1"},
+		}); err == nil {
+			t.Fatal("expected SaveConfig(brand-new-failed) to fail")
+		}
+		if _, ok := mgr.GetInfo("brand-new-failed"); ok {
+			t.Fatal("brand-new-failed registered despite SaveConfigs error")
+		}
+
+		evMu.Lock()
+		gotEvents := len(events)
+		evMu.Unlock()
+		if gotEvents != 0 {
+			t.Fatalf("failed SaveConfig emitted %d events, want 0", gotEvents)
+		}
+
+		mgr.mu.Lock()
+		mgr.agentDir = origDir
+		mgr.mu.Unlock()
+	})
+
+	// 2. NewManager survives broken/malformed entries in environments.json!
+	t.Run("new_manager_survives_bad_persisted_entries", func(t *testing.T) {
+		agentDir := t.TempDir()
+		rawJSON := `{
+  "version": 1,
+  "environments": [
+    {
+      "id": "good-ssh",
+      "name": "Good SSH",
+      "driver": "ssh",
+      "ssh": { "host": "192.0.2.1", "port": 22, "user": "dev", "insecureIgnoreHostKey": true }
+    },
+    {
+      "id": "bad-ssh-no-host",
+      "name": "Broken SSH",
+      "driver": "ssh",
+      "ssh": { "port": 22 }
+    },
+    {
+      "id": "bad-json-port",
+      "name": "Bad JSON Port",
+      "driver": "ssh",
+      "ssh": { "host": "example.com", "port": "not-an-int" }
+    },
+    {
+      "id": "../invalid-id",
+      "driver": "ssh",
+      "ssh": { "host": "example.com" }
+    },
+    {
+      "id": "local",
+      "driver": "ssh",
+      "ssh": { "host": "bad-override" }
+    },
+    {
+      "id": "good-docker",
+      "name": "Good Docker",
+      "driver": "docker",
+      "docker": { "container": "dev-box" }
+    }
+  ]
+}
+`
+		if err := os.WriteFile(EnvironmentsConfigPath(agentDir), []byte(rawJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatalf("NewManager crashed on single bad entry: %v", err)
+		}
+		defer mgr.Close()
+
+		// local MUST remain healthy StatusOnline.
+		loc, ok := mgr.GetInfo(LocalID)
+		if !ok || loc.Status != StatusOnline || loc.Driver != DriverLocal {
+			t.Fatalf("local corrupted: %+v", loc)
+		}
+		// Valid entries MUST be loaded and ready.
+		goodSSH, ok := mgr.GetInfo("good-ssh")
+		if !ok || goodSSH.Status != StatusReady {
+			t.Fatalf("good-ssh = (%+v, %v), want StatusReady", goodSSH, ok)
+		}
+		goodDocker, ok := mgr.GetInfo("good-docker")
+		if !ok || goodDocker.Status != StatusReady {
+			t.Fatalf("good-docker = (%+v, %v), want StatusReady", goodDocker, ok)
+		}
+		// Valid-ID broken entries MUST be exposed with StatusError + LastError.
+		badSSH, ok := mgr.GetInfo("bad-ssh-no-host")
+		if !ok || badSSH.Status != StatusError || badSSH.LastError == "" {
+			t.Fatalf("bad-ssh-no-host = (%+v, %v), want StatusError + LastError", badSSH, ok)
+		}
+		badJSON, ok := mgr.GetInfo("bad-json-port")
+		if !ok || badJSON.Status != StatusError || badJSON.LastError == "" {
+			t.Fatalf("bad-json-port = (%+v, %v), want StatusError + LastError", badJSON, ok)
+		}
+		// Invalid-ID entry MUST be skipped cleanly.
+		if _, ok := mgr.GetInfo("../invalid-id"); ok {
+			t.Fatal("invalid ID entry should have been skipped")
+		}
+		// Acquire on broken entry fails cleanly with error.
+		if _, err := mgr.Acquire(context.Background(), "bad-ssh-no-host"); err == nil {
+			t.Fatal("expected Acquire on broken config to fail")
+		}
+		// User can fix broken entry via SaveConfig and delete the other via DeleteConfig.
+		fixedInfo, err := mgr.SaveConfig(Config{
+			ID:     "bad-ssh-no-host",
+			Name:   "Fixed SSH",
+			Driver: DriverSSH,
+			SSH:    &SSHConfig{Host: "192.0.2.2", Port: 22, User: "dev", InsecureIgnoreHostKey: true},
+		})
+		if err != nil || fixedInfo.Status != StatusReady || fixedInfo.LastError != "" {
+			t.Fatalf("SaveConfig fix = (%+v, %v)", fixedInfo, err)
+		}
+		if err := mgr.DeleteConfig("bad-json-port"); err != nil {
+			t.Fatalf("DeleteConfig(bad-json-port): %v", err)
+		}
+		// After fixing one and deleting the other, LoadConfigs succeeds cleanly!
+		cleanLoaded, err := LoadConfigs(agentDir)
+		if err != nil {
+			t.Fatalf("LoadConfigs after cleanup: %v", err)
+		}
+		if len(cleanLoaded) != 3 {
+			t.Fatalf("expected 3 valid configs after cleanup, got %d", len(cleanLoaded))
+		}
+	})
+
+	// 3. Cross-process / concurrent filelock on SaveConfigs & LoadConfigs.
+	t.Run("concurrent_save_and_load_configs_locked", func(t *testing.T) {
+		agentDir := t.TempDir()
+		baseCfg := Config{
+			ID:     "docker-lock",
+			Driver: DriverDocker,
+			Docker: &DockerConfig{Container: "c1"},
+		}
+		if err := SaveConfigs(agentDir, []Config{baseCfg}); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 32)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				for i := 0; i < 10; i++ {
+					cfg := baseCfg.Clone()
+					cfg.Name = "writer-" + string(rune('A'+idx))
+					if err := SaveConfigs(agentDir, []Config{cfg}); err != nil {
+						errCh <- err
+						return
+					}
+					loaded, err := LoadConfigs(agentDir)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if len(loaded) != 1 || loaded[0].ID != "docker-lock" {
+						errCh <- errors.New("unexpected loaded config count or ID")
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent SaveConfigs/LoadConfigs error: %v", err)
+		}
+		if _, err := os.Stat(EnvironmentsConfigPath(agentDir) + ".lock"); err != nil {
+			t.Fatalf("expected environments.json.lock sidecar: %v", err)
+		}
+	})
+}
+
+func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
+	// 1. Two Managers sharing agentDir MUST NOT clobber each other's unrelated IDs.
+	t.Run("cross_process_merge_upsert_and_delete", func(t *testing.T) {
+		agentDir := t.TempDir()
+		mgrA, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgrA.Close()
+
+		mgrB, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgrB.Close()
+
+		if _, err := mgrA.SaveConfig(Config{
+			ID:     "env-a",
+			Name:   "Env A",
+			Driver: DriverDocker,
+			Docker: &DockerConfig{Container: "ctr-a"},
+		}); err != nil {
+			t.Fatalf("mgrA.SaveConfig: %v", err)
+		}
+
+		// mgrB never loaded env-a in memory; saving env-b MUST reload & preserve env-a on disk!
+		if _, err := mgrB.SaveConfig(Config{
+			ID:     "env-b",
+			Name:   "Env B",
+			Driver: DriverDocker,
+			Docker: &DockerConfig{Container: "ctr-b"},
+		}); err != nil {
+			t.Fatalf("mgrB.SaveConfig: %v", err)
+		}
+
+		loaded, err := LoadConfigs(agentDir)
+		if err != nil {
+			t.Fatalf("LoadConfigs after two-manager saves: %v", err)
+		}
+		if len(loaded) != 2 || loaded[0].ID != "env-a" || loaded[1].ID != "env-b" {
+			t.Fatalf("cross-process merge lost a config: %+v", loaded)
+		}
+
+		// Deleting env-b in mgrB MUST preserve env-a on disk!
+		if err := mgrB.DeleteConfig("env-b"); err != nil {
+			t.Fatalf("mgrB.DeleteConfig: %v", err)
+		}
+		loaded2, err := LoadConfigs(agentDir)
+		if err != nil {
+			t.Fatalf("LoadConfigs after delete: %v", err)
+		}
+		if len(loaded2) != 1 || loaded2[0].ID != "env-a" {
+			t.Fatalf("cross-process delete clobbered env-a: %+v", loaded2)
+		}
+	})
+
+	// 2. Lock hygiene: holding the disk file lock externally stalls SaveConfig's disk I/O,
+	// while List() and GetInfo() MUST stay non-blocking (m.mu NOT held during disk I/O).
+	t.Run("read_paths_never_block_during_disk_lock_wait", func(t *testing.T) {
+		agentDir := t.TempDir()
+		mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		unlock, err := filelock.Acquire(context.Background(), environmentsLockPath(agentDir))
+		if err != nil {
+			t.Fatalf("external filelock.Acquire: %v", err)
+		}
+
+		saveDone := make(chan error, 1)
+		go func() {
+			_, sErr := mgr.SaveConfig(Config{
+				ID:     "blocked-save",
+				Driver: DriverDocker,
+				Docker: &DockerConfig{Container: "ctr-blocked"},
+			})
+			saveDone <- sErr
+		}()
+
+		// Give SaveConfig a moment to reach filelock.Acquire on disk.
+		time.Sleep(50 * time.Millisecond)
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_ = mgr.List()
+			_, _ = mgr.GetInfo(LocalID)
+		}()
+		select {
+		case <-readDone:
+		case <-time.After(300 * time.Millisecond):
+			unlock()
+			t.Fatal("List/GetInfo blocked while SaveConfig waited on environments.json.lock (m.mu held during disk I/O!)")
+		}
+
+		// Verify SaveConfig is still waiting on the file lock, then release and confirm completion.
+		select {
+		case sErr := <-saveDone:
+			unlock()
+			t.Fatalf("SaveConfig returned prematurely while file lock was held: %v", sErr)
+		default:
+		}
+
+		unlock()
+		select {
+		case sErr := <-saveDone:
+			if sErr != nil {
+				t.Fatalf("SaveConfig after lock release: %v", sErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("SaveConfig did not finish after releasing file lock")
+		}
+	})
+
+	// 3. Atomic SaveAndCreatePairingToken + concurrent race safety.
+	t.Run("atomic_save_and_create_pairing_token", func(t *testing.T) {
+		agentDir := t.TempDir()
+		mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		tok1, info1, err := mgr.SaveAndCreatePairingToken(Config{
+			ID:          "atomic-worker",
+			Name:        "Atomic Worker",
+			Description: "initial desc",
+			Env:         map[string]string{"W_VAR": "v1"},
+			Worker:      &WorkerConfig{AllowedRoots: []string{"/data/a"}},
+		})
+		if err != nil || tok1 == "" {
+			t.Fatalf("SaveAndCreatePairingToken create = (%q, %+v, %v)", tok1, info1, err)
+		}
+		if !info1.Config.HasToken() || info1.Config.Worker.TokenHash != "" || info1.Name != "Atomic Worker" {
+			t.Fatalf("unexpected info1: %+v", info1)
+		}
+		if id, wd := mgr.matchWorkerToken(tok1); id != "atomic-worker" || wd == nil {
+			t.Fatalf("matchWorkerToken(tok1) = (%q, %v)", id, wd)
+		}
+
+		// Rotate token while updating Description only -> Name, Env, AllowedRoots MUST be preserved!
+		tok2, info2, err := mgr.SaveAndCreatePairingToken(Config{
+			ID:          "atomic-worker",
+			Description: "updated desc",
+		})
+		if err != nil || tok2 == "" || tok2 == tok1 {
+			t.Fatalf("SaveAndCreatePairingToken rotate = (%q, %+v, %v)", tok2, info2, err)
+		}
+		if info2.Name != "Atomic Worker" || info2.Description != "updated desc" || info2.Config.Env["W_VAR"] != "v1" || len(info2.Config.Worker.AllowedRoots) != 1 || info2.Config.Worker.AllowedRoots[0] != "/data/a" {
+			t.Fatalf("rotate lost preserved worker fields: %+v", info2)
+		}
+		if id, _ := mgr.matchWorkerToken(tok1); id != "" {
+			t.Fatal("old token tok1 should have been invalidated after rotation")
+		}
+		if id, wd := mgr.matchWorkerToken(tok2); id != "atomic-worker" || wd == nil {
+			t.Fatalf("new token tok2 did not match: (%q, %v)", id, wd)
+		}
+
+		// Reject local ID and non-worker driver.
+		if _, _, err := mgr.SaveAndCreatePairingToken(Config{ID: LocalID}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("SaveAndCreatePairingToken(local) = %v, want ErrInvalidConfig", err)
+		}
+		if _, err := mgr.SaveConfig(Config{ID: "not-worker", Driver: DriverDocker, Docker: &DockerConfig{Container: "c1"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := mgr.SaveAndCreatePairingToken(Config{ID: "not-worker"}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("SaveAndCreatePairingToken(docker) = %v, want ErrInvalidConfig", err)
+		}
+
+		// Concurrent CreatePairingToken + SaveConfig under -race.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for i := 0; i < 4; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 5; j++ {
+					if _, err := mgr.CreatePairingToken("atomic-worker"); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for j := 0; j < 5; j++ {
+					if _, err := mgr.SaveConfig(Config{
+						ID:          "atomic-worker",
+						Name:        "Atomic Worker",
+						Description: "concurrent",
+						Driver:      DriverWorker,
+						Worker:      &WorkerConfig{AllowedRoots: []string{"/data/a"}},
+					}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent CreatePairingToken/SaveConfig error: %v", err)
+		}
+	})
+
+	// 4. AcceptWorkerWebSocket rejects ?token= query parameter (Authorization: Bearer only).
+	t.Run("accept_worker_websocket_rejects_query_token", func(t *testing.T) {
+		mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		token, err := mgr.CreatePairingToken("bearer-only-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Query string ?token=... MUST be rejected with 401.
+		reqQuery := httptest.NewRequest(http.MethodGet, "http://hub.local/ws/worker?token="+token, nil)
+		recQuery := httptest.NewRecorder()
+		mgr.AcceptWorkerWebSocket(recQuery, reqQuery)
+		if recQuery.Code != http.StatusUnauthorized {
+			t.Fatalf("query ?token= status = %d, want %d", recQuery.Code, http.StatusUnauthorized)
+		}
+		if got := extractBearerToken(reqQuery); got != "" {
+			t.Fatalf("extractBearerToken accepted query token %q", got)
+		}
+
+		// Authorization: Bearer header is extracted properly.
+		reqHeader := httptest.NewRequest(http.MethodGet, "http://hub.local/ws/worker", nil)
+		reqHeader.Header.Set("Authorization", "Bearer "+token)
+		if got := extractBearerToken(reqHeader); got != token {
+			t.Fatalf("extractBearerToken(Bearer) = %q, want %q", got, token)
+		}
+	})
 }

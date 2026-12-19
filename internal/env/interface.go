@@ -19,9 +19,12 @@ type ExecRequest struct {
 	// Args, when non-empty, executes Args[0] with Args[1:] directly as argv
 	// without shell interpretation (takes precedence over Command, ShellPath,
 	// and CommandPrefix).
-	Args           []string
-	WorkingDir     string
-	EnvOverlay     []string
+	Args       []string
+	WorkingDir string
+	EnvOverlay []string
+	// UnsetEnv lists environment variable names to remove from the base/inherited
+	// and driver-configured environment before applying EnvOverlay.
+	UnsetEnv       []string
 	ShellPath      string
 	CommandPrefix  string
 	InheritHostEnv bool
@@ -73,9 +76,12 @@ type FileIO interface {
 }
 
 type PTYOptions struct {
-	WorkingDir     string
-	ShellPath      string
-	EnvOverlay     []string
+	WorkingDir string
+	ShellPath  string
+	EnvOverlay []string
+	// UnsetEnv lists environment variable names to remove from the base/inherited
+	// and driver-configured environment before applying EnvOverlay.
+	UnsetEnv       []string
 	InheritHostEnv bool
 	BaseEnv        []string
 	Cols           int
@@ -320,6 +326,12 @@ func prependCommandPrefix(prefix, cmd string) string {
 // mergeEnvOverlays produces a deterministic K=V slice from config map and request
 // overlay ONLY (never includes Core host os.Environ()).
 func mergeEnvOverlays(cfgEnv map[string]string, overlay []string, foldCase bool) []string {
+	return mergeEnvOverlaysWithUnset(cfgEnv, nil, overlay, foldCase)
+}
+
+// mergeEnvOverlaysWithUnset produces a deterministic K=V slice from cfgEnv
+// (scrubbed of any keys in unsetEnv) overlaid with overlay (never includes Core host os.Environ()).
+func mergeEnvOverlaysWithUnset(cfgEnv map[string]string, unsetEnv []string, overlay []string, foldCase bool) []string {
 	if len(cfgEnv) == 0 && len(overlay) == 0 {
 		return nil
 	}
@@ -333,8 +345,47 @@ func mergeEnvOverlays(cfgEnv map[string]string, overlay []string, foldCase bool)
 	for _, k := range keys {
 		combined = append(combined, k+"="+cfgEnv[k])
 	}
+	if len(unsetEnv) > 0 && len(combined) > 0 {
+		combined = filterUnsetEnv(combined, unsetEnv, foldCase)
+	}
 	combined = append(combined, overlay...)
 	return dedupeEnv(combined, foldCase)
+}
+
+func filterUnsetEnv(entries []string, unsetEnv []string, foldCase bool) []string {
+	if len(entries) == 0 || len(unsetEnv) == 0 {
+		return entries
+	}
+	drop := make(map[string]struct{}, len(unsetEnv))
+	for _, name := range unsetEnv {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if foldCase {
+			name = strings.ToLower(name)
+		}
+		drop[name] = struct{}{}
+	}
+	if len(drop) == 0 {
+		return entries
+	}
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		k, _, ok := splitEnvEntry(entry)
+		if !ok {
+			continue
+		}
+		lookup := k
+		if foldCase {
+			lookup = strings.ToLower(k)
+		}
+		if _, remove := drop[lookup]; remove {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func dedupeEnv(entries []string, foldCase bool) []string {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -29,95 +28,20 @@ type DirectoryBrowseResult struct {
 	Drives      []DirectoryEntry
 }
 
-func (s *Service) BrowseDirectories(ctx context.Context, requested string) (DirectoryBrowseResult, error) {
-	return s.BrowseDirectoriesInEnv(ctx, env.LocalID, requested)
-}
-
-func (s *Service) BrowseDirectoriesInEnv(ctx context.Context, envID, requested string) (DirectoryBrowseResult, error) {
+func (s *Service) BrowseDirectories(ctx context.Context, envID, requested string) (DirectoryBrowseResult, error) {
 	ctx = normalizeContext(ctx)
 	if cause := context.Cause(ctx); cause != nil {
 		return DirectoryBrowseResult{}, cause
 	}
-	if strings.TrimSpace(envID) != "" {
-		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
-			return DirectoryBrowseResult{}, err
-		}
-	}
-	normID := env.NormalizeID(envID)
-	if normID != env.LocalID {
-		return s.browseRemoteDirectories(ctx, normID, requested)
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return DirectoryBrowseResult{}, err
 	}
 	requested = strings.TrimSpace(requested)
-	if runtime.GOOS == "windows" && requested == "" {
+	if normID == env.LocalID && runtime.GOOS == "windows" && requested == "" {
 		return DirectoryBrowseResult{Drives: listWindowsDrives()}, nil
 	}
-	if requested == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return DirectoryBrowseResult{}, err
-		}
-		requested = home
-	}
-	resolved, err := normalizeBrowseDirectory(requested)
-	if err != nil {
-		return DirectoryBrowseResult{}, err
-	}
-	real, err := filepath.EvalSymlinks(resolved)
-	if errors.Is(err, os.ErrNotExist) {
-		return DirectoryBrowseResult{}, ErrDirectoryNotFound
-	}
-	if err != nil {
-		return DirectoryBrowseResult{}, err
-	}
-	info, err := os.Stat(real)
-	if errors.Is(err, os.ErrNotExist) {
-		return DirectoryBrowseResult{}, ErrDirectoryNotFound
-	}
-	if err != nil {
-		return DirectoryBrowseResult{}, err
-	}
-	if !info.IsDir() {
-		return DirectoryBrowseResult{}, ErrPathNotDirectory
-	}
-	entries, err := os.ReadDir(real)
-	if err != nil {
-		return DirectoryBrowseResult{}, err
-	}
-	directories := make([]DirectoryEntry, 0)
-	for _, entry := range entries {
-		entryPath := filepath.Join(real, entry.Name())
-		isDirectory := entry.IsDir()
-		if entry.Type()&os.ModeSymlink != 0 {
-			target, targetErr := filepath.EvalSymlinks(entryPath)
-			if targetErr != nil {
-				continue
-			}
-			targetInfo, targetErr := os.Stat(target)
-			if targetErr != nil || !targetInfo.IsDir() {
-				continue
-			}
-			isDirectory = true
-		}
-		if isDirectory {
-			directories = append(directories, DirectoryEntry{Name: entry.Name(), Path: entryPath})
-		}
-	}
-	sort.SliceStable(directories, func(left, right int) bool {
-		return strings.ToLower(directories[left].Name) < strings.ToLower(directories[right].Name)
-	})
-	result := DirectoryBrowseResult{Path: real, Directories: directories}
-	parent := filepath.Dir(real)
-	if parent != real {
-		result.ParentPath = &parent
-	}
-	return result, nil
-}
-
-func (s *Service) browseRemoteDirectories(ctx context.Context, envID, requested string) (DirectoryBrowseResult, error) {
-	if s == nil || s.envs == nil {
-		return DirectoryBrowseResult{}, errors.New("environment manager is unavailable")
-	}
-	driver, err := s.envs.Acquire(ctx, envID)
+	driver, err := s.acquireEnvDriver(ctx, normID)
 	if err != nil {
 		return DirectoryBrowseResult{}, err
 	}
@@ -126,28 +50,35 @@ func (s *Service) browseRemoteDirectories(ctx context.Context, envID, requested 
 		return DirectoryBrowseResult{}, env.ErrUnsupported
 	}
 	style := driver.PathStyle()
-	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		info := driver.SnapshotInfo()
-		switch {
-		case strings.TrimSpace(info.DefaultCWD) != "":
-			requested = info.DefaultCWD
-		case strings.TrimSpace(info.HomeDir) != "":
-			requested = info.HomeDir
-		default:
-			if probed, pingErr := driver.Ping(ctx); pingErr == nil {
-				if strings.TrimSpace(probed.DefaultCWD) != "" {
-					requested = probed.DefaultCWD
-				} else if strings.TrimSpace(probed.HomeDir) != "" {
-					requested = probed.HomeDir
+		if normID == env.LocalID {
+			home, homeErr := os.UserHomeDir()
+			if homeErr != nil {
+				return DirectoryBrowseResult{}, homeErr
+			}
+			requested = home
+		} else {
+			info := driver.SnapshotInfo()
+			switch {
+			case strings.TrimSpace(info.DefaultCWD) != "":
+				requested = info.DefaultCWD
+			case strings.TrimSpace(info.HomeDir) != "":
+				requested = info.HomeDir
+			default:
+				if probed, pingErr := driver.Ping(ctx); pingErr == nil {
+					if strings.TrimSpace(probed.DefaultCWD) != "" {
+						requested = probed.DefaultCWD
+					} else if strings.TrimSpace(probed.HomeDir) != "" {
+						requested = probed.HomeDir
+					}
 				}
 			}
-		}
-		if requested == "" {
-			if style == env.PathStyleWindows {
-				requested = `C:\`
-			} else {
-				requested = "/"
+			if requested == "" {
+				if style == env.PathStyleWindows {
+					requested = `C:\`
+				} else {
+					requested = "/"
+				}
 			}
 		}
 	}
@@ -204,21 +135,6 @@ func (s *Service) browseRemoteDirectories(ctx context.Context, envID, requested 
 		result.ParentPath = &parent
 	}
 	return result, nil
-}
-
-func normalizeBrowseDirectory(value string) (string, error) {
-	if value == "~" || strings.HasPrefix(value, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		if value == "~" {
-			value = home
-		} else {
-			value = filepath.Join(home, value[2:])
-		}
-	}
-	return filepath.Abs(value)
 }
 
 func listWindowsDrives() []DirectoryEntry {

@@ -7,6 +7,7 @@
 `read` 支持文本和图片，文本可用 `offset` / `limit` 分段读取；`write` 写入完整文件；
 `edit` 对匹配的文本进行替换；`bash` 在当前活跃执行环境的工作目录中执行命令，并报告截断信息与完整输出归档；
 `pi-go` 在控制面进程内直接执行会话控制、多环境调度与控制面资源读取。
+工作区工具（`read`/`write`/`edit`/`bash`/`terminal` 及可选 `grep`/`find`/`ls`）统一通过当前活跃执行环境驱动执行；当活跃环境离线或不可达时，工作区工具以 fail-closed 方式返回 `env.ErrOffline`，而 `pi-go` 工具保持可用，支持切换至在线环境恢复。
 准确参数以当前工具 schema 为准，实现见[工具定义](../internal/tool/registry.go)与[控制工具](../internal/control/tool.go)。
 
 查阅产品文档时，原生会话通过 `pi-go` 工具的 `docs` 子命令按需浏览与读取（`local` 也可直接用绝对路径读取本地资料）。
@@ -19,17 +20,32 @@
 ```json
 {"args":["--help"]}
 {"args":["env","list"]}
+{"args":["env","test","dev-linux"]}
 {"args":["env","use","dev-linux","/srv/app"]}
+{"args":["session","info","--json"]}
 {"args":["session","context","new","--handoff-stdin"],"stdin":"当前进度、相关文件与下一步方向。"}
 {"args":["artifact","read","pi-bash-xxxx.log","--offset","1","--limit","100"]}
 ```
 
-允许的子命令按能力白名单限定在会话作用域内：`env`（环境发现、活跃环境切换、单次跨环境执行与读写、跨环境流式复制）、`session`（实时状态、列表、历史检索与短交接换窗）、`docs`（内置文档只读浏览）、`skill`（控制面全局技能只读读取）与 `artifact`（控制面归档的截断输出分页读取）。超长输出与 `bash` 同样受 2,000 行 / 50 KiB 限制，并自动溢出归档到控制面 `<agentDir>/artifacts/`。详见[执行环境与多机协作](environments.md)和[上下文管理与历史读取](context-management.md)。
+允许的子命令按能力白名单限定在会话作用域内（`BuildSystemPrompt` 依赖 `pi-go` 工具自身定义与 `--help` 实现渐进式发现，不在静态 `SystemPrompt` 中重复编写控制工具指南）：
+
+- `env`：环境发现（`list`/`info`）、连通性探测（`test`）、活跃环境切换（`use`）、单次跨环境执行与读写（`exec`/`read`/`write`/`edit`/`ls`/`grep`/`find`）及跨环境流式复制（`cp`）；
+- `session`：实时状态（`info`，仅检查当前活跃会话，包含主环境、活跃环境、驱动、平台、路径风格、状态及离线原因等元数据）、会话列表（`list`）、历史检索（`history`）与短交接换窗（`context`）；
+- `docs`：内置文档只读浏览（`list`/`read`）；
+- `artifact`：控制面归档的截断输出分页读取（`read <ref> [--offset N] [--limit N] [--json]`）。
+
+`pi-go` 控制工具、远端 `bash` 与远端 `terminal` 的超长输出均受 2,000 行 / 50 KiB 限制，完整内容统一归档到控制面 `<agentDir>/artifacts/`（如 `pi-bash-*.log`、`pi-control-*.log`、`term_*.log`），并在截断尾部返回统一的归档提示（不暴露宿主机绝对路径）：
+
+```text
+Full output archived on Core as <ref> (read via pi-go tool args ["artifact", "read", "<ref>", "--offset", "1", "--limit", "100"]).
+```
+
+详见[执行环境与多机协作](environments.md)和[上下文管理与历史读取](context-management.md)。
 
 ## 持久终端
 
 `terminal` 是默认内置工具，模型可直接创建和操作终端，调用过程中不改变工具集合或系统提示。
-Workbench 标题栏的终端按钮打开右侧面板，可新建、
+Workbench 顶栏右上角「更多操作」菜单中的「终端」打开右侧面板，可新建、
 切换和输入；工具调用卡片也能打开对应终端。面板只负责终端交互，不修改模型的工具配置。
 关闭面板只断开视图，停止按钮才结束进程。TUI 保持普通工具结果展示，不提供终端面板。
 原有 `bash` 和 `! / !!` 行为不变。
@@ -61,7 +77,7 @@ Agent 整轮运行期间（包括工具执行、重试等待和压缩），用�
 `idle` 也不表示命令执行完成。`max_bytes` / `max_lines` 可降低每次返回的上限，硬上限为
 50 KiB / 2000 行。进程退出码仅表示整个 shell 退出，不表示单条命令的状态。
 
-原始输出统一写入控制面 `<agentDir>/artifacts/` 下的私有日志（远端环境同样归档在控制面，可通过 `pi-go` 工具 `artifact read` 分页查阅），截断结果包含日志引用。每个终端的内存回放保留最近
+原始输出统一写入控制面 `<agentDir>/artifacts/` 下的私有日志：远端终端截断时同样返回 `Full output archived on Core as <ref> ...` 提示，通过 `pi-go` 工具 `artifact read` 分页查阅；`local` 终端与 `local` `bash` 保留本机日志路径提示。每个终端的内存回放保留最近
 1 MiB；日志达到 32 MiB 或写入失败时停止该终端并报告原因。单次输入最多 64 KiB，
 每个会话最多 16 个活动终端、32 个可重开的终端记录。淘汰记录不会删除已经返回的日志。
 重新打开视图回放保留区间，超过区间的早期屏幕状态不会恢复。
@@ -85,7 +101,7 @@ description: Review the project's code and explain actionable findings.
 Read the relevant code and tests before producing the review.
 ```
 
-系统提示列出可用技能的名称与说明（工作区技能同时给出所在环境路径），Agent 按需通过 `pi-go` 工具（`["skill", "read", "<name>"]`）加载控制面全局技能，或通过 `read` 加载工作区技能。也可使用
+系统提示在 `<available_skills>` 中保持标准格式与提示文案，统一列出可用技能的名称、说明与 `<location>` 路径（不隐藏控制面全局技能路径）。技能保持普通只读文件，Agent 按需通过 `read` 读取当前环境内的技能文件，或在跨环境场景下通过 `pi-go` 工具 `["env", "read", "<env>", "<path>"]` 读取（例如远端会话读取控制面全局技能时使用 `local`）。也可使用
 `/skill:review <任务>` 显式调用。`disable-model-invocation: true` 将技能从自动发现提示中隐藏，
 显式调用仍可使用。技能内的相对引用以技能目录为基准；控制面全局技能内的本地脚本不会自动同步到远端执行机。
 

@@ -1,7 +1,6 @@
 package web
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,12 +58,7 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			return
 		}
 		if requestType == "list" {
-			var result application.FileList
-			if envID == env.LocalID {
-				result, err = api.ListFiles(request.Context(), filePath)
-			} else {
-				result, err = api.ListFilesInEnv(request.Context(), envID, filePath)
-			}
+			result, err := api.ListFiles(request.Context(), envID, filePath)
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -84,7 +78,7 @@ func handleFileGet(api application.API) http.HandlerFunc {
 		}
 		switch requestType {
 		case "read":
-			reader, resource, err := api.OpenFileInEnv(request.Context(), envID, filePath)
+			reader, resource, err := api.OpenFile(request.Context(), envID, filePath)
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -96,7 +90,7 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			}
 			handleFileRead(writer, request, reader, resource)
 		case "download":
-			reader, resource, err := api.OpenFileInEnv(request.Context(), envID, filePath)
+			reader, resource, err := api.OpenFile(request.Context(), envID, filePath)
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -108,7 +102,7 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			}
 			streamOpenedFileResponse(writer, request, reader, resource, fileMIME(resource.Path), true)
 		case "meta", "preview", "watch":
-			resource, err := resolveFileInEnv(request.Context(), api, envID, filePath, request.URL.Query().Get("sessionId"))
+			resource, err := api.ResolveFile(request.Context(), envID, filePath, request.URL.Query().Get("sessionId"))
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -139,13 +133,6 @@ func handleFileGet(api application.API) http.HandlerFunc {
 	}
 }
 
-func resolveFileInEnv(ctx context.Context, api application.API, envID, filePath, sessionID string) (application.FileResource, error) {
-	if envID == env.LocalID {
-		return api.ResolveFile(ctx, filePath, sessionID)
-	}
-	return api.ResolveFileInEnv(ctx, envID, filePath, sessionID)
-}
-
 func handleFileDelete(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		envID, err := resolveEnvID(queryEnvID(request))
@@ -158,12 +145,7 @@ func handleFileDelete(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		if envID == env.LocalID {
-			err = api.DeleteFile(request.Context(), filePath)
-		} else {
-			err = api.DeleteFileInEnv(request.Context(), envID, filePath)
-		}
-		if err != nil {
+		if err := api.DeleteFile(request.Context(), envID, filePath); err != nil {
 			writeFileDeleteError(writer, err)
 			return
 		}
@@ -317,7 +299,7 @@ func handleDocumentPreview(writer http.ResponseWriter, request *http.Request, ap
 		writeAPIError(writer, http.StatusRequestEntityTooLarge, errors.New("DOCX too large for preview (>10MB)"))
 		return
 	}
-	reader, opened, err := api.OpenFileInEnv(request.Context(), envID, resource.Path)
+	reader, opened, err := api.OpenFile(request.Context(), envID, resource.Path)
 	if err != nil {
 		writeFileError(writer, err)
 		return
@@ -390,7 +372,7 @@ func handleFileWatch(writer http.ResponseWriter, request *http.Request, api appl
 			if !open {
 				return
 			}
-			current, statErr := api.ResolveFile(request.Context(), resource.Path, "")
+			current, statErr := api.ResolveFile(request.Context(), env.LocalID, resource.Path, "")
 			if statErr != nil {
 				writeNamedSSE(writer, "change", map[string]any{"mtime": isoTime(time.Now()), "size": 0})
 				flusher.Flush()
@@ -428,7 +410,7 @@ func handleRemoteFileWatch(writer http.ResponseWriter, request *http.Request, fl
 		case <-request.Context().Done():
 			return
 		case <-ticker.C:
-			current, statErr := api.ResolveFileInEnv(request.Context(), envID, resource.Path, "")
+			current, statErr := api.ResolveFile(request.Context(), envID, resource.Path, "")
 			if statErr != nil {
 				if errors.Is(statErr, os.ErrNotExist) {
 					if lastExisted {
@@ -499,12 +481,7 @@ func handleFileUpload(api application.API) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		var result application.UploadResult
-		if envID == env.LocalID {
-			result, err = api.SaveUploads(request.Context(), directory, files, strategy)
-		} else {
-			result, err = api.SaveUploadsInEnv(request.Context(), envID, directory, files, strategy)
-		}
+		result, err := api.SaveUploads(request.Context(), envID, directory, files, strategy)
 		if errors.Is(err, application.ErrUploadConflict) {
 			writeJSON(writer, http.StatusConflict, map[string]any{
 				"error": "One or more files already exist", "conflicts": result.Inspection.Conflicts, "nonReplaceable": result.Inspection.NonReplaceable,
@@ -536,12 +513,7 @@ func handleUploadCheck(writer http.ResponseWriter, request *http.Request, api ap
 		writeAPIError(writer, http.StatusBadRequest, errors.New("fileNames must be an array of strings"))
 		return
 	}
-	var inspection application.UploadTargetInspection
-	if envID == env.LocalID {
-		inspection, err = api.InspectUploadTargets(request.Context(), directory, input.FileNames)
-	} else {
-		inspection, err = api.InspectUploadTargetsInEnv(request.Context(), envID, directory, input.FileNames)
-	}
+	inspection, err := api.InspectUploadTargets(request.Context(), envID, directory, input.FileNames)
 	if err != nil {
 		writeUploadError(writer, err)
 		return

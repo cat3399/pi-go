@@ -1,67 +1,35 @@
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { ChevronDown, FolderOpen, LoaderCircle } from "lucide-react";
-import type { DirectoryView, EnvironmentInfo, EnvironmentStatus } from "../contracts";
+import { FormEvent, useState } from "react";
+import { Check, ChevronLeft, FolderOpen, LoaderCircle } from "lucide-react";
+import type { EnvironmentInfo, EnvironmentStatus } from "../contracts";
 import {
   environmentDisplayName,
-  environmentPathTail,
+  environmentStatusLabel,
   normalizeEnvironmentId,
+  resolveEnvironmentStatus,
 } from "../environments";
-import { AnchoredPopover } from "../primitives/AnchoredPopover";
-import { DirectoryPicker } from "./DirectoryPicker";
 
-interface EnvironmentSwitcherProps {
+export interface EnvironmentSwitchPanelProps {
   environments: EnvironmentInfo[];
   activeEnvironmentId: string;
   sessionEnvironmentId?: string;
-  workingDirectory: string;
+  targetEnvironmentId: string;
+  targetCwd: string;
   hasActiveSession: boolean;
   busy: boolean;
   readOnly: boolean;
-  browseDirectories(path?: string, environmentId?: string): Promise<DirectoryView>;
+  onSelectEnvironment(environmentId: string): void;
+  onChangeTargetCwd(cwd: string): void;
+  onBrowse(): void;
   onSwitch(environmentId: string, cwd?: string): Promise<void>;
+  onBack?: () => void;
+  onCancel: () => void;
 }
 
-const STATUS_LABELS: Record<EnvironmentStatus, string> = {
-  online: "在线",
-  offline: "离线",
-  connecting: "连接中",
-  error: "错误",
-};
-
-export function EnvironmentSwitcher(props: EnvironmentSwitcherProps) {
+export function EnvironmentSwitchPanel(props: EnvironmentSwitchPanelProps) {
   const activeEnvId = normalizeEnvironmentId(props.activeEnvironmentId);
-  const activeEnv = props.environments.find((item) => item.id === activeEnvId);
-  const envLabel = environmentDisplayName(props.environments, activeEnvId);
-  const cwdTail = environmentPathTail(props.workingDirectory);
-  const indicatorText = cwdTail ? `${envLabel}:${cwdTail}` : envLabel;
-  const fullTooltip = props.workingDirectory ? `${envLabel}:${props.workingDirectory}` : envLabel;
-
-  const [open, setOpen] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [targetEnvId, setTargetEnvId] = useState(activeEnvId);
-  const [targetCwd, setTargetCwd] = useState(props.workingDirectory);
+  const targetEnvId = normalizeEnvironmentId(props.targetEnvironmentId);
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState("");
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setTargetEnvId(activeEnvId);
-    setTargetCwd(props.workingDirectory);
-    setError("");
-  }, [open, activeEnvId, props.workingDirectory]);
-
-  const handleEnvSelect = (nextId: string) => {
-    const normalized = normalizeEnvironmentId(nextId);
-    setTargetEnvId(normalized);
-    setError("");
-    if (normalized === activeEnvId) {
-      setTargetCwd(props.workingDirectory);
-    } else {
-      const targetInfo = props.environments.find((item) => item.id === normalized);
-      setTargetCwd(targetInfo?.defaultCwd || targetInfo?.homeDir || "");
-    }
-  };
 
   const canSwitch = !props.readOnly && (!props.hasActiveSession || !props.busy) && !switching;
 
@@ -71,8 +39,8 @@ export function EnvironmentSwitcher(props: EnvironmentSwitcherProps) {
     setSwitching(true);
     setError("");
     try {
-      await props.onSwitch(targetEnvId, targetCwd.trim() || undefined);
-      setOpen(false);
+      await props.onSwitch(targetEnvId, props.targetCwd.trim() || undefined);
+      props.onCancel();
     } catch (switchError) {
       setError(switchError instanceof Error ? switchError.message : String(switchError));
     } finally {
@@ -83,122 +51,127 @@ export function EnvironmentSwitcher(props: EnvironmentSwitcherProps) {
   const sessionOriginEnv = props.sessionEnvironmentId
     ? normalizeEnvironmentId(props.sessionEnvironmentId)
     : activeEnvId;
-  const status: EnvironmentStatus = activeEnv?.status ?? (activeEnvId === "local" ? "online" : "offline");
+
+  const hasTargetInList = props.environments.some((item) => item.id === targetEnvId);
 
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        className={`pi-env-switcher-trigger ${open ? "is-open" : ""}`}
-        title={props.readOnly ? `当前执行环境（只读）：${fullTooltip}` : `执行环境：${fullTooltip}（点击切换）`}
-        aria-label={`当前执行环境 ${fullTooltip}`}
-        aria-haspopup={props.readOnly ? undefined : "dialog"}
-        aria-expanded={props.readOnly ? undefined : open}
-        disabled={props.readOnly}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <span className={`pi-env-dot is-${status}`} aria-hidden="true" />
-        <span className="pi-env-switcher-label">{indicatorText}</span>
-        {!props.readOnly && <ChevronDown size={12} aria-hidden="true" />}
-      </button>
-
-      <AnchoredPopover
-        anchorRef={triggerRef}
-        open={open && !pickerOpen}
-        className="pi-env-switcher-popover"
-        role="dialog"
-        aria-label="切换执行环境"
-        minWidth={300}
-        onDismiss={() => {
-          if (!switching) setOpen(false);
-        }}
-      >
-        <form className="pi-env-switcher-form" onSubmit={(event) => void submit(event)}>
-          <div className="pi-env-switcher-header">
-            <strong>切换执行环境</strong>
-            {props.hasActiveSession && sessionOriginEnv !== activeEnvId && (
-              <small>会话原环境：{environmentDisplayName(props.environments, sessionOriginEnv)}</small>
-            )}
-          </div>
-
-          <label>
-            目标环境
-            <select
-              aria-label="目标执行环境"
-              disabled={switching}
-              value={targetEnvId}
-              onChange={(event) => handleEnvSelect(event.target.value)}
-            >
-              {props.environments.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name || item.id} ({item.driver} · {STATUS_LABELS[item.status] ?? item.status})
-                </option>
-              ))}
-              {!props.environments.some((item) => item.id === targetEnvId) && (
-                <option value={targetEnvId}>{targetEnvId}</option>
-              )}
-            </select>
-          </label>
-
-          <label>
-            工作目录（可选，留空使用环境默认目录）
-            <div className="pi-env-switcher-cwd-row">
-              <input
-                aria-label="目标工作目录"
-                placeholder="/workspace 或 C:\\Projects"
-                autoComplete="off"
-                spellCheck={false}
-                disabled={switching}
-                value={targetCwd}
-                onChange={(event) => {
-                  setTargetCwd(event.target.value);
-                  setError("");
-                }}
-              />
-              <button
-                type="button"
-                className="pi-env-browse-btn"
-                disabled={switching}
-                title="浏览目标环境目录"
-                onClick={() => setPickerOpen(true)}
-              >
-                <FolderOpen size={14} />
-              </button>
-            </div>
-          </label>
-
-          {props.hasActiveSession && props.busy && (
-            <p className="pi-env-switcher-hint" role="status">任务运行中，请等待空闲后再切换执行环境。</p>
-          )}
-          {error && <p className="pi-settings-error" role="alert">{error}</p>}
-
-          <div className="pi-env-switcher-actions">
-            <button type="button" disabled={switching} onClick={() => setOpen(false)}>取消</button>
-            <button type="submit" className="pi-env-primary-btn" disabled={!canSwitch}>
-              {switching && <LoaderCircle size={13} className="pi-loading-spinner" />}
-              <span>{switching ? "切换中…" : "切换环境"}</span>
-            </button>
-          </div>
-        </form>
-      </AnchoredPopover>
-
-      {pickerOpen && (
-        <DirectoryPicker
-          initialPath={targetCwd}
-          initialEnvironmentId={targetEnvId}
-          environments={props.environments}
-          title="选择目标工作目录"
-          selectLabel="使用此目录"
-          load={props.browseDirectories}
-          onCancel={() => setPickerOpen(false)}
-          onSelect={async (path, envId) => {
-            setTargetEnvId(normalizeEnvironmentId(envId));
-            setTargetCwd(path);
-            setPickerOpen(false);
-          }}
-        />
+    <form className="pi-env-panel" onSubmit={(event) => void submit(event)}>
+      {props.onBack ? (
+        <button
+          type="button"
+          className="pi-topbar-menu-back"
+          disabled={switching}
+          onClick={props.onBack}
+        >
+          <ChevronLeft size={15} aria-hidden="true" />
+          <span>执行环境</span>
+        </button>
+      ) : (
+        <div className="pi-env-panel-title">执行环境</div>
       )}
-    </>
+
+      {props.hasActiveSession && sessionOriginEnv !== activeEnvId && (
+        <p className="pi-env-panel-origin">
+          原会话环境：{environmentDisplayName(props.environments, sessionOriginEnv)}
+        </p>
+      )}
+
+      <div className="pi-env-option-list" role="radiogroup" aria-label="目标执行环境">
+        {props.environments.map((item) => {
+          const selected = item.id === targetEnvId;
+          const status: EnvironmentStatus = resolveEnvironmentStatus(item, item.id);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              className={`pi-env-option ${selected ? "is-selected" : ""}`}
+              disabled={switching}
+              onClick={() => {
+                setError("");
+                props.onSelectEnvironment(item.id);
+              }}
+            >
+              <span className="pi-env-option-main">
+                <span className={`pi-env-dot is-${status}`} aria-hidden="true" />
+                <span className="pi-env-option-name">{item.name || item.id}</span>
+              </span>
+              <span className="pi-env-option-meta">
+                <span>{item.driver} · {environmentStatusLabel(status)}</span>
+                <span className="pi-env-option-check" aria-hidden="true">
+                  {selected ? <Check size={14} /> : null}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+        {!hasTargetInList && (
+          <button
+            type="button"
+            role="radio"
+            aria-checked={true}
+            className="pi-env-option is-selected"
+            disabled={switching}
+            onClick={() => {
+              setError("");
+              props.onSelectEnvironment(targetEnvId);
+            }}
+          >
+            <span className="pi-env-option-main">
+              <span className="pi-env-dot is-offline" aria-hidden="true" />
+              <span className="pi-env-option-name">{targetEnvId}</span>
+            </span>
+            <span className="pi-env-option-meta">
+              <span>离线</span>
+              <span className="pi-env-option-check" aria-hidden="true">
+                <Check size={14} />
+              </span>
+            </span>
+          </button>
+        )}
+      </div>
+
+      <label className="pi-env-cwd-field">
+        <span>工作目录</span>
+        <div className="pi-env-switcher-cwd-row">
+          <input
+            aria-label="目标工作目录"
+            placeholder="留空使用环境默认目录"
+            autoComplete="off"
+            spellCheck={false}
+            disabled={switching}
+            value={props.targetCwd}
+            onChange={(event) => {
+              setError("");
+              props.onChangeTargetCwd(event.target.value);
+            }}
+          />
+          <button
+            type="button"
+            className="pi-env-browse-btn"
+            disabled={switching}
+            title="浏览目标环境目录"
+            aria-label="浏览目标环境目录"
+            onClick={props.onBrowse}
+          >
+            <FolderOpen size={14} />
+          </button>
+        </div>
+      </label>
+
+      {props.hasActiveSession && props.busy && (
+        <p className="pi-env-switcher-hint" role="status">任务运行中，请等待空闲后再切换执行环境。</p>
+      )}
+      {error && <p className="pi-settings-error" role="alert">{error}</p>}
+
+      <div className="pi-env-switcher-actions">
+        <button type="button" disabled={switching} onClick={props.onCancel}>取消</button>
+        <button type="submit" className="pi-env-primary-btn" disabled={!canSwitch}>
+          {switching && <LoaderCircle size={13} className="pi-loading-spinner" />}
+          <span>{switching ? "切换中…" : "切换环境"}</span>
+        </button>
+      </div>
+    </form>
   );
 }

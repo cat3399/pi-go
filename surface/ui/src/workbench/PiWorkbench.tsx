@@ -1,5 +1,5 @@
 import { type CSSProperties, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Folder, LoaderCircle, PanelLeft, Settings, SquareTerminal } from "lucide-react";
+import { Folder, LoaderCircle, PanelLeft, Settings } from "lucide-react";
 import type { ApplicationClient, ImageAttachment, ProjectInfo, SessionInfo, TranslationSettingsView, TranslationTranslateRequest } from "../contracts";
 import { HTTPApplicationClient, normalizeRemoteEndpoint } from "../http-client";
 import { readRemoteConnections, writeRemoteConnections, type RemoteConnection, type RemoteConnections } from "../remote-connections";
@@ -12,8 +12,9 @@ import { AuthGate } from "./AuthGate";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { DirectoryPicker } from "./DirectoryPicker";
-import { EnvironmentSwitcher } from "./EnvironmentSwitcher";
+import { TopbarActionsMenu } from "./TopbarActionsMenu";
 import { FilePreviewPanel } from "./FilePreviewPanel";
+import { ForkSessionDialog } from "./ForkSessionDialog";
 import {
   LOCAL_ENVIRONMENT_ID,
   isRemoteEnvironment,
@@ -184,8 +185,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     [openFileInEnvironment, previewExplicitEnvId],
   );
   const openTerminal = useCallback((id: string | null) => setSidePanel({ kind: "terminal", id }), []);
+  const toggleTerminal = useCallback(() => setSidePanel((current) => (current?.kind === "terminal" ? null : { kind: "terminal", id: null })), []);
   const [fileRefreshKey, setFileRefreshKey] = useState(0);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [forkTargetSession, setForkTargetSession] = useState<SessionInfo | null>(null);
   const [pointPicker, setPointPicker] = useState<"tree" | "fork" | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(hostKind === "mobile" && !initialRemote);
   const [streamingInputBehavior, setStreamingInputBehavior] = useState(readStreamingInputBehavior);
@@ -278,6 +281,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     && controller.status === "ready"
     && !settingsOpen
     && !projectPickerOpen
+    && forkTargetSession === null
     && pointPicker === null
     && !controller.sessionStatsOpen;
   const mobileGesturesEnabled = mobileGesturesAvailable && !sidePanel;
@@ -328,7 +332,12 @@ export function PiWorkbench(props: PiWorkbenchProps) {
 
   useEffect(() => {
     setSidePanel(null);
-  }, [client, activeEnvId, controller.workingDirectory]);
+    setForkTargetSession(null);
+  }, [client]);
+
+  useEffect(() => {
+    setSidePanel((current) => (current?.kind === "file" ? null : current));
+  }, [activeEnvId, controller.workingDirectory]);
 
   useEffect(() => {
     setSidePanel((current) => current?.kind === "terminal" ? null : current);
@@ -678,6 +687,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         onSelect={onSidebarSelectSession}
         onRename={controller.renameSession}
         onDelete={controller.deleteSession}
+        onForkTo={client.forkSessionTo ? setForkTargetSession : undefined}
         onOpenSettings={openSettings}
       />
       {sidebarOpen && (
@@ -701,26 +711,21 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             <div className="pi-topbar-title" title={title}>{title}</div>
             {controller.sessionRefreshing && <LoaderCircle className="pi-loading-spinner" size={15} aria-label="正在刷新会话" />}
           </div>
-          {(showEnvironmentSwitcher || showTerminalAction) && (
-            <div className="pi-topbar-actions">
-              {showEnvironmentSwitcher && (
-                <EnvironmentSwitcher
-                  environments={controller.environments}
-                  activeEnvironmentId={activeEnvId}
-                  sessionEnvironmentId={controller.sessionEnvironmentId}
-                  workingDirectory={controller.workingDirectory}
-                  hasActiveSession={controller.activeSessionId !== null}
-                  busy={controller.busy}
-                  readOnly={readOnly}
-                  browseDirectories={controller.browseDirectories}
-                  onSwitch={controller.switchEnvironment}
-                />
-              )}
-              {showTerminalAction && (
-                <button className="pi-icon-button" type="button" aria-label="打开终端" title="终端" aria-pressed={sidePanel?.kind === "terminal"} onClick={() => openTerminal(null)}><SquareTerminal size={17} /></button>
-              )}
-            </div>
-          )}
+          <TopbarActionsMenu
+            showTerminal={showTerminalAction}
+            terminalOpen={sidePanel?.kind === "terminal"}
+            onToggleTerminal={toggleTerminal}
+            showEnvironment={showEnvironmentSwitcher}
+            environments={controller.environments}
+            activeEnvironmentId={activeEnvId}
+            sessionEnvironmentId={controller.sessionEnvironmentId}
+            workingDirectory={controller.workingDirectory}
+            hasActiveSession={controller.activeSessionId !== null}
+            busy={controller.busy}
+            readOnly={readOnly}
+            browseDirectories={controller.browseDirectories}
+            onSwitchEnvironment={controller.switchEnvironment}
+          />
         </header>
 
         <section className={`pi-conversation ${empty ? "is-empty" : ""}`}>
@@ -732,6 +737,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
           ) : !empty && controller.activeSessionId ? (
             <MessageList
               cwd={controller.workingDirectory}
+              environments={controller.environments}
               onPreviewFile={openFile}
               peekLocalImage={localImageLoader.peek}
               resolveLocalImage={localImageLoader.resolve}
@@ -827,6 +833,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
           client={client}
           sessionId={controller.activeSessionId}
           selectedId={sidePanel.id}
+          environments={controller.environments}
           readOnly={Boolean(controller.runtimeState?.isPromptRunning || controller.runtimeState?.isStreaming || controller.runtimeState?.isCompacting || controller.runtimeState?.retryWaiting)}
           onSelect={openTerminal}
           onClose={() => setSidePanel(null)}
@@ -860,6 +867,20 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             await controller.addProject(path, envId);
             controller.beginNewSession(path, envId);
             setProjectPickerOpen(false);
+            closeMobileSidebar();
+          }}
+        />
+      )}
+      {forkTargetSession && (
+        <ForkSessionDialog
+          session={forkTargetSession}
+          environments={controller.environments}
+          localDefaultCwd={controller.snapshot?.defaultCwd}
+          browseDirectories={controller.browseDirectories}
+          onCancel={() => setForkTargetSession(null)}
+          onConfirm={async (envId, cwd) => {
+            await controller.forkSessionTo(forkTargetSession.id, envId, cwd);
+            setForkTargetSession(null);
             closeMobileSidebar();
           }}
         />

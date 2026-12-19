@@ -19,11 +19,11 @@ type worktreeHandlerAPI struct {
 	removeErr  error
 }
 
-func (api worktreeHandlerAPI) ListWorktrees(context.Context, string) (application.WorktreeList, error) {
+func (api worktreeHandlerAPI) ListWorktrees(context.Context, string, string) (application.WorktreeList, error) {
 	return api.listResult, api.listErr
 }
 
-func (api worktreeHandlerAPI) RemoveWorktree(context.Context, string, string, bool) error {
+func (api worktreeHandlerAPI) RemoveWorktree(context.Context, string, string, string, bool) error {
 	return api.removeErr
 }
 

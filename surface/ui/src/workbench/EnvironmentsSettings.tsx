@@ -1,15 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { Check, Copy, KeyRound, Pencil, Plus, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
+import { Check, Copy, Info, KeyRound, Pencil, Plus, RotateCw, Server, Terminal, Trash2 } from "lucide-react";
 import type {
   ApplicationClient,
   EnvironmentConfig,
   EnvironmentDriverKind,
   EnvironmentInfo,
-  EnvironmentStatus,
   WorkerPairingResult,
 } from "../contracts";
 import {
   LOCAL_ENVIRONMENT_ID,
+  environmentStatusLabel,
   formatWorkerPairingCommand,
   sortEnvironments,
 } from "../environments";
@@ -56,13 +56,6 @@ const DRIVER_LABELS: Record<EnvironmentDriverKind, string> = {
   ssh: "SSH",
   docker: "Docker",
   worker: "Worker",
-};
-
-const STATUS_LABELS: Record<EnvironmentStatus, string> = {
-  online: "在线",
-  offline: "离线",
-  connecting: "连接中",
-  error: "错误",
 };
 
 function emptyDraft(driver: EditableDriver = "ssh"): EnvironmentFormDraft {
@@ -203,6 +196,7 @@ function buildConfigFromDraft(draft: EnvironmentFormDraft): EnvironmentConfig {
 }
 
 function defaultHubOrigin(client: ApplicationClient, hubEndpoint?: string): string {
+  if (client.kind === "local") return "";
   const candidates = [hubEndpoint, client.kind === "remote" ? client.endpoint : ""];
   for (const candidate of candidates) {
     if (candidate && /^https?:\/\//i.test(candidate.trim())) {
@@ -215,7 +209,7 @@ function defaultHubOrigin(client: ApplicationClient, hubEndpoint?: string): stri
       return origin.replace(/\/+$/, "");
     }
   }
-  return "http://<hub-host>:30141";
+  return "";
 }
 
 function environmentSummary(item: EnvironmentInfo): string[] {
@@ -246,11 +240,13 @@ export function EnvironmentsSettings({
   hubEndpoint,
   onRefresh,
 }: EnvironmentsSettingsProps) {
+  const isLocalStandalone = client.kind === "local";
   const [localList, setLocalList] = useState<EnvironmentInfo[]>(liveEnvironments);
   const [loading, setLoading] = useState(liveEnvironments.length === 0);
   const [error, setError] = useState("");
   const [testingId, setTestingId] = useState("");
   const [removingId, setRemovingId] = useState("");
+  const [rotatingWorkerId, setRotatingWorkerId] = useState("");
   const [deleting, setDeleting] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
@@ -315,6 +311,7 @@ export function EnvironmentsSettings({
   };
 
   const openNewForm = (driver: EditableDriver = "ssh") => {
+    if (driver === "worker" && isLocalStandalone) return;
     setDraft(emptyDraft(driver));
     setFormError("");
     setTestFeedback(null);
@@ -344,6 +341,7 @@ export function EnvironmentsSettings({
       await refreshList().catch(() => undefined);
     } catch (testError) {
       setError(testError instanceof Error ? testError.message : String(testError));
+      void refreshList().catch(() => undefined);
     } finally {
       setTestingId("");
     }
@@ -356,6 +354,7 @@ export function EnvironmentsSettings({
     try {
       await client.deleteEnvironment(id);
       setRemovingId("");
+      setRotatingWorkerId((current) => (current === id ? "" : current));
       setLocalList((current) => current.filter((item) => item.id !== id));
       if (draft.editingId === id) closeForm();
       if (pairing?.environment.id === id) setPairing(null);
@@ -390,7 +389,7 @@ export function EnvironmentsSettings({
   };
 
   const runPairExistingWorker = async (item: EnvironmentInfo) => {
-    if (!client.createWorkerPairingToken) return;
+    if (isLocalStandalone || !client.createWorkerPairingToken) return;
     setTestingId(item.id);
     setError("");
     try {
@@ -399,6 +398,7 @@ export function EnvironmentsSettings({
         id: item.id,
         driver: "worker",
       });
+      setRotatingWorkerId("");
       setPairing(result);
       setCopiedCommand(false);
       upsertLocal(result.environment);
@@ -423,7 +423,11 @@ export function EnvironmentsSettings({
     }
 
     if (draft.driver === "worker") {
-      if (!client.createWorkerPairingToken) {
+      if (!draft.editingId && isLocalStandalone) {
+        setFormError("本地独立桌面模式未运行 HTTP Worker Hub，请在「连接」中连接到远程 pi-go web 后再配对 Worker");
+        return;
+      }
+      if (!draft.editingId && !client.createWorkerPairingToken) {
         setFormError("当前服务端不支持生成 Worker 配对令牌");
         return;
       }
@@ -434,7 +438,7 @@ export function EnvironmentsSettings({
           upsertLocal(saved);
           closeForm();
           await refreshList().catch(() => undefined);
-        } else {
+        } else if (client.createWorkerPairingToken) {
           const result = await client.createWorkerPairingToken(config);
           setPairing(result);
           setCopiedCommand(false);
@@ -498,16 +502,30 @@ export function EnvironmentsSettings({
             <span>添加 Docker</span>
           </button>
           {client.createWorkerPairingToken && (
-            <button type="button" onClick={() => openNewForm("worker")}>
+            <button
+              type="button"
+              disabled={isLocalStandalone}
+              title={isLocalStandalone ? "反向 Worker 需要 pi-go web Hub：请先在「连接」中连接到远程 pi-go web 服务" : undefined}
+              onClick={() => openNewForm("worker")}
+            >
               <KeyRound size={14} />
               <span>配对 Worker</span>
             </button>
           )}
         </div>
 
+        {isLocalStandalone && (
+          <div className="pi-env-local-notice" role="note">
+            <Info size={14} aria-hidden="true" />
+            <span>
+              当前为本地独立桌面模式，未启动 HTTP Worker WebSocket Hub。SSH 与 Docker 环境可直接使用；如需配对反向连接的 Worker 节点，请先在左侧「连接」中连接到远程 <code>pi-go web</code> 服务。
+            </span>
+          </div>
+        )}
+
         {error && <span role="alert" className="pi-settings-error">{error}</span>}
 
-        {pairing && (
+        {pairing && !isLocalStandalone && (
           <div className="pi-settings-card pi-agent-card pi-env-pairing-card" role="status">
             <div className="pi-model-section-title">
               <strong>Worker 配对命令 · {pairing.environment.name || pairing.environment.id}</strong>
@@ -545,22 +563,28 @@ export function EnvironmentsSettings({
 
             {!draft.editingId && (
               <div className="pi-env-driver-tabs" role="radiogroup" aria-label="环境驱动类型">
-                {(["ssh", "docker", "worker"] as EditableDriver[]).map((driver) => (
-                  <button
-                    key={driver}
-                    type="button"
-                    role="radio"
-                    aria-checked={draft.driver === driver}
-                    className={draft.driver === driver ? "is-active" : ""}
-                    onClick={() => {
-                      setDraft((current) => ({ ...current, driver }));
-                      setFormError("");
-                      setTestFeedback(null);
-                    }}
-                  >
-                    {DRIVER_LABELS[driver]}
-                  </button>
-                ))}
+                {(["ssh", "docker", "worker"] as EditableDriver[]).map((driver) => {
+                  const driverDisabled = driver === "worker" && isLocalStandalone;
+                  return (
+                    <button
+                      key={driver}
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.driver === driver}
+                      disabled={driverDisabled}
+                      title={driverDisabled ? "反向 Worker 需要连接到远程 pi-go web Hub" : undefined}
+                      className={draft.driver === driver ? "is-active" : ""}
+                      onClick={() => {
+                        if (driverDisabled) return;
+                        setDraft((current) => ({ ...current, driver }));
+                        setFormError("");
+                        setTestFeedback(null);
+                      }}
+                    >
+                      {DRIVER_LABELS[driver]}
+                    </button>
+                  );
+                })}
               </div>
             )}
 
@@ -759,7 +783,12 @@ export function EnvironmentsSettings({
                     onChange={(event) => setDraft((current) => ({ ...current, workerAllowedRoots: event.target.value }))}
                   />
                 </label>
-                <small>保存后将生成一次性配对令牌和 <code>pi-go worker</code> 启动命令。</small>
+                <small>
+                  {draft.editingId
+                    ? "保存配置不会轮换现有配对令牌；如需重新配对请使用卡片上的「重新配对」。"
+                    : "保存后将生成一次性配对令牌和 "}
+                  {!draft.editingId && <><code>pi-go worker</code> 启动命令。</>}
+                </small>
               </>
             )}
 
@@ -826,7 +855,7 @@ export function EnvironmentsSettings({
             {testFeedback && (
               <div className="pi-translation-preview" role="status">
                 <small>
-                  测试结果：{STATUS_LABELS[testFeedback.status]}
+                  测试结果：{environmentStatusLabel(testFeedback.status)}
                   {testFeedback.os || testFeedback.arch ? ` · ${[testFeedback.os, testFeedback.arch].filter(Boolean).join("/")}` : ""}
                   {testFeedback.homeDir ? ` · Home: ${testFeedback.homeDir}` : ""}
                 </small>
@@ -852,7 +881,7 @@ export function EnvironmentsSettings({
                       <strong>{item.name || item.id}</strong>
                       {item.name && item.name !== item.id && <code className="pi-env-id-code">{item.id}</code>}
                       <span className="pi-env-driver-pill">{DRIVER_LABELS[item.driver] ?? item.driver}</span>
-                      <span className={`pi-env-status-label is-${item.status}`}>{STATUS_LABELS[item.status] ?? item.status}</span>
+                      <span className={`pi-env-status-label is-${item.status}`}>{environmentStatusLabel(item.status)}</span>
                     </div>
                     <div className="pi-env-card-actions">
                       {client.testEnvironment && (
@@ -869,9 +898,14 @@ export function EnvironmentsSettings({
                       {!isLocal && item.driver === "worker" && client.createWorkerPairingToken && (
                         <button
                           type="button"
-                          disabled={busy || deleting}
-                          onClick={() => void runPairExistingWorker(item)}
-                          title="重新生成一次性配对令牌"
+                          disabled={busy || deleting || isLocalStandalone}
+                          onClick={() => {
+                            setRemovingId("");
+                            setRotatingWorkerId(item.id);
+                          }}
+                          title={isLocalStandalone
+                            ? "本地独立桌面模式无 Worker Hub，请连接到远程 pi-go web 后再重新配对"
+                            : "重新生成一次性配对令牌（会断开当前已连接的 Worker）"}
                         >
                           <Terminal size={13} />
                           <span>重新配对</span>
@@ -893,7 +927,10 @@ export function EnvironmentsSettings({
                           type="button"
                           disabled={busy || deleting}
                           aria-label={`删除环境 ${item.name || item.id}`}
-                          onClick={() => setRemovingId(item.id)}
+                          onClick={() => {
+                            setRotatingWorkerId("");
+                            setRemovingId(item.id);
+                          }}
                         >
                           <Trash2 size={13} />
                         </button>
@@ -912,6 +949,17 @@ export function EnvironmentsSettings({
 
                   {item.lastError && (
                     <span role="alert" className="pi-settings-error">{item.lastError}</span>
+                  )}
+
+                  {rotatingWorkerId === item.id && !isLocalStandalone && (
+                    <InlineConfirmation
+                      message={`重新生成“${item.name || item.id}”的配对令牌？旧令牌将立即失效，当前已连接的 Worker 会立即断开。`}
+                      confirmLabel="确认重新配对"
+                      cancelLabel="取消重新配对"
+                      working={busy}
+                      onConfirm={() => void runPairExistingWorker(item)}
+                      onCancel={() => setRotatingWorkerId("")}
+                    />
                   )}
 
                   {removingId === item.id && (

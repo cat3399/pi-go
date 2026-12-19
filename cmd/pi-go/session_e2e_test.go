@@ -143,15 +143,15 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 			encoded := string(payload.Messages[len(payload.Messages)-1].Content)
 			var content string
 			_ = json.Unmarshal([]byte(encoded), &content)
-			match := regexp.MustCompile(`Full output: ([^\s\]\n]+)`).FindStringSubmatch(content)
+			match := regexp.MustCompile(`Full output archived on Core as (pi-control-[^\s\)\]]+)`).FindStringSubmatch(content)
 			if len(match) != 2 {
-				t.Errorf("pi-go tool did not use its unified full-output file: %.200s", content)
+				t.Errorf("pi-go tool did not emit its unified Core artifact hint: %.400s", content)
 				text = "FAIL"
 				break
 			}
 			fullOutput = match[1]
 			toolName = "pi-go"
-			arguments = map[string]any{"args": []string{"artifact", "read", filepath.Base(fullOutput), "--offset", "1", "--limit", "8"}}
+			arguments = map[string]any{"args": []string{"artifact", "read", fullOutput, "--offset", "1", "--limit", "8"}}
 		case 6:
 			if !strings.Contains(string(payload.Messages[len(payload.Messages)-1].Content), original) {
 				t.Error("artifact read did not recover the original user correction")
@@ -243,9 +243,13 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 	if count != 9 {
 		t.Fatalf("model calls = %d", count)
 	}
-	data, err := os.ReadFile(artifact)
+	artifactPath := artifact
+	if !filepath.IsAbs(artifactPath) {
+		artifactPath = filepath.Join(agentDir, "artifacts", artifactPath)
+	}
+	data, err := os.ReadFile(artifactPath)
 	if err != nil || !bytes.Contains(data, []byte(prompt)) {
-		t.Fatal("unified bash artifact lost full history", err)
+		t.Fatal("unified Core artifact lost full history", err)
 	}
 	output := runBinary("session", "--file", file, "--json", "history", "search", original, "--view", "dialogue")
 	var found session.HistoryView

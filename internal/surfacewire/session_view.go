@@ -185,6 +185,25 @@ func ProjectEntry(entry session.Entry, deferThinking, deferMedia bool) (json.Raw
 			"timestamp": entry.Timestamp().UnixMilli(),
 		})
 	}
+	if change, ok := entry.EnvironmentChange(); ok {
+		text := fmt.Sprintf("Switched active environment to %s", change.EnvironmentID)
+		if change.CWD != "" {
+			text += fmt.Sprintf(" (%s)", change.CWD)
+		}
+		return marshalRaw(map[string]any{
+			"role":       "custom",
+			"customType": session.EnvironmentChangeType,
+			"content":    text,
+			"display":    true,
+			"details": map[string]any{
+				"environmentId": change.EnvironmentID,
+				"cwd":           change.CWD,
+				"pathStyle":     change.PathStyle,
+				"source":        change.Source,
+			},
+			"timestamp": entry.Timestamp().UnixMilli(),
+		})
+	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(entry.RawJSON(), &object); err != nil {
 		return nil, false, fmt.Errorf("decode session entry %s: %w", entry.ID(), err)

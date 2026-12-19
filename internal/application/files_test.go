@@ -27,7 +27,7 @@ func TestFileResourcesListAuthorizeAndUpload(t *testing.T) {
 	}
 	service := newFileTestService(t, root)
 
-	listed, err := service.ListFiles(context.Background(), root)
+	listed, err := service.ListFiles(context.Background(), "", root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,23 +44,23 @@ func TestFileResourcesListAuthorizeAndUpload(t *testing.T) {
 		if err := os.Symlink(outside, link); err != nil {
 			t.Fatal(err)
 		}
-		resource, err := service.ResolveFile(context.Background(), link, "")
+		resource, err := service.ResolveFile(context.Background(), "", link, "")
 		if err != nil || !resource.IsFile {
 			t.Fatalf("operator-selected symlink = %#v, %v", resource, err)
 		}
 	}
 
-	inspection, err := service.InspectUploadTargets(context.Background(), root, []string{"zeta.txt", "new.txt", "Alpha"})
+	inspection, err := service.InspectUploadTargets(context.Background(), "", root, []string{"zeta.txt", "new.txt", "Alpha"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(inspection.Conflicts) != 2 || len(inspection.NonReplaceable) != 1 || inspection.NonReplaceable[0] != "Alpha" {
 		t.Fatalf("upload inspection = %#v", inspection)
 	}
-	if _, err := service.SaveUploads(context.Background(), root, []UploadFile{{Name: "zeta.txt", Data: []byte("replacement")}}, UploadConflictError); !errors.Is(err, ErrUploadConflict) {
+	if _, err := service.SaveUploads(context.Background(), "", root, []UploadFile{{Name: "zeta.txt", Data: []byte("replacement")}}, UploadConflictError); !errors.Is(err, ErrUploadConflict) {
 		t.Fatalf("conflict error = %v", err)
 	}
-	result, err := service.SaveUploads(context.Background(), root, []UploadFile{
+	result, err := service.SaveUploads(context.Background(), "", root, []UploadFile{
 		{Name: "zeta.txt", Data: []byte("not-written")},
 		{Name: "new.txt", Data: []byte("new\n")},
 	}, UploadConflictSkip)
@@ -100,22 +100,22 @@ func TestDeleteFileRemovesOnlyOneAuthorizedEntry(t *testing.T) {
 	service := newFileTestService(t, root)
 	service.allowResourceRoot(protectedDirectory)
 
-	if err := service.DeleteFile(context.Background(), filePath); err != nil {
+	if err := service.DeleteFile(context.Background(), "", filePath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted file still exists: %v", err)
 	}
-	if err := service.DeleteFile(context.Background(), emptyDirectory); err != nil {
+	if err := service.DeleteFile(context.Background(), "", emptyDirectory); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(emptyDirectory); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted empty directory still exists: %v", err)
 	}
-	if err := service.DeleteFile(context.Background(), nonEmptyDirectory); !errors.Is(err, ErrDirectoryNotEmpty) {
+	if err := service.DeleteFile(context.Background(), "", nonEmptyDirectory); !errors.Is(err, ErrDirectoryNotEmpty) {
 		t.Fatalf("non-empty directory delete error = %v", err)
 	}
-	if err := service.DeleteFile(context.Background(), protectedDirectory); !errors.Is(err, ErrProtectedResourceRoot) {
+	if err := service.DeleteFile(context.Background(), "", protectedDirectory); !errors.Is(err, ErrProtectedResourceRoot) {
 		t.Fatalf("protected directory delete error = %v", err)
 	}
 
@@ -128,7 +128,7 @@ func TestDeleteFileRemovesOnlyOneAuthorizedEntry(t *testing.T) {
 		if err := os.Symlink(outside, link); err != nil {
 			t.Fatal(err)
 		}
-		if err := service.DeleteFile(context.Background(), link); err != nil {
+		if err := service.DeleteFile(context.Background(), "", link); err != nil {
 			t.Fatal(err)
 		}
 		if content, err := os.ReadFile(outside); err != nil || string(content) != "outside" {
@@ -153,19 +153,19 @@ func TestFileReadsDoNotDependOnConversationOrProjectCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"", "not-a-session", "01234567-89ab-4cde-8abc-0123456789ab"} {
-		resource, err := service.ResolveFile(context.Background(), path, id)
+		resource, err := service.ResolveFile(context.Background(), "", path, id)
 		if err != nil || !resource.IsFile || resource.Size != int64(len("outside workspace")) {
 			t.Fatalf("ResolveFile(%q) = %#v, %v", id, resource, err)
 		}
 	}
 	for _, path := range []string{"", "relative.txt"} {
-		if _, err := service.ResolveFile(context.Background(), path, ""); !errors.Is(err, ErrResourceAccessDenied) {
+		if _, err := service.ResolveFile(context.Background(), "", path, ""); !errors.Is(err, ErrResourceAccessDenied) {
 			t.Fatalf("invalid path %q: %v", path, err)
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := service.ResolveFile(ctx, path, ""); !errors.Is(err, context.Canceled) {
+	if _, err := service.ResolveFile(ctx, "", path, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled read: %v", err)
 	}
 }
@@ -177,19 +177,19 @@ func TestOutsideFileReadDoesNotGrantDirectoryOrMutationAccess(t *testing.T) {
 	if err := os.WriteFile(path, []byte("kept"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ResolveFile(context.Background(), path, ""); err != nil {
+	if _, err := service.ResolveFile(context.Background(), "", path, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.ListFiles(context.Background(), outside); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.ListFiles(context.Background(), "", outside); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("outside listing: %v", err)
 	}
-	if _, err := service.InspectUploadTargets(context.Background(), outside, []string{"notes.txt"}); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.InspectUploadTargets(context.Background(), "", outside, []string{"notes.txt"}); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("outside upload inspection: %v", err)
 	}
-	if _, err := service.SaveUploads(context.Background(), outside, []UploadFile{{Name: "notes.txt", Data: []byte("replacement")}}, UploadConflictOverwrite); !errors.Is(err, ErrResourceAccessDenied) {
+	if _, err := service.SaveUploads(context.Background(), "", outside, []UploadFile{{Name: "notes.txt", Data: []byte("replacement")}}, UploadConflictOverwrite); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("outside upload: %v", err)
 	}
-	if err := service.DeleteFile(context.Background(), path); !errors.Is(err, ErrResourceAccessDenied) {
+	if err := service.DeleteFile(context.Background(), "", path); !errors.Is(err, ErrResourceAccessDenied) {
 		t.Fatalf("outside deletion: %v", err)
 	}
 	content, err := os.ReadFile(path)

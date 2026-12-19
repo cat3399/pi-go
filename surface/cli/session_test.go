@@ -6,12 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/session"
 )
@@ -99,7 +103,16 @@ type stubExternalTarget struct {
 
 func (s stubExternalTarget) SessionID() string { return s.state.SessionID }
 func (s stubExternalTarget) Info() application.SessionInfo {
-	return application.SessionInfo{ID: s.state.SessionID, Backend: s.state.Backend.ID, CWD: s.state.CWD}
+	backendID := ""
+	if s.state.Backend != nil {
+		backendID = s.state.Backend.ID
+	}
+	return application.SessionInfo{
+		ID:            s.state.SessionID,
+		Backend:       backendID,
+		EnvironmentID: s.state.EnvironmentID,
+		CWD:           s.state.CWD,
+	}
 }
 func (s stubExternalTarget) LiveState() (application.State, error) { return s.state, nil }
 func (s stubExternalTarget) ReadHistoryView(session.HistoryViewQuery) (session.HistoryView, error) {
@@ -148,5 +161,189 @@ func TestSessionCLIInfoReadsExternalLiveState(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "model=antigravity/gemini-4-neon\n") {
 		t.Fatalf("unexpected text output: %s", stdout.String())
+	}
+}
+
+func TestSessionCLIInfoAndListTrailingFlagsAndEnvironmentFields(t *testing.T) {
+	ctx := context.Background()
+	agentDir := t.TempDir()
+	localCWD := t.TempDir()
+
+	// 1. Live session info with trailing `--json` and switched active environment.
+	controlEnv, closer, err := AttachExternalSession(stubExternalTarget{
+		state: application.State{
+			SessionID:           "acp-LIVEENV0123456789",
+			EnvironmentID:       env.LocalID,
+			CWD:                 localCWD,
+			ActiveEnvironmentID: "prod-ssh",
+			ActiveCWD:           "/srv/app",
+			ThinkingLevel:       "medium",
+			MessageCount:        3,
+			Backend: &application.BackendState{
+				ID:    "claude-code",
+				Model: "claude-sonnet-4-5",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+
+	t.Setenv("PI_SESSION_ID", "acp-LIVEENV0123456789")
+	t.Setenv("PI_SESSION_ENDPOINT", controlEnv["PI_SESSION_ENDPOINT"])
+	t.Setenv("PI_SESSION_TOKEN", controlEnv["PI_SESSION_TOKEN"])
+	t.Setenv("PI_SESSION_AGENT_DIR", agentDir)
+
+	var stdout, stderr bytes.Buffer
+	if code := RunSession(ctx, []string{"info", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("session info --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var liveInfo sessionLiveInfo
+	if err := json.Unmarshal(stdout.Bytes(), &liveInfo); err != nil {
+		t.Fatalf("decode session info --json: %v\nstdout=%s", err, stdout.String())
+	}
+	if liveInfo.EnvironmentID != env.LocalID || liveInfo.ActiveEnvironmentID != "prod-ssh" || liveInfo.ActiveCWD != "/srv/app" {
+		t.Fatalf("unexpected live environment info: %+v", liveInfo)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"info"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("session info text failed: code=%d stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{
+		"environment=local\n",
+		"active_environment=prod-ssh\n",
+		"cwd=" + localCWD + "\n",
+		"active_cwd=/srv/app\n",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("session info text missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// Trailing --json on `session list` works and includes live session environment.
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"list", "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("session list --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var listed []application.SessionInfo
+	if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil {
+		t.Fatalf("decode session list --json: %v\nstdout=%s", err, stdout.String())
+	}
+	if len(listed) == 0 || listed[0].ID != "acp-LIVEENV0123456789" || listed[0].EnvironmentID != env.LocalID {
+		t.Fatalf("unexpected session list --json: %+v", listed)
+	}
+
+	// Extra positional args still rejected for info/list.
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"info", "unexpected"}, strings.NewReader(""), &stdout, &stderr); code == 0 {
+		t.Fatalf("expected error for positional arg to session info")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"list", "unexpected"}, strings.NewReader(""), &stdout, &stderr); code == 0 {
+		t.Fatalf("expected error for positional arg to session list")
+	}
+
+	// 2. Saved offline session with switched remote (unconfigured/offline) active environment.
+	savedDir := filepath.Join(agentDir, "sessions", "saved")
+	mgr, err := session.CreateSessionManager(localCWD, savedDir, session.NewSessionOptions{
+		ID:            "saved-env-session",
+		EnvironmentID: env.LocalID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userMsg, err := llm.NewUserTextMessage("check remote status", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AppendLLMMessage(ctx, userMsg); err != nil {
+		t.Fatal(err)
+	}
+	replyBlock, err := llm.NewTextBlock("switched to offline worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := llm.AssistantProvenance{Provider: "openai", API: "openai-completions", Model: "gpt-5"}
+	assistantMsg, err := llm.NewAssistantTextMessage([]llm.TextBlock{replyBlock}, llm.FinishStop, llm.Usage{}, time.Now(), prov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AppendLLMMessage(ctx, assistantMsg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.AppendEnvironmentChangeContext(ctx, "offline-worker", "/remote/work", env.PathStylePOSIX); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	clearSessionControlEnv(t)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"info", "--id", "saved-env-session", "--agent-dir", agentDir, "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("offline session info --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var offlineInfo sessionLiveInfo
+	if err := json.Unmarshal(stdout.Bytes(), &offlineInfo); err != nil {
+		t.Fatalf("decode offline session info JSON: %v\nstdout=%s", err, stdout.String())
+	}
+	if offlineInfo.EnvironmentID != env.LocalID ||
+		offlineInfo.ActiveEnvironmentID != "offline-worker" ||
+		offlineInfo.ActiveCWD != "/remote/work" ||
+		!offlineInfo.ActiveEnvOffline {
+		t.Fatalf("unexpected offline session info: %+v", offlineInfo)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"info", "--id", "saved-env-session", "--agent-dir", agentDir}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("offline session info text failed: code=%d stderr=%s", code, stderr.String())
+	}
+	for _, want := range []string{
+		"environment=local\n",
+		"active_environment=offline-worker\n",
+		"active_env_offline=true\n",
+		"active_cwd=/remote/work\n",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("offline session info text missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	// Offline `session list` text includes environment column and `--json` works after `list`.
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"list", "--agent-dir", agentDir}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("offline session list text failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "saved-env-session\tlocal\t") {
+		t.Fatalf("offline session list text missing environment column:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSession(ctx, []string{"list", "--agent-dir", agentDir, "--json"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("offline session list --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var offlineListed []application.SessionInfo
+	if err := json.Unmarshal(stdout.Bytes(), &offlineListed); err != nil {
+		t.Fatalf("decode offline session list --json: %v\nstdout=%s", err, stdout.String())
+	}
+	if len(offlineListed) != 1 || offlineListed[0].ID != "saved-env-session" || offlineListed[0].EnvironmentID != env.LocalID {
+		t.Fatalf("unexpected offline session list: %+v", offlineListed)
+	}
+}
+
+func TestContextHandoffInstructionMentionsRemoteEnvironments(t *testing.T) {
+	if !strings.Contains(contextHandoffInstruction, "execution environments") {
+		t.Fatalf("contextHandoffInstruction missing multi-environment guidance: %q", contextHandoffInstruction)
 	}
 }

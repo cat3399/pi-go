@@ -32,11 +32,23 @@ const (
 // *ssh.Client, active Exec/PTY/FileIO refcounting, lazy connect/reconnect,
 // PGID-tracked process tree termination on cancel, and pooled SFTP v3 with
 // automatic POSIX shell fallback.
+type sshDialCall struct {
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	prevStatus Status
+	prevError  string
+	err        error
+}
+
+var errDialAllWaitersCanceled = errors.New("ssh dial canceled by callers")
+
 type SSHDriver struct {
 	mu              sync.Mutex
 	cfg             Config
 	info            Info
 	client          *ssh.Client
+	dialing         *sshDialCall
 	sftp            *sftpClient
 	sftpSession     *ssh.Session
 	sftpUnsupported bool
@@ -48,6 +60,7 @@ type SSHDriver struct {
 
 	dialTimeout       time.Duration
 	keepaliveInterval time.Duration
+	killTimeout       time.Duration
 	sshConfigPath     string // optional override (default ~/.ssh/config)
 	onStatusChange    func(Info)
 }
@@ -68,6 +81,7 @@ func NewSSHDriver(cfg Config) (*SSHDriver, error) {
 		cfg:               cloned,
 		dialTimeout:       defaultSSHDialTimeout,
 		keepaliveInterval: defaultSSHKeepalive,
+		killTimeout:       defaultSSHKillTimeout,
 		info: Info{
 			ID:          cloned.ID,
 			Name:        cloned.Name,
@@ -75,7 +89,7 @@ func NewSSHDriver(cfg Config) (*SSHDriver, error) {
 			Driver:      DriverSSH,
 			PathStyle:   PathStylePOSIX,
 			DefaultCWD:  cloned.DefaultCWD,
-			Status:      StatusOffline,
+			Status:      StatusReady,
 			Capabilities: Capabilities{
 				Exec:   true,
 				FileIO: true,
@@ -136,7 +150,8 @@ func (d *SSHDriver) EvictIfIdle(idleFor time.Duration) bool {
 		return false
 	}
 	client, sftpCli, sftpSess, stopCh := d.detachLocked()
-	d.info.Status = StatusOffline
+	d.info.Status = StatusReady
+	d.info.LastError = ""
 	infoCopy := d.info
 	infoCopy.Config = d.cfg.Redacted()
 	cb := d.onStatusChange
@@ -181,12 +196,27 @@ func closeSSHResources(client *ssh.Client, sftpCli *sftpClient, sftpSess *ssh.Se
 	}
 }
 
+func (d *SSHDriver) effectiveKillTimeout() time.Duration {
+	d.mu.Lock()
+	t := d.killTimeout
+	d.mu.Unlock()
+	if t <= 0 {
+		return defaultSSHKillTimeout
+	}
+	return t
+}
+
 func (d *SSHDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
+	dialing := d.dialing
+	d.dialing = nil
 	client, sftpCli, sftpSess, stopCh := d.detachLocked()
-	d.info.Status = StatusOffline
+	d.info.Status = StatusReady
 	d.mu.Unlock()
+	if dialing != nil {
+		dialing.cancel()
+	}
 	closeSSHResources(client, sftpCli, sftpSess, stopCh)
 	return nil
 }
@@ -354,6 +384,9 @@ func (d *SSHDriver) dialSSH(ctx context.Context) (*ssh.Client, error) {
 		}
 	}()
 
+	if clientCfg.Timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(clientCfg.Timeout))
+	}
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, clientCfg)
 	close(stopWatch)
 	if err != nil {
@@ -363,10 +396,15 @@ func (d *SSHDriver) dialSSH(ctx context.Context) (*ssh.Client, error) {
 		}
 		return nil, fmt.Errorf("ssh handshake %s: %w", addr, err)
 	}
+	if clientCfg.Timeout > 0 {
+		_ = conn.SetDeadline(time.Time{})
+	}
 	return ssh.NewClient(c, chans, reqs), nil
 }
 
 // acquireClient returns a connected pooled *ssh.Client and increments activeOps.
+// Concurrent callers share a single in-flight dial handshake, and caller context
+// cancellation restores the pre-dial status instead of poisoning StatusError.
 // The returned release function MUST be called exactly once when the operation finishes.
 func (d *SSHDriver) acquireClient(ctx context.Context) (*ssh.Client, func(), error) {
 	if ctx == nil {
@@ -376,54 +414,198 @@ func (d *SSHDriver) acquireClient(ctx context.Context) (*ssh.Client, func(), err
 		return nil, nil, interruptedErr(ctx)
 	}
 
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return nil, nil, ErrOffline
-	}
-	if d.client != nil {
-		cli := d.client
-		d.activeOps++
-		d.lastUsed = time.Now()
-		d.mu.Unlock()
-		return cli, d.makeRelease(), nil
-	}
-	d.info.Status = StatusConnecting
-	d.mu.Unlock()
+	for {
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return nil, nil, ErrOffline
+		}
+		if d.client != nil {
+			cli := d.client
+			d.activeOps++
+			d.lastUsed = time.Now()
+			d.mu.Unlock()
+			return cli, d.makeRelease(), nil
+		}
 
-	cli, err := d.dialSSH(ctx)
+		call := d.dialing
+		var (
+			startDial      bool
+			dialCtx        context.Context
+			connectingInfo Info
+			connectingCB   func(Info)
+		)
+		if call == nil {
+			var dialCancel context.CancelFunc
+			dialCtx, dialCancel = context.WithCancel(context.Background())
+			call = &sshDialCall{
+				done:       make(chan struct{}),
+				cancel:     dialCancel,
+				waiters:    1,
+				prevStatus: d.info.Status,
+				prevError:  d.info.LastError,
+			}
+			d.dialing = call
+			startDial = true
+			if d.info.Status != StatusConnecting {
+				d.info.Status = StatusConnecting
+				connectingInfo = d.info
+				connectingInfo.Config = d.cfg.Redacted()
+				connectingCB = d.onStatusChange
+			}
+		} else {
+			call.waiters++
+		}
+		d.mu.Unlock()
+
+		if connectingCB != nil {
+			connectingCB(connectingInfo)
+		}
+		if startDial {
+			go d.runSharedDial(call, dialCtx)
+		}
+
+		select {
+		case <-ctx.Done():
+			d.mu.Lock()
+			call.waiters--
+			shouldCancel := call.waiters == 0
+			var restoreInfo Info
+			var restoreCB func(Info)
+			if shouldCancel && d.dialing == call {
+				d.dialing = nil
+				restoreInfo, restoreCB = d.restoreStatusOnDialCancelLocked(call)
+			}
+			d.mu.Unlock()
+			if shouldCancel {
+				call.cancel()
+			}
+			if restoreCB != nil {
+				restoreCB(restoreInfo)
+			}
+			return nil, nil, interruptedErr(ctx)
+		case <-call.done:
+			d.mu.Lock()
+			call.waiters--
+			err := call.err
+			if ctx.Err() != nil {
+				d.mu.Unlock()
+				return nil, nil, interruptedErr(ctx)
+			}
+			if err != nil {
+				d.mu.Unlock()
+				if errors.Is(err, errDialAllWaitersCanceled) {
+					continue
+				}
+				return nil, nil, err
+			}
+			if d.closed {
+				d.mu.Unlock()
+				return nil, nil, ErrOffline
+			}
+			if d.client != nil {
+				cli := d.client
+				d.activeOps++
+				d.lastUsed = time.Now()
+				d.mu.Unlock()
+				return cli, d.makeRelease(), nil
+			}
+			d.mu.Unlock()
+		}
+	}
+}
+
+func (d *SSHDriver) restoreStatusOnDialCancelLocked(call *sshDialCall) (Info, func(Info)) {
+	if d.client != nil || d.closed || d.info.Status != StatusConnecting {
+		return Info{}, nil
+	}
+	restoreStatus := call.prevStatus
+	restoreErr := call.prevError
+	if restoreStatus == "" || restoreStatus == StatusConnecting || restoreStatus == StatusOnline {
+		restoreStatus = StatusReady
+		restoreErr = ""
+	}
+	d.info.Status = restoreStatus
+	d.info.LastError = restoreErr
+	out := d.info
+	out.Config = d.cfg.Redacted()
+	return out, d.onStatusChange
+}
+
+func (d *SSHDriver) runSharedDial(call *sshDialCall, dialCtx context.Context) {
+	defer close(call.done)
+	defer call.cancel()
+
+	cli, err := d.dialSSH(dialCtx)
 	if err != nil {
 		d.mu.Lock()
-		d.info.Status = StatusError
-		d.info.LastError = err.Error()
-		infoCopy := d.info
-		infoCopy.Config = d.cfg.Redacted()
-		cb := d.onStatusChange
+		var infoCopy Info
+		var cb func(Info)
+		if d.closed {
+			call.err = ErrOffline
+			if d.dialing == call {
+				d.dialing = nil
+			}
+		} else if d.dialing != call {
+			// All waiters already canceled and restored status.
+			call.err = errDialAllWaitersCanceled
+		} else {
+			d.dialing = nil
+			if dialCtx.Err() != nil {
+				call.err = errDialAllWaitersCanceled
+				infoCopy, cb = d.restoreStatusOnDialCancelLocked(call)
+			} else {
+				call.err = err
+				if d.client == nil {
+					d.info.Status = StatusError
+					d.info.LastError = err.Error()
+					infoCopy = d.info
+					infoCopy.Config = d.cfg.Redacted()
+					cb = d.onStatusChange
+				}
+			}
+		}
 		d.mu.Unlock()
 		if cb != nil {
 			cb(infoCopy)
 		}
-		return nil, nil, err
+		return
 	}
 
 	d.mu.Lock()
 	if d.closed {
+		if d.dialing == call {
+			d.dialing = nil
+		}
+		call.err = ErrOffline
 		d.mu.Unlock()
 		_ = cli.Close()
-		return nil, nil, ErrOffline
+		return
 	}
+	if d.dialing != call || dialCtx.Err() != nil {
+		var infoCopy Info
+		var cb func(Info)
+		if d.dialing == call {
+			d.dialing = nil
+			infoCopy, cb = d.restoreStatusOnDialCancelLocked(call)
+		}
+		call.err = errDialAllWaitersCanceled
+		d.mu.Unlock()
+		_ = cli.Close()
+		if cb != nil {
+			cb(infoCopy)
+		}
+		return
+	}
+	d.dialing = nil
 	if d.client != nil {
-		// Another goroutine raced and connected first; reuse theirs.
-		existing := d.client
-		d.activeOps++
-		d.lastUsed = time.Now()
 		d.mu.Unlock()
 		_ = cli.Close()
-		return existing, d.makeRelease(), nil
+		return
 	}
+
 	d.client = cli
 	d.sftpUnsupported = false
-	d.activeOps++
 	d.lastUsed = time.Now()
 	d.info.Status = StatusOnline
 	d.info.LastError = ""
@@ -442,7 +624,6 @@ func (d *SSHDriver) acquireClient(ctx context.Context) (*ssh.Client, func(), err
 	if cb != nil {
 		cb(infoCopy)
 	}
-	return cli, d.makeRelease(), nil
 }
 
 func (d *SSHDriver) makeRelease() func() {
@@ -464,16 +645,65 @@ func isSSHOpenChannelError(err error) bool {
 	return errors.As(err, &oce)
 }
 
-func (d *SSHDriver) invalidateClientIfIdle(broken *ssh.Client) bool {
+// detachClient unconditionally evicts broken from the driver if it is still the
+// active pooled client (even when activeOps > 0) and closes broken so stuck
+// channel reads/waits unblock immediately.
+func (d *SSHDriver) detachClient(broken *ssh.Client, reason error) bool {
+	if broken == nil {
+		return false
+	}
+	d.mu.Lock()
+	if d.client != broken {
+		d.mu.Unlock()
+		_ = broken.Close()
+		return false
+	}
+	client, sftpCli, sftpSess, stopCh := d.detachLocked()
+	var infoCopy Info
+	var cb func(Info)
+	if !d.closed {
+		if reason != nil {
+			d.info.Status = StatusError
+			d.info.LastError = reason.Error()
+		} else {
+			d.info.Status = StatusReady
+			d.info.LastError = ""
+		}
+		infoCopy = d.info
+		infoCopy.Config = d.cfg.Redacted()
+		cb = d.onStatusChange
+	}
+	d.mu.Unlock()
+
+	closeSSHResources(client, sftpCli, sftpSess, stopCh)
+	if cb != nil {
+		cb(infoCopy)
+	}
+	return true
+}
+
+func (d *SSHDriver) invalidateClientIfIdle(broken *ssh.Client, reason error) bool {
 	d.mu.Lock()
 	if d.client != broken || d.activeOps > 0 {
 		d.mu.Unlock()
 		return false
 	}
 	client, sftpCli, sftpSess, stopCh := d.detachLocked()
-	d.info.Status = StatusOffline
+	if reason != nil {
+		d.info.Status = StatusError
+		d.info.LastError = reason.Error()
+	} else {
+		d.info.Status = StatusReady
+		d.info.LastError = ""
+	}
+	infoCopy := d.info
+	infoCopy.Config = d.cfg.Redacted()
+	cb := d.onStatusChange
 	d.mu.Unlock()
 	closeSSHResources(client, sftpCli, sftpSess, stopCh)
+	if cb != nil {
+		cb(infoCopy)
+	}
 	return true
 }
 
@@ -487,16 +717,31 @@ func (d *SSHDriver) runKeepalive(cli *ssh.Client, stopCh <-chan struct{}, interv
 		case <-ticker.C:
 			_, _, err := cli.SendRequest("keepalive@openssh.com", true, nil)
 			if err != nil {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
 				d.mu.Lock()
-				if d.client == cli && d.activeOps == 0 {
-					client, sftpCli, sftpSess, sc := d.detachLocked()
-					d.info.Status = StatusOffline
-					d.info.LastError = err.Error()
+				if d.client != cli || d.closed {
 					d.mu.Unlock()
-					closeSSHResources(client, sftpCli, sftpSess, sc)
 					return
 				}
+				// SendRequest only returns non-nil err on transport death; detach
+				// immediately even when activeOps > 0 so status transitions honestly
+				// to StatusError, stalled ops unblock, and subsequent Acquire/Ping
+				// can reconnect cleanly.
+				client, sftpCli, sftpSess, sc := d.detachLocked()
+				d.info.Status = StatusError
+				d.info.LastError = fmt.Sprintf("ssh keepalive: %v", err)
+				infoCopy := d.info
+				infoCopy.Config = d.cfg.Redacted()
+				cb := d.onStatusChange
 				d.mu.Unlock()
+				closeSSHResources(client, sftpCli, sftpSess, sc)
+				if cb != nil {
+					cb(infoCopy)
+				}
 				return
 			}
 		}
@@ -520,7 +765,7 @@ func (d *SSHDriver) openSession(ctx context.Context) (*ssh.Client, *ssh.Session,
 		return nil, nil, nil, fmt.Errorf("ssh new session: %w", err)
 	}
 	// Pooled connection may be stale; invalidate only when no other ops are active.
-	if !d.invalidateClientIfIdle(cli) {
+	if !d.invalidateClientIfIdle(cli, nil) {
 		return nil, nil, nil, fmt.Errorf("ssh new session: %w", err)
 	}
 
@@ -532,7 +777,7 @@ func (d *SSHDriver) openSession(ctx context.Context) (*ssh.Client, *ssh.Session,
 	if err != nil {
 		release()
 		if !isSSHOpenChannelError(err) {
-			d.invalidateClientIfIdle(cli)
+			d.invalidateClientIfIdle(cli, err)
 		}
 		return nil, nil, nil, fmt.Errorf("ssh new session: %w", err)
 	}
@@ -561,7 +806,6 @@ func (d *SSHDriver) Ping(ctx context.Context) (Info, error) {
 	}
 	defer release()
 	defer sess.Close()
-	_ = cli
 
 	var stdout, stderr bytes.Buffer
 	sess.Stdout = &stdout
@@ -574,16 +818,24 @@ func (d *SSHDriver) Ping(ctx context.Context) (Info, error) {
 
 	select {
 	case <-ctx.Done():
+		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()
+		killTimeout := d.effectiveKillTimeout()
+		select {
+		case <-done:
+		case <-time.After(killTimeout):
+			d.detachClient(cli, fmt.Errorf("ssh ping cancel timed out waiting for remote session"))
+			select {
+			case <-done:
+			case <-time.After(killTimeout):
+			}
+		}
 		return d.SnapshotInfo(), interruptedErr(ctx)
 	case runErr := <-done:
 		if runErr != nil {
 			var exitErr *ssh.ExitError
 			if !errors.As(runErr, &exitErr) {
-				d.mu.Lock()
-				d.info.Status = StatusError
-				d.info.LastError = runErr.Error()
-				d.mu.Unlock()
+				d.detachClient(cli, runErr)
 				return d.SnapshotInfo(), runErr
 			}
 		}
@@ -633,48 +885,11 @@ func (d *SSHDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink) 
 	cfgDefaultCWD := d.cfg.DefaultCWD
 	d.mu.Unlock()
 
-	// CRITICAL SECURITY INVARIANT: Ignore req.InheritHostEnv and req.BaseEnv!
-	// Only send cfg.Env + req.EnvOverlay to the remote host.
-	overlay := mergeEnvOverlays(cfgEnv, req.EnvOverlay, false)
-
-	workDir := req.WorkingDir
-	if workDir == "" {
-		workDir = cfgDefaultCWD
-	}
-
-	var (
-		fullCmd   string
-		shellPath string
-	)
-	if len(req.Args) > 0 {
-		if strings.TrimSpace(req.Args[0]) == "" {
-			return ExitStatus{}, fmt.Errorf("%w: exec args[0] is empty", ErrInvalidConfig)
-		}
-		quoted := make([]string, len(req.Args))
-		for i, a := range req.Args {
-			quoted[i] = posixQuote(a)
-		}
-		fullCmd = "exec " + strings.Join(quoted, " ")
-		shellPath = "sh"
-	} else {
-		prefix := req.CommandPrefix
-		if prefix == "" {
-			prefix = cfgPrefix
-		}
-		shellPath = req.ShellPath
-		if shellPath == "" {
-			shellPath = cfgShell
-		}
-		if shellPath == "" {
-			shellPath = "sh"
-		}
-		fullCmd = prependCommandPrefix(prefix, req.Command)
-	}
-
 	token := generatePGIDToken()
-	script := buildPGIDWrappedCommand(token, workDir, overlay, fullCmd)
-	launcher := buildIsolatedPOSIXLauncher(shellPath, script)
-	remoteCmd := "exec sh -c " + posixQuote(launcher)
+	remoteCmd, err := buildSSHExecRemoteCmd(cfgEnv, cfgShell, cfgPrefix, cfgDefaultCWD, req, token)
+	if err != nil {
+		return ExitStatus{}, err
+	}
 
 	cli, sess, release, err := d.openSession(ctx)
 	if err != nil {
@@ -769,27 +984,50 @@ func (d *SSHDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink) 
 
 	var waitErr error
 	var interrupted error
+	canceled := false
+	killTimeout := d.effectiveKillTimeout()
 
 	select {
 	case waitErr = <-waitCh:
 	case <-ctx.Done():
+		canceled = true
 		interrupted = interruptedErr(ctx)
 		target, _ := tracker.wait(defaultMarkerWaitTimeout, waitDone)
 		d.killRemoteProcess(cli, sess, target)
 		select {
 		case waitErr = <-waitCh:
-		case <-time.After(defaultSSHKillTimeout):
+		case <-time.After(killTimeout):
+			d.detachClient(cli, fmt.Errorf("ssh exec cancel timed out waiting for remote session"))
 		}
 	case <-cancelSession:
+		canceled = true
 		target, _ := tracker.wait(defaultMarkerWaitTimeout, waitDone)
 		d.killRemoteProcess(cli, sess, target)
 		select {
 		case waitErr = <-waitCh:
-		case <-time.After(defaultSSHKillTimeout):
+		case <-time.After(killTimeout):
+			d.detachClient(cli, fmt.Errorf("ssh exec cancel timed out waiting for remote session"))
 		}
 	}
 
-	streamWG.Wait()
+	streamsDone := make(chan struct{})
+	go func() {
+		streamWG.Wait()
+		close(streamsDone)
+	}()
+	if canceled {
+		select {
+		case <-streamsDone:
+		case <-time.After(killTimeout):
+			d.detachClient(cli, fmt.Errorf("ssh exec stream drain timed out after cancellation"))
+			select {
+			case <-streamsDone:
+			case <-time.After(killTimeout):
+			}
+		}
+	} else {
+		<-streamsDone
+	}
 
 	if se := sinkErr.Load(); se != nil {
 		return interpretSSHWait(waitErr), *se
@@ -811,6 +1049,7 @@ func (d *SSHDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink) 
 }
 
 func (d *SSHDriver) killRemoteProcess(cli *ssh.Client, sess *ssh.Session, target remoteProcessTarget) {
+	killTimeout := d.effectiveKillTimeout()
 	if killCmd := buildProcessKillCommand(target); killCmd != "" && cli != nil {
 		done := make(chan struct{})
 		go func() {
@@ -822,13 +1061,90 @@ func (d *SSHDriver) killRemoteProcess(cli *ssh.Client, sess *ssh.Session, target
 		}()
 		select {
 		case <-done:
-		case <-time.After(defaultSSHKillTimeout):
+		case <-time.After(killTimeout):
 		}
 	}
 	if sess != nil {
 		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()
 	}
+}
+
+func buildSSHExecRemoteCmd(cfgEnv map[string]string, cfgShell, cfgPrefix, cfgDefaultCWD string, req ExecRequest, token string) (string, error) {
+	// CRITICAL SECURITY INVARIANT: Ignore req.InheritHostEnv and req.BaseEnv!
+	// Only send cfg.Env (minus UnsetEnv) + req.EnvOverlay to the remote host.
+	overlay := mergeEnvOverlaysWithUnset(cfgEnv, req.UnsetEnv, req.EnvOverlay, false)
+	unsetPrefix := posixUnsetPrefix(req.UnsetEnv, envEntriesToMap(overlay))
+
+	workDir := req.WorkingDir
+	if workDir == "" {
+		workDir = cfgDefaultCWD
+	}
+
+	var (
+		fullCmd   string
+		shellPath string
+	)
+	if len(req.Args) > 0 {
+		if strings.TrimSpace(req.Args[0]) == "" {
+			return "", fmt.Errorf("%w: exec args[0] is empty", ErrInvalidConfig)
+		}
+		quoted := make([]string, len(req.Args))
+		for i, a := range req.Args {
+			quoted[i] = posixQuote(a)
+		}
+		fullCmd = "exec " + strings.Join(quoted, " ")
+		shellPath = "sh"
+	} else {
+		prefix := req.CommandPrefix
+		if prefix == "" {
+			prefix = cfgPrefix
+		}
+		shellPath = req.ShellPath
+		if shellPath == "" {
+			shellPath = cfgShell
+		}
+		if shellPath == "" {
+			shellPath = "sh"
+		}
+		fullCmd = prependCommandPrefix(prefix, req.Command)
+	}
+
+	script := buildPGIDWrappedCommand(token, workDir, overlay, fullCmd)
+	launcher := unsetPrefix + buildIsolatedPOSIXLauncher(shellPath, script)
+	return "exec sh -c " + posixQuote(launcher), nil
+}
+
+func buildSSHPTYStartCmd(workDir, shellPath string, unsetEnv []string, overlay []string) string {
+	unsetPrefix := posixUnsetPrefix(unsetEnv, envEntriesToMap(overlay))
+	if workDir == "" && shellPath == "" && len(overlay) == 0 && unsetPrefix == "" {
+		return ""
+	}
+	var sb strings.Builder
+	if workDir != "" {
+		sb.WriteString("cd ")
+		sb.WriteString(posixQuote(workDir))
+		sb.WriteString(" || exit $?; ")
+	}
+	if unsetPrefix != "" {
+		sb.WriteString(unsetPrefix)
+	}
+	for _, entry := range overlay {
+		if k, v, ok := splitEnvEntry(entry); ok && isValidPOSIXEnvKey(k) {
+			sb.WriteString("export ")
+			sb.WriteString(k)
+			sb.WriteString("=")
+			sb.WriteString(posixQuote(v))
+			sb.WriteString("; ")
+		}
+	}
+	if shellPath != "" {
+		sb.WriteString("exec ")
+		sb.WriteString(posixQuote(shellPath))
+	} else {
+		sb.WriteString(`exec "${SHELL:-/bin/sh}"`)
+	}
+	return sb.String()
 }
 
 func interpretSSHWait(waitErr error) ExitStatus {
@@ -857,7 +1173,7 @@ func (d *SSHDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession, e
 	d.mu.Unlock()
 
 	// CRITICAL SECURITY INVARIANT: Ignore opts.InheritHostEnv and opts.BaseEnv!
-	overlay := mergeEnvOverlays(cfgEnv, opts.EnvOverlay, false)
+	overlay := mergeEnvOverlaysWithUnset(cfgEnv, opts.UnsetEnv, opts.EnvOverlay, false)
 
 	cli, sess, release, err := d.openSession(ctx)
 	if err != nil {
@@ -913,31 +1229,11 @@ func (d *SSHDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession, e
 	}
 
 	var startErr error
-	if workDir == "" && shellPath == "" && len(overlay) == 0 {
+	startCmd := buildSSHPTYStartCmd(workDir, shellPath, opts.UnsetEnv, overlay)
+	if startCmd == "" {
 		startErr = sess.Shell()
 	} else {
-		var sb strings.Builder
-		if workDir != "" {
-			sb.WriteString("cd ")
-			sb.WriteString(posixQuote(workDir))
-			sb.WriteString(" || exit $?; ")
-		}
-		for _, entry := range overlay {
-			if k, v, ok := splitEnvEntry(entry); ok && isValidPOSIXEnvKey(k) {
-				sb.WriteString("export ")
-				sb.WriteString(k)
-				sb.WriteString("=")
-				sb.WriteString(posixQuote(v))
-				sb.WriteString("; ")
-			}
-		}
-		if shellPath != "" {
-			sb.WriteString("exec ")
-			sb.WriteString(posixQuote(shellPath))
-		} else {
-			sb.WriteString(`exec "${SHELL:-/bin/sh}"`)
-		}
-		startErr = sess.Start(sb.String())
+		startErr = sess.Start(startCmd)
 	}
 	if startErr != nil {
 		_ = sess.Close()
@@ -1025,7 +1321,7 @@ func (d *SSHDriver) FileIO() FileIO {
 }
 
 func (d *SSHDriver) runShellFileOp(ctx context.Context, script string, stdin io.Reader, stdout io.Writer, stderr io.Writer) (ExitStatus, error) {
-	_, sess, release, err := d.openSession(ctx)
+	cli, sess, release, err := d.openSession(ctx)
 	if err != nil {
 		return ExitStatus{}, err
 	}
@@ -1046,7 +1342,16 @@ func (d *SSHDriver) runShellFileOp(ctx context.Context, script string, stdin io.
 	case <-ctx.Done():
 		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()
-		<-done
+		killTimeout := d.effectiveKillTimeout()
+		select {
+		case <-done:
+		case <-time.After(killTimeout):
+			d.detachClient(cli, fmt.Errorf("ssh file op cancel timed out waiting for remote session"))
+			select {
+			case <-done:
+			case <-time.After(killTimeout):
+			}
+		}
 		return ExitStatus{}, interruptedErr(ctx)
 	case waitErr := <-done:
 		st := interpretSSHWait(waitErr)
@@ -1058,7 +1363,7 @@ func (d *SSHDriver) runShellFileOp(ctx context.Context, script string, stdin io.
 }
 
 func (d *SSHDriver) streamShellFileOp(ctx context.Context, script string) (io.ReadCloser, error) {
-	_, sess, release, err := d.openSession(ctx)
+	cli, sess, release, err := d.openSession(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1074,6 +1379,8 @@ func (d *SSHDriver) streamShellFileOp(ctx context.Context, script string) (io.Re
 		return nil, err
 	}
 	return &sshStreamReadCloser{
+		driver:  d,
+		cli:     cli,
 		r:       stdout,
 		sess:    sess,
 		release: release,
@@ -1081,6 +1388,8 @@ func (d *SSHDriver) streamShellFileOp(ctx context.Context, script string) (io.Re
 }
 
 type sshStreamReadCloser struct {
+	driver    *SSHDriver
+	cli       *ssh.Client
 	r         io.Reader
 	sess      *ssh.Session
 	release   func()
@@ -1094,9 +1403,31 @@ func (s *sshStreamReadCloser) Read(p []byte) (int, error) {
 
 func (s *sshStreamReadCloser) Close() error {
 	s.closeOnce.Do(func() {
+		defer s.release()
+		_ = s.sess.Signal(ssh.SIGKILL)
 		_ = s.sess.Close()
-		_ = s.sess.Wait()
-		s.release()
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			_ = s.sess.Wait()
+		}()
+		killTimeout := defaultSSHKillTimeout
+		if s.driver != nil {
+			killTimeout = s.driver.effectiveKillTimeout()
+		}
+		select {
+		case <-waitDone:
+		case <-time.After(killTimeout):
+			if s.driver != nil {
+				s.driver.detachClient(s.cli, fmt.Errorf("ssh stream close timed out waiting for remote session"))
+			} else if s.cli != nil {
+				_ = s.cli.Close()
+			}
+			select {
+			case <-waitDone:
+			case <-time.After(killTimeout):
+			}
+		}
 	})
 	return s.closeErr
 }
@@ -1140,7 +1471,7 @@ func (d *SSHDriver) acquireSFTP(ctx context.Context) (*sftpClient, func(), error
 		if isSSHOpenChannelError(err) {
 			return nil, nil, fmt.Errorf("ssh sftp session: %w", err)
 		}
-		if !d.invalidateClientIfIdle(cli) {
+		if !d.invalidateClientIfIdle(cli, nil) {
 			return nil, nil, fmt.Errorf("ssh sftp session: %w", err)
 		}
 		cli, release, err = d.acquireClient(ctx)
@@ -1151,7 +1482,7 @@ func (d *SSHDriver) acquireSFTP(ctx context.Context) (*sftpClient, func(), error
 		if err != nil {
 			release()
 			if !isSSHOpenChannelError(err) {
-				d.invalidateClientIfIdle(cli)
+				d.invalidateClientIfIdle(cli, err)
 			}
 			return nil, nil, fmt.Errorf("ssh sftp session: %w", err)
 		}
@@ -1169,27 +1500,58 @@ func (d *SSHDriver) acquireSFTP(ctx context.Context) (*sftpClient, func(), error
 		release()
 		return nil, nil, err
 	}
-	if err := sess.RequestSubsystem("sftp"); err != nil {
+	if err := ctx.Err(); err != nil {
 		_ = sess.Close()
 		release()
-		if isSubsystemRejected(err) {
+		return nil, nil, interruptedErr(ctx)
+	}
+	stopReqWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-stopReqWatch:
+		}
+	}()
+	subErr := sess.RequestSubsystem("sftp")
+	close(stopReqWatch)
+	if subErr != nil {
+		_ = sess.Close()
+		release()
+		if isContextOrInterruptErr(ctx, subErr) {
+			return nil, nil, interruptedOrErr(ctx, subErr)
+		}
+		if isSubsystemRejected(subErr) {
 			d.mu.Lock()
-			if d.client == cli {
+			if d.client == cli && !d.closed {
 				d.sftpUnsupported = true
 			}
 			d.mu.Unlock()
 			return nil, nil, nil
 		}
-		return nil, nil, err
+		return nil, nil, subErr
 	}
 
 	sc, err := newSFTPClient(ctx, &sshSubsystemRWC{r: stdout, w: stdin, sess: sess})
 	if err != nil {
 		_ = sess.Close()
 		release()
-		// Subsystem started but didn't speak SFTP v3 cleanly; fall back to shell.
+		if isContextOrInterruptErr(ctx, err) {
+			return nil, nil, interruptedOrErr(ctx, err)
+		}
+		// Only permanently disable SFTP for this connection if the underlying
+		// SSH transport is still live and healthy (not on disconnect/cancel).
+		alive, canceled := probeSSHClientAlive(ctx, cli)
+		if canceled {
+			return nil, nil, interruptedErr(ctx)
+		}
+		if !alive {
+			d.invalidateClientIfIdle(cli, err)
+			return nil, nil, err
+		}
+		// Subsystem started on a healthy connection but didn't speak SFTP v3 cleanly; fall back to shell.
 		d.mu.Lock()
-		if d.client == cli {
+		if d.client == cli && !d.closed {
 			d.sftpUnsupported = true
 		}
 		d.mu.Unlock()
@@ -1213,6 +1575,51 @@ func (d *SSHDriver) acquireSFTP(ctx context.Context) (*sftpClient, func(), error
 	d.sftpSession = sess
 	d.mu.Unlock()
 	return sc, release, nil
+}
+
+func isContextOrInterruptErr(ctx context.Context, err error) bool {
+	return (ctx != nil && ctx.Err() != nil) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrInterrupted)
+}
+
+func interruptedOrErr(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return interruptedErr(ctx)
+	}
+	if errors.Is(err, ErrInterrupted) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrInterrupted, err)
+}
+
+func probeSSHClientAlive(ctx context.Context, cli *ssh.Client) (alive bool, canceled bool) {
+	if cli == nil {
+		return false, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, true
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := cli.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	select {
+	case <-probeCtx.Done():
+		if ctx.Err() != nil {
+			return false, true
+		}
+		return false, false
+	case err := <-done:
+		return err == nil, false
+	}
 }
 
 func (d *SSHDriver) resetSFTP(broken *sftpClient) {

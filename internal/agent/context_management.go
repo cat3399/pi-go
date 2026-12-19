@@ -480,9 +480,9 @@ func (s *AgentSession) prepareContextReminder(ctx context.Context, snapshot *Tur
 		fresh := s.contextReminderKey != key || level > s.contextReminderLevel
 		s.unlockLifecycle()
 		if fresh {
-			text := fmt.Sprintf("This context window has approximately %d tokens remaining. If that is enough to finish the current task, finish and deliver the result. Otherwise, submit a brief handoff before the context fills up and continue in a new window. %s", status.RemainingTokens, instructions.Handoff)
+			text := fmt.Sprintf("This context window has approximately %d tokens remaining. If that is enough to finish the current task, finish and deliver the result. Otherwise, submit a brief handoff before the context fills up (noting active and relevant execution environments and paths if multiple environments were used) and continue in a new window. %s", status.RemainingTokens, instructions.Handoff)
 			if urgent {
-				text = fmt.Sprintf("Only approximately %d tokens remain in this context window, at or below the handoff threshold. Use your existing tools to submit a brief handoff now, then continue the task in a new window. %s", status.RemainingTokens, instructions.Handoff)
+				text = fmt.Sprintf("Only approximately %d tokens remain in this context window, at or below the handoff threshold. Use your existing tools to submit a brief handoff now (noting active and relevant execution environments and paths if multiple environments were used), then continue the task in a new window. %s", status.RemainingTokens, instructions.Handoff)
 			}
 			notice, err := agentmsg.NewCustom(agentmsg.CustomSpec{CustomType: "pi-go.context-notice", StringContent: &text, At: time.Now()})
 			if err != nil {

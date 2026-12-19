@@ -23,10 +23,14 @@ import (
 // agent/session state or provider tool-call identifiers.
 type FilesystemSuite struct {
 	workingDir       string
+	rawWorkingDir    string
 	env              env.Driver
+	envResolver      func(ctx context.Context) (env.Driver, error)
+	envID            string
 	maxLines         int
 	maxBytes         int
 	maxTextUnits     int64
+	maxEditBytes     int64
 	maxImagePixels   int64
 	maxImageBytes    int
 	autoResizeImages bool
@@ -47,51 +51,105 @@ func NewFilesystemSuite(options FilesystemOptions) (*FilesystemSuite, error) {
 	if options.AutoResizeImages != nil {
 		autoResizeImages = *options.AutoResizeImages
 	}
-	if isRemoteEnv(options.Env) {
-		workingDir := env.CleanPath(options.Env.PathStyle(), options.WorkingDir)
-		return &FilesystemSuite{
-			workingDir: workingDir, env: options.Env, maxLines: options.MaxLines, maxBytes: options.MaxBytes,
-			maxTextUnits: options.MaxTextUnits, maxImagePixels: options.MaxImagePixels, maxImageBytes: options.MaxImageBytes,
-			autoResizeImages: autoResizeImages, mutations: builtInFileMutations,
-		}, nil
+
+	initialDriver := options.Env
+	deferred := initialDriver == nil && options.EnvResolver != nil
+	knownRemote := isRemoteEnv(initialDriver) ||
+		(deferred && strings.TrimSpace(options.EnvID) != "" && env.NormalizeID(options.EnvID) != env.LocalID)
+
+	var workingDir string
+	switch {
+	case knownRemote:
+		workingDir = options.WorkingDir
+		if initialDriver != nil {
+			workingDir = env.CleanPath(initialDriver.PathStyle(), options.WorkingDir)
+		}
+	case deferred:
+		workingDir = options.WorkingDir
+	default:
+		absDir, absErr := filepath.Abs(options.WorkingDir)
+		if absErr != nil {
+			return nil, fmt.Errorf("%w: resolve working directory: %w", ErrInvalidFilesystemOptions, absErr)
+		}
+		info, statErr := os.Stat(absDir)
+		if statErr != nil {
+			return nil, fmt.Errorf("%w: inspect working directory: %w", ErrInvalidFilesystemOptions, statErr)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: working directory is not a directory", ErrInvalidFilesystemOptions)
+		}
+		workingDir = filepath.Clean(absDir)
+		if initialDriver == nil {
+			initialDriver = env.NewLocalDriver(env.Config{
+				ID:         env.LocalID,
+				Driver:     env.DriverLocal,
+				DefaultCWD: workingDir,
+			})
+		}
 	}
-	workingDir, err := filepath.Abs(options.WorkingDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: resolve working directory: %w", ErrInvalidFilesystemOptions, err)
-	}
-	info, err := os.Stat(workingDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: inspect working directory: %w", ErrInvalidFilesystemOptions, err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("%w: working directory is not a directory", ErrInvalidFilesystemOptions)
-	}
+
 	return &FilesystemSuite{
-		workingDir: filepath.Clean(workingDir), env: options.Env, maxLines: options.MaxLines, maxBytes: options.MaxBytes,
-		maxTextUnits: options.MaxTextUnits, maxImagePixels: options.MaxImagePixels, maxImageBytes: options.MaxImageBytes,
-		autoResizeImages: autoResizeImages, mutations: builtInFileMutations,
-		openReadFile: openRegularReadFile, openSearchFile: openBoundedRegularSearchFile,
-		readSearchDir: os.ReadDir,
+		workingDir:       workingDir,
+		rawWorkingDir:    options.WorkingDir,
+		env:              initialDriver,
+		envResolver:      options.EnvResolver,
+		envID:            strings.TrimSpace(options.EnvID),
+		maxLines:         options.MaxLines,
+		maxBytes:         options.MaxBytes,
+		maxTextUnits:     options.MaxTextUnits,
+		maxEditBytes:     DefaultMaxEditBytes,
+		maxImagePixels:   options.MaxImagePixels,
+		maxImageBytes:    options.MaxImageBytes,
+		autoResizeImages: autoResizeImages,
+		mutations:        builtInFileMutations,
+		openSearchFile:   openBoundedRegularSearchFile,
+		readSearchDir:    os.ReadDir,
 	}, nil
 }
 
-func (s *FilesystemSuite) isRemote() bool {
-	return s != nil && isRemoteEnv(s.env)
-}
-
-func (s *FilesystemSuite) envID() string {
-	if s == nil || s.env == nil {
-		return env.LocalID
+func (s *FilesystemSuite) resolveDriver(ctx context.Context) (env.Driver, error) {
+	if s == nil {
+		return nil, errors.New("filesystem suite is nil")
 	}
-	return env.NormalizeID(s.env.ID())
+	if s.envResolver != nil {
+		driver, err := s.envResolver(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if driver == nil {
+			return nil, fmt.Errorf("%w: resolved environment driver is nil", env.ErrInvalidConfig)
+		}
+		return driver, nil
+	}
+	if s.env != nil {
+		return s.env, nil
+	}
+	return env.NewLocalDriver(env.Config{
+		ID:         env.LocalID,
+		Driver:     env.DriverLocal,
+		DefaultCWD: s.workingDir,
+	}), nil
 }
 
-func (s *FilesystemSuite) localMutationKey(path string) (string, error) {
-	canonical, err := resolveMutationDestination(filepath.Clean(path))
+func (s *FilesystemSuite) workingDirForDriver(driver env.Driver) (string, error) {
+	if isRemoteEnv(driver) {
+		return env.CleanPath(driver.PathStyle(), s.rawWorkingDir), nil
+	}
+	if s.workingDir != "" && filepath.IsAbs(s.workingDir) {
+		return s.workingDir, nil
+	}
+	absDir, err := filepath.Abs(s.rawWorkingDir)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: resolve working directory: %w", ErrFilesystemPath, err)
 	}
-	return formatMutationKey(s.envID(), canonical), nil
+	return filepath.Clean(absDir), nil
+}
+
+func (s *FilesystemSuite) effectiveMaxEditBytes() int64 {
+	if s != nil && s.maxEditBytes > 0 {
+		return s.maxEditBytes
+	}
+	return DefaultMaxEditBytes
 }
 
 func (s *FilesystemSuite) WorkingDir() string {
@@ -247,32 +305,93 @@ func (s *FilesystemSuite) Write(ctx context.Context, input WriteInput) (ToolResu
 	if err := validText("content", input.Content); err != nil {
 		return inputError(err)
 	}
-	if s.isRemote() {
-		return s.writeRemote(ctx, input)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	path, err := resolveToolPath(s.workingDir, input.Path)
+	fio, err := driverFileIO(driver)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
+	}
+	baseDir, err := s.workingDirForDriver(driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	key, err := s.localMutationKey(path)
+	targetPath, err := resolveToolPathForDriver(ctx, driver, baseDir, input.Path)
 	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
 		return ToolResult{}, err
 	}
+	key, canonicalPath, err := resolveMutationKeyForDriver(ctx, driver, targetPath)
+	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
+		return ToolResult{}, err
+	}
+
+	style := driver.PathStyle()
+	remote := isRemoteEnv(driver)
 	err = s.mutations.with(ctx, key, func() error {
-		if err := context.Cause(ctx); err != nil {
-			return errors.Join(ErrOperationCancelled, err)
+		if err := contextFailure(ctx); err != nil {
+			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return fmt.Errorf("create parent directory: %w", err)
+		// Resolve destination again under the mutation lock in case a symlink was created/updated.
+		_, writeTarget, keyErr := resolveMutationKeyForDriver(ctx, driver, targetPath)
+		if keyErr != nil {
+			return keyErr
 		}
-		if err := context.Cause(ctx); err != nil {
-			return errors.Join(ErrOperationCancelled, err)
+		if writeTarget == "" {
+			writeTarget = canonicalPath
 		}
-		if err := os.WriteFile(path, []byte(input.Content), 0o666); err != nil {
+		for _, candidate := range []string{targetPath, writeTarget} {
+			parent := env.DirPath(style, candidate)
+			if parent != "" && parent != "." && parent != candidate {
+				if mkErr := fio.MkdirAll(ctx, parent, 0o755); mkErr != nil {
+					return fmt.Errorf("create parent directory: %w", mkErr)
+				}
+			}
+		}
+		if err := contextFailure(ctx); err != nil {
+			return err
+		}
+
+		perm := fs.FileMode(0o644)
+		existingFound := false
+		if existing, statErr := fio.Stat(ctx, writeTarget); statErr == nil {
+			if existing.IsDir {
+				return fmt.Errorf("write file: %s is a directory", input.Path)
+			}
+			existingFound = true
+			if existing.Mode.Perm() != 0 {
+				perm = existing.Mode.Perm()
+			}
+		} else if !isNotExistError(statErr) {
+			if failure := contextFailure(ctx); failure != nil {
+				return failure
+			}
+			return fmt.Errorf("inspect destination: %w", statErr)
+		}
+
+		// Atomic rename on POSIX can overwrite a read-only file in a writable
+		// directory; preserve effective local write-permission checks without
+		// truncating or modifying mtime when permission is denied.
+		if !remote && existingFound {
+			if permErr := checkLocalFileWritable(writeTarget); permErr != nil {
+				return fmt.Errorf("write file: %w", permErr)
+			}
+		}
+
+		if err := fio.WriteAtomic(ctx, writeTarget, strings.NewReader(input.Content), perm); err != nil {
+			if failure := contextFailure(ctx); failure != nil {
+				return failure
+			}
 			return fmt.Errorf("write file: %w", err)
 		}
-		if err := context.Cause(ctx); err != nil {
-			return errors.Join(ErrOperationCancelled, err)
+		if err := contextFailure(ctx); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -285,54 +404,15 @@ func (s *FilesystemSuite) Write(ctx context.Context, input WriteInput) (ToolResu
 	return ToolResult{Text: fmt.Sprintf("Successfully wrote %d bytes to %s", length, input.Path)}, nil
 }
 
-func resolveMutationDestination(requested string) (string, error) {
-	current := filepath.Clean(requested)
-	for depth := 0; depth < 255; depth++ {
-		info, err := os.Lstat(current)
-		if errors.Is(err, fs.ErrNotExist) {
-			return resolveMissingDestination(current)
-		}
-		if err != nil {
-			return "", fmt.Errorf("inspect destination: %w", err)
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			resolved, resolveErr := filepath.EvalSymlinks(current)
-			if resolveErr != nil {
-				return "", fmt.Errorf("%w: resolve destination: %w", ErrFilesystemPath, resolveErr)
-			}
-			return filepath.Clean(resolved), nil
-		}
-		link, readErr := os.Readlink(current)
-		if readErr != nil {
-			return "", fmt.Errorf("%w: read destination symlink: %w", ErrFilesystemPath, readErr)
-		}
-		if filepath.IsAbs(link) {
-			current = filepath.Clean(link)
-		} else {
-			current = filepath.Join(filepath.Dir(current), link)
-		}
+// checkLocalFileWritable opens an existing local file O_WRONLY without O_TRUNC
+// or O_CREAT so the OS enforces effective permissions (e.g. 0444 or 0002 owner
+// denial) without altering file contents or mtime.
+func checkLocalFileWritable(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
 	}
-	return "", fmt.Errorf("%w: too many destination symlinks", ErrFilesystemPath)
-}
-
-func resolveMissingDestination(destination string) (string, error) {
-	parent := filepath.Dir(destination)
-	remainder := filepath.Base(destination)
-	for {
-		resolved, err := filepath.EvalSymlinks(parent)
-		if err == nil {
-			return filepath.Join(resolved, remainder), nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", fmt.Errorf("%w: resolve destination parent: %w", ErrFilesystemPath, err)
-		}
-		next := filepath.Dir(parent)
-		if next == parent {
-			return filepath.Clean(destination), nil
-		}
-		remainder = filepath.Join(filepath.Base(parent), remainder)
-		parent = next
-	}
+	return f.Close()
 }
 
 func operationErrorText(err error) string {

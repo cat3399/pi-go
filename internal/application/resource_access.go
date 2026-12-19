@@ -208,68 +208,8 @@ func (s *Service) allowResourceRootInEnv(envID string, style env.PathStyle, root
 }
 
 func (s *Service) authorizeResourcePath(target string, mustExist bool) (string, error) {
-	target = strings.TrimSpace(target)
-	if target == "" || !filepath.IsAbs(target) {
-		return "", ErrResourceAccessDenied
-	}
-	resolved := filepath.Clean(target)
-	roots, err := s.resourceRoots()
-	if err != nil {
-		return "", err
-	}
-	allowed := false
-	for _, root := range roots {
-		if resourcePathWithin(root, resolved) {
-			allowed = true
-			break
-		}
-		if realRoot, rootErr := filepath.EvalSymlinks(root); rootErr == nil && resourcePathWithin(realRoot, resolved) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return "", ErrResourceAccessDenied
-	}
-	if !mustExist {
-		existing := resolved
-		for {
-			realExisting, evalErr := filepath.EvalSymlinks(existing)
-			if evalErr == nil {
-				relativeTail, relativeErr := filepath.Rel(existing, resolved)
-				if relativeErr != nil || filepath.IsAbs(relativeTail) || relativeTail == ".." || strings.HasPrefix(relativeTail, ".."+string(filepath.Separator)) {
-					return "", ErrResourceAccessDenied
-				}
-				realResolved := filepath.Clean(filepath.Join(realExisting, relativeTail))
-				for _, root := range roots {
-					realRoot, rootErr := filepath.EvalSymlinks(root)
-					if rootErr == nil && resourcePathWithin(realRoot, realResolved) {
-						return realResolved, nil
-					}
-				}
-				return "", ErrResourceAccessDenied
-			}
-			if !errors.Is(evalErr, os.ErrNotExist) {
-				return "", evalErr
-			}
-			parent := filepath.Dir(existing)
-			if parent == existing {
-				return "", ErrResourceAccessDenied
-			}
-			existing = parent
-		}
-	}
-	realTarget, err := filepath.EvalSymlinks(resolved)
-	if err != nil {
-		return "", err
-	}
-	for _, root := range roots {
-		realRoot, rootErr := filepath.EvalSymlinks(root)
-		if rootErr == nil && resourcePathWithin(realRoot, realTarget) {
-			return realTarget, nil
-		}
-	}
-	return "", ErrResourceAccessDenied
+	_, resolved, err := s.authorizeResourcePathInEnv(context.Background(), env.LocalID, target, mustExist)
+	return resolved, err
 }
 
 func (s *Service) authorizeResourcePathInEnv(ctx context.Context, envID, target string, mustExist bool) (env.Driver, string, error) {
@@ -277,28 +217,11 @@ func (s *Service) authorizeResourcePathInEnv(ctx context.Context, envID, target 
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	rawEnvID := strings.TrimSpace(envID)
-	if rawEnvID != "" {
-		if err := env.ValidateID(rawEnvID); err != nil {
-			return nil, "", err
-		}
+	normID, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return nil, "", err
 	}
-	normID := env.NormalizeID(rawEnvID)
-	if normID == env.LocalID {
-		resolved, err := s.authorizeResourcePath(target, mustExist)
-		if err != nil {
-			return nil, "", err
-		}
-		var driver env.Driver
-		if s.envs != nil {
-			driver, _ = s.envs.Acquire(ctx, env.LocalID)
-		}
-		return driver, resolved, nil
-	}
-	if s == nil || s.envs == nil {
-		return nil, "", errors.New("environment manager is unavailable")
-	}
-	driver, err := s.envs.Acquire(ctx, normID)
+	driver, err := s.acquireEnvDriver(ctx, normID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -413,14 +336,6 @@ func (s *Service) authorizeResourcePathInEnv(ctx context.Context, envID, target 
 		return driver, realTarget, nil
 	}
 	return nil, "", ErrResourceAccessDenied
-}
-
-func resourcePathWithin(root, target string) bool {
-	relative, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
-	if err != nil {
-		return false
-	}
-	return relative == "." || relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
 }
 
 func uniqueCleanPaths(values []string) []string {

@@ -33,12 +33,7 @@ func handleFileIndex(api application.API) http.HandlerFunc {
 		if search == "" && !query.Has("q") {
 			search = query.Get("query")
 		}
-		var result application.FileIndexResult
-		if envID == env.LocalID {
-			result, err = api.QueryFileIndex(request.Context(), cwd, search)
-		} else {
-			result, err = api.QueryFileIndexInEnv(request.Context(), envID, cwd, search)
-		}
+		result, err := api.QueryFileIndex(request.Context(), envID, cwd, search)
 		if err != nil {
 			writeFileResourceError(writer, err)
 			return
@@ -63,12 +58,7 @@ func handleGitStatus(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var result application.GitStatus
-		if envID == env.LocalID {
-			result, err = api.GetGitStatus(request.Context(), cwd)
-		} else {
-			result, err = api.GetGitStatusInEnv(request.Context(), envID, cwd)
-		}
+		result, err := api.GetGitStatus(request.Context(), envID, cwd)
 		if err != nil {
 			writeFileResourceError(writer, err)
 			return
@@ -94,12 +84,7 @@ func handleGitDiff(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var result application.GitFileDiff
-		if envID == env.LocalID {
-			result, err = api.GetGitFileDiff(request.Context(), cwd, filePath)
-		} else {
-			result, err = api.GetGitFileDiffInEnv(request.Context(), envID, cwd, filePath)
-		}
+		result, err := api.GetGitFileDiff(request.Context(), envID, cwd, filePath)
 		if err != nil {
 			writeFileResourceError(writer, err)
 			return

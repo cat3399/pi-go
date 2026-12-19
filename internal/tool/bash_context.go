@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -90,36 +91,71 @@ func cloneBashExecutionContext(execution BashExecutionContext) BashExecutionCont
 	return execution
 }
 
-func (b *Bash) resolveExecutionContext(execution BashExecutionContext) (string, []string, error) {
-	remote := isRemoteEnv(b.env)
-	workingDir := b.workingDir
+type resolvedBashExecution struct {
+	driver     env.Driver
+	remote     bool
+	workingDir string
+	shellPath  string
+	baseEnv    []string // non-nil for local drivers; ALWAYS nil for remote drivers
+	envOverlay []string // sorted K=V overlay
+	mergedEnv  []string // full merged env for custom Runner injection
+}
+
+func (b *Bash) resolveExecutionForDriver(driver env.Driver, execution BashExecutionContext) (resolvedBashExecution, error) {
+	remote := isRemoteEnv(driver)
+	style := env.LocalPathStyle()
+	if driver != nil {
+		style = driver.PathStyle()
+	}
+	foldCase := runtime.GOOS == "windows"
+	if remote {
+		foldCase = style == env.PathStyleWindows
+	}
+
+	var baseDir string
+	if remote {
+		baseDir = env.CleanPath(style, b.rawWorkingDir)
+	} else {
+		baseDir = b.workingDir
+		if baseDir == "" {
+			baseDir = b.rawWorkingDir
+		}
+		if !filepath.IsAbs(baseDir) {
+			absolute, err := filepath.Abs(baseDir)
+			if err != nil {
+				return resolvedBashExecution{}, fmt.Errorf("%w: resolve working directory: %v", ErrInvalidBashInput, err)
+			}
+			baseDir = filepath.Clean(absolute)
+		}
+	}
+
+	workingDir := baseDir
 	if execution.WorkingDir != "" {
 		if err := validateExecutionText("working directory", execution.WorkingDir); err != nil {
-			return "", nil, err
+			return resolvedBashExecution{}, err
 		}
 		if remote {
-			style := b.env.PathStyle()
 			if env.IsAbsPath(style, execution.WorkingDir) {
 				workingDir = env.CleanPath(style, execution.WorkingDir)
 			} else {
-				workingDir = env.JoinPath(style, b.workingDir, execution.WorkingDir)
+				workingDir = env.JoinPath(style, baseDir, execution.WorkingDir)
 			}
 		} else {
 			workingDir = execution.WorkingDir
 			if !filepath.IsAbs(workingDir) {
-				workingDir = filepath.Join(b.workingDir, workingDir)
+				workingDir = filepath.Join(baseDir, workingDir)
 			}
 			absolute, err := filepath.Abs(workingDir)
 			if err != nil {
-				return "", nil, fmt.Errorf("%w: resolve working directory: %v", ErrInvalidBashInput, err)
+				return resolvedBashExecution{}, fmt.Errorf("%w: resolve working directory: %v", ErrInvalidBashInput, err)
 			}
 			workingDir = filepath.Clean(absolute)
 		}
 	}
 
-	foldCase := runtime.GOOS == "windows"
-	if remote {
-		foldCase = b.env.PathStyle() == env.PathStyleWindows
+	shellPath := b.shellPath
+	if !remote && shellPath != "" && !filepath.IsAbs(shellPath) {
+		shellPath = filepath.Clean(filepath.Join(baseDir, shellPath))
 	}
 
 	overlay := make(map[string]string, len(execution.Environment)+len(strippedSessionEnvironment))
@@ -143,24 +179,82 @@ func (b *Bash) resolveExecutionContext(execution BashExecutionContext) (string, 
 				continue
 			}
 			if err := validateExecutionText(item.name, item.value); err != nil {
-				return "", nil, err
+				return resolvedBashExecution{}, err
 			}
 			overlay[item.name] = item.value
 		}
 	}
 	for key, value := range execution.Environment {
 		if key == "" || strings.Contains(key, "=") || !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
-			return "", nil, fmt.Errorf("%w: environment key %q is invalid", ErrInvalidBashInput, key)
+			return resolvedBashExecution{}, fmt.Errorf("%w: environment key %q is invalid", ErrInvalidBashInput, key)
 		}
 		if err := validateExecutionText("environment value for "+key, value); err != nil {
-			return "", nil, err
+			return resolvedBashExecution{}, err
 		}
 		if remote && isRemoteStrippedSessionEnv(key, foldCase) {
 			continue
 		}
 		overlay[key] = value
 	}
-	return workingDir, overlayEnvironmentFold(b.environment, overlay, foldCase), nil
+
+	var cfgEnv map[string]string
+	if driver != nil {
+		cfgEnv = driver.SnapshotInfo().Config.Env
+	}
+
+	if remote {
+		// CRITICAL SECURITY INVARIANT: Never include Core's os.Environ() or
+		// host BashOptions.Environment for non-local drivers.
+		cfgEntries, err := snapshotRemoteBashEnvironment(cfgEnv, foldCase)
+		if err != nil {
+			return resolvedBashExecution{}, err
+		}
+		envOverlay := overlayEnvironmentFold(cfgEntries, overlay, foldCase)
+		return resolvedBashExecution{
+			driver:     driver,
+			remote:     true,
+			workingDir: workingDir,
+			shellPath:  shellPath,
+			baseEnv:    nil,
+			envOverlay: envOverlay,
+			mergedEnv:  envOverlay,
+		}, nil
+	}
+
+	localBase := b.environment
+	if localBase == nil {
+		if b.hasExplicitEnv {
+			localBase = []string{}
+		} else {
+			var err error
+			localBase, err = snapshotBashEnvironment(os.Environ())
+			if err != nil {
+				return resolvedBashExecution{}, err
+			}
+		}
+	}
+	cfgEntries, err := snapshotLocalConfigBashEnvironment(cfgEnv)
+	if err != nil {
+		return resolvedBashExecution{}, err
+	}
+	baseWithCfg := overlayEnvironmentEntriesFold(localBase, cfgEntries, foldCase)
+	if baseWithCfg == nil {
+		baseWithCfg = []string{}
+	}
+	perCallEntries := overlayEnvironmentFold(nil, overlay, foldCase)
+	mergedEnv := overlayEnvironmentFold(baseWithCfg, overlay, foldCase)
+	if mergedEnv == nil {
+		mergedEnv = []string{}
+	}
+	return resolvedBashExecution{
+		driver:     driver,
+		remote:     false,
+		workingDir: workingDir,
+		shellPath:  shellPath,
+		baseEnv:    baseWithCfg,
+		envOverlay: perCallEntries,
+		mergedEnv:  mergedEnv,
+	}, nil
 }
 
 func validateExecutionText(name, value string) error {
@@ -199,4 +293,22 @@ func overlayEnvironmentFold(base []string, overlay map[string]string, foldCase b
 		result = append(filtered, key+"="+overlay[key])
 	}
 	return result
+}
+
+func overlayEnvironmentEntriesFold(base []string, overlay []string, foldCase bool) []string {
+	if len(overlay) == 0 {
+		if base == nil {
+			return nil
+		}
+		return append([]string{}, base...)
+	}
+	overlayMap := make(map[string]string, len(overlay))
+	for _, entry := range overlay {
+		key, value, ok := splitEnvironmentEntry(entry)
+		if !ok {
+			continue
+		}
+		overlayMap[key] = value
+	}
+	return overlayEnvironmentFold(base, overlayMap, foldCase)
 }

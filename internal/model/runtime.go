@@ -363,6 +363,11 @@ type Options struct {
 	// project .pi-go/settings.json is read via Env.FileIO() using lexical
 	// paths, and Core global ShellPath/ShellCommandPrefix are not inherited.
 	Env env.Driver
+	// EnvResolver dynamically resolves the current execution environment driver
+	// on NewRuntime, Reload, and SetGlobalSettings. When non-nil it takes
+	// precedence over static Env so replacing or closing an old driver never
+	// leaves Runtime pinned to a dead driver.
+	EnvResolver func(ctx context.Context) (env.Driver, error)
 	// Adapters are API-dialect stream implementations. Runtime composes them
 	// with provider metadata and auth instead of exposing a separate app-owned
 	// router. A missing API remains a valid catalog entry but is unavailable for
@@ -400,6 +405,7 @@ type Runtime struct {
 	projectSettings      Settings
 	globalSettingsError  error
 	projectSettingsError error
+	remoteEnv            bool
 	composeErrs          map[string]error
 	faults               atomicWriteFaults
 	refreshMu            sync.Mutex
@@ -410,17 +416,8 @@ func NewRuntime(options Options) (*Runtime, error) {
 	if strings.TrimSpace(options.AgentDir) == "" {
 		return nil, fmt.Errorf("%w: agent directory is required", ErrInvalidConfig)
 	}
-	if isRemoteEnv(options.Env) {
-		if options.WorkingDir == "" {
-			if defaultCWD := options.Env.SnapshotInfo().DefaultCWD; defaultCWD != "" {
-				options.WorkingDir = defaultCWD
-			} else {
-				options.WorkingDir = "."
-			}
-		}
-		options.WorkingDir = env.CleanPath(options.Env.PathStyle(), options.WorkingDir)
-	} else if options.WorkingDir == "" {
-		options.WorkingDir = "."
+	if options.EnvResolver == nil {
+		options.WorkingDir = effectiveProjectWorkingDir(options.Env, options.WorkingDir)
 	}
 	if options.BuiltinCatalogPath == "" {
 		options.BuiltinCatalogPath = filepath.Join(options.AgentDir, catalog.Filename)
@@ -452,7 +449,7 @@ func NewRuntime(options Options) (*Runtime, error) {
 	r := &Runtime{
 		options: options, local: newLocalGate(), storeErrors: make(map[string]error),
 		adapters: adapters, auth: options.AuthResolver, refreshers: refreshers,
-		filters: filters, refreshing: make(map[string]*providerRefreshCall),
+		filters: filters, remoteEnv: isRemoteEnv(options.Env), refreshing: make(map[string]*providerRefreshCall),
 	}
 	if err := r.Reload(context.Background()); err != nil {
 		return nil, err
@@ -627,18 +624,24 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	if globalSettingsError == nil {
 		globalSettings = loadedGlobal
 	}
+	envDriver, remoteEnv, envResolveErr := r.resolveProjectEnv(ctx)
 	var projectSettingsError error
 	if r.options.ProjectTrusted {
-		loadedProject, err := loadProjectSettings(ctx, r.options.Env, r.options.WorkingDir)
-		if err != nil {
-			projectSettingsError = err
+		if envResolveErr != nil {
+			projectSettingsError = envResolveErr
 		} else {
-			projectSettings = loadedProject
+			workingDir := effectiveProjectWorkingDir(envDriver, r.options.WorkingDir)
+			loadedProject, err := loadProjectSettings(ctx, envDriver, workingDir)
+			if err != nil {
+				projectSettingsError = err
+			} else {
+				projectSettings = loadedProject
+			}
 		}
 	} else {
 		projectSettings = Settings{}
 	}
-	settings := mergeEffectiveSettings(globalSettings, projectSettings, isRemoteEnv(r.options.Env))
+	settings := mergeEffectiveSettings(globalSettings, projectSettings, remoteEnv)
 	builtins, builtinError := loadBuiltinCatalog(r.options.BuiltinCatalogPath, previousBuiltins)
 	providers, configError := loadModels(filepath.Join(r.options.AgentDir, "models.json"), builtins)
 	compositionErrors := map[string]error{}
@@ -667,6 +670,9 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	r.projectSettings = cloneSettings(projectSettings)
 	r.globalSettingsError = globalSettingsError
 	r.projectSettingsError = projectSettingsError
+	if envResolveErr == nil {
+		r.remoteEnv = remoteEnv
+	}
 	r.composeErrs = compositionErrors
 	r.snapshot = snapshot
 	r.registered = rebuildRuntimeProviders(snapshot, r)
@@ -819,20 +825,26 @@ func (r *Runtime) SetGlobalSettings(ctx context.Context, change func(*Settings) 
 	if err := validateSettings(current, "global settings.json"); err != nil {
 		return err
 	}
+	envDriver, remoteEnv, envResolveErr := r.resolveProjectEnv(ctx)
 	projectSettings := Settings{}
 	var projectSettingsError error
 	if r.options.ProjectTrusted {
 		r.mu.RLock()
 		projectSettings = cloneSettings(r.projectSettings)
 		r.mu.RUnlock()
-		project, e := loadProjectSettings(ctx, r.options.Env, r.options.WorkingDir)
-		if e != nil {
-			projectSettingsError = e
+		if envResolveErr != nil {
+			projectSettingsError = envResolveErr
 		} else {
-			projectSettings = project
+			workingDir := effectiveProjectWorkingDir(envDriver, r.options.WorkingDir)
+			project, e := loadProjectSettings(ctx, envDriver, workingDir)
+			if e != nil {
+				projectSettingsError = e
+			} else {
+				projectSettings = project
+			}
 		}
 	}
-	settings := mergeEffectiveSettings(current, projectSettings, isRemoteEnv(r.options.Env))
+	settings := mergeEffectiveSettings(current, projectSettings, remoteEnv)
 	cached, storeErrors, storeError := loadStoreCatalogs(r.options.ModelsStorePath)
 	if storeError != nil {
 		cached = map[string]CachedCatalog{}
@@ -901,6 +913,9 @@ func (r *Runtime) SetGlobalSettings(ctx context.Context, change func(*Settings) 
 	r.projectSettings = cloneSettings(projectSettings)
 	r.globalSettingsError = nil
 	r.projectSettingsError = projectSettingsError
+	if envResolveErr == nil {
+		r.remoteEnv = remoteEnv
+	}
 	r.mu.Unlock()
 	return writeErr
 }
@@ -1661,6 +1676,41 @@ func parseModel(providerID, providerAPI string, index int, raw json.RawMessage) 
 
 func isRemoteEnv(driver env.Driver) bool {
 	return driver != nil && driver.Kind() != env.DriverLocal
+}
+
+func effectiveProjectWorkingDir(driver env.Driver, workingDir string) string {
+	if isRemoteEnv(driver) {
+		if workingDir == "" {
+			if defaultCWD := driver.SnapshotInfo().DefaultCWD; defaultCWD != "" {
+				workingDir = defaultCWD
+			} else {
+				workingDir = "."
+			}
+		}
+		return env.CleanPath(driver.PathStyle(), workingDir)
+	}
+	if workingDir == "" {
+		return "."
+	}
+	return workingDir
+}
+
+func (r *Runtime) resolveProjectEnv(ctx context.Context) (env.Driver, bool, error) {
+	if r.options.EnvResolver != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		drv, err := r.options.EnvResolver(ctx)
+		if err != nil {
+			r.mu.RLock()
+			remote := r.remoteEnv || isRemoteEnv(r.options.Env)
+			r.mu.RUnlock()
+			return nil, remote, err
+		}
+		return drv, isRemoteEnv(drv), nil
+	}
+	drv := r.options.Env
+	return drv, isRemoteEnv(drv), nil
 }
 
 func mergeEffectiveSettings(global, project Settings, remote bool) Settings {

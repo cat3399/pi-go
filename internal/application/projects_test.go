@@ -75,7 +75,7 @@ func TestProjectCatalogCombinesDurableSessionsAndExplicitProjects(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer subscription.Close()
-	added, err := service.AddProject(context.Background(), emptyProject)
+	added, err := service.AddProject(context.Background(), "", emptyProject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestProjectCatalogCombinesDurableSessionsAndExplicitProjects(t *testing.T) 
 	if len(projects) != 2 || projects[0].Path != emptyProject {
 		t.Fatalf("projects after add = %#v", projects)
 	}
-	if err := service.RemoveProject(context.Background(), projectWithSession); err != nil {
+	if err := service.RemoveProject(context.Background(), "", projectWithSession); err != nil {
 		t.Fatal(err)
 	}
 	projects, err = service.ListProjects()
@@ -123,7 +123,7 @@ func TestProjectCatalogPersistsAddsAndRemovals(t *testing.T) {
 	agentDir := filepath.Join(t.TempDir(), "agent")
 
 	first := projectTestService(t, defaultCWD, agentDir)
-	if _, err := first.AddProject(context.Background(), project); err != nil {
+	if _, err := first.AddProject(context.Background(), "", project); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.Close(context.Background()); err != nil {
@@ -141,7 +141,7 @@ func TestProjectCatalogPersistsAddsAndRemovals(t *testing.T) {
 	if _, err := second.authorizeResourcePath(project, true); err != nil {
 		t.Fatalf("reopened project authorization: %v", err)
 	}
-	if err := second.RemoveProject(context.Background(), project); err != nil {
+	if err := second.RemoveProject(context.Background(), "", project); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := second.authorizeResourcePath(project, true); !errors.Is(err, ErrResourceAccessDenied) {

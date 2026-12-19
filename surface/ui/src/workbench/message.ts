@@ -88,9 +88,63 @@ export function messageToolNames(message: AgentMessage): string[] {
     .filter(Boolean);
 }
 
+export const ENVIRONMENT_CHANGE_CUSTOM_TYPE = "pi-go.environment-change.v1";
+export const EXECUTION_CONTEXT_CUSTOM_TYPE = "pi-go.execution-context";
+
+export interface EnvironmentChangeRecordData {
+  environmentId: string;
+  cwd: string;
+  source?: string;
+  sourceLabel?: string;
+}
+
+export function environmentChangeSourceLabel(source: unknown): string | undefined {
+  if (typeof source !== "string") return undefined;
+  const trimmed = source.trim();
+  if (!trimmed) return undefined;
+  switch (trimmed.toLowerCase()) {
+    case "user":
+      return "手动";
+    case "agent":
+      return "Agent";
+    case "fork":
+      return "派生";
+    default:
+      return trimmed;
+  }
+}
+
+export function parseEnvironmentChangeMessage(message: AgentMessage): EnvironmentChangeRecordData | null {
+  if (message.role !== "custom" || message.customType !== ENVIRONMENT_CHANGE_CUSTOM_TYPE) return null;
+  const details = message.details && typeof message.details === "object" && !Array.isArray(message.details)
+    ? (message.details as Record<string, unknown>)
+    : null;
+  let environmentId = typeof details?.environmentId === "string" ? details.environmentId.trim() : "";
+  let cwd = typeof details?.cwd === "string" ? details.cwd.trim() : "";
+  const source = typeof details?.source === "string" ? details.source.trim() : "";
+  if (!environmentId && !cwd) {
+    const text = messageText(message).trim();
+    const match = /^\[?Execution environment switched to ([^\s()]+)(?:\s*\(cwd:\s*(.+?)\))?\]?$/i.exec(text);
+    if (match) {
+      environmentId = match[1]?.trim() ?? "";
+      cwd = match[2]?.trim() ?? "";
+    }
+  }
+  const sourceLabel = environmentChangeSourceLabel(source);
+  return {
+    environmentId,
+    cwd,
+    ...(source ? { source } : {}),
+    ...(sourceLabel ? { sourceLabel } : {}),
+  };
+}
+
 export function visibleMessage(message: AgentMessage): boolean {
   if (message.role === "toolResult") return false;
-  if (message.role === "custom") return message.display !== false;
+  if (message.role === "custom") {
+    if (message.customType === EXECUTION_CONTEXT_CUSTOM_TYPE) return false;
+    return message.display !== false;
+  }
   return message.role === "user" || message.role === "assistant" || message.role === "bashExecution";
 }
 

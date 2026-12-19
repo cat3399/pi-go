@@ -12,22 +12,25 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
 const sessionHelp = `Usage: %s [--id ID] [--agent-dir DIR] [--file JSONL] [--json] <command>
 
 Commands:
-  info             Show live or saved metadata, backend, model, and thinking level
-  list             List saved sessions and the current live session
+  info [--json]    Show live or saved metadata, environment, backend, model, and thinking level
+  list [--json]    List saved sessions and the current live session
   history --help   Read original dialogue, raw entries, or search history
   context --help   Inspect usage, submit a short handoff, or request one
 
 An explicit --id selects a session; otherwise PI_SESSION_ID selects the current
-session. Agent bash calls connect to the running owner automatically. Outside
-an agent, saved sessions are resolved through --agent-dir. --file reads an
-explicit JSONL without opening a writer. Accepted changes run after the current
-tool batch; context status reports completion. Output is never truncated here.
+session. External ACP and shell callers connect to the running owner via
+PI_SESSION_ENDPOINT and PI_SESSION_TOKEN (native pi-go sessions use the
+built-in pi-go control tool). Outside a live session, saved sessions are
+resolved through --agent-dir. --file reads an explicit JSONL without opening a
+writer. Accepted changes run after the current tool batch; context status
+reports completion. Output is never truncated here.
 `
 
 const historyHelp = `Usage: %s [options] history <read|search|windows> [options]
@@ -43,7 +46,6 @@ and assistant visible text, original phase labels and attachment references;
 it excludes thinking, tool calls, tool results and synthetic messages. Raw
 reads preserve the complete original JSON. Search returns matching original
 lines with entry ID, block index and line number; use read --entry ID to expand.
-Long output uses bash's existing full-output file and read continuation.
 `
 
 const contextHelp = `Usage: %s [options] context <status|new|compact> [options]
@@ -103,9 +105,22 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		return application.NewService(application.ServiceOptions{Context: ctx, Production: config, DisableReaper: true})
 	}
 	if args[0] == "info" {
-		if len(args) != 1 {
+		infoFlags := flag.NewFlagSet(name+" info", flag.ContinueOnError)
+		infoFlags.SetOutput(stderr)
+		infoFlags.BoolVar(jsonOutput, "json", *jsonOutput, "machine-readable output")
+		infoFlags.StringVar(id, "id", *id, "session ID")
+		infoFlags.StringVar(agentDir, "agent-dir", *agentDir, "agent data directory")
+		infoFlags.StringVar(file, "file", *file, "read an explicit session JSONL")
+		if err := parseSessionLeafFlags(infoFlags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		if infoFlags.NArg() != 0 {
 			return fail(fmt.Errorf("info takes no arguments"))
 		}
+		live = endpoint != "" && *id == os.Getenv("PI_SESSION_ID") && *file == ""
 		if *file != "" {
 			return fail(fmt.Errorf("--file is only supported for history commands"))
 		}
@@ -120,8 +135,31 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 			}
 			if response.Live != nil {
 				info = *response.Live
+				if info.EnvironmentID == "" {
+					if response.Info != nil {
+						info.EnvironmentID = env.NormalizeID(response.Info.EnvironmentID)
+					} else {
+						info.EnvironmentID = env.LocalID
+					}
+				}
+				if info.ActiveEnvironmentID == "" {
+					info.ActiveEnvironmentID = info.EnvironmentID
+				}
+				if info.ActiveCWD == "" {
+					info.ActiveCWD = info.CWD
+				}
 			} else if response.Info != nil {
-				info = sessionLiveInfo{SessionID: response.Info.ID, Backend: response.Info.Backend, CWD: response.Info.CWD, SessionName: response.Info.Name, MessageCount: response.Info.MessageCount}
+				envID := env.NormalizeID(response.Info.EnvironmentID)
+				info = sessionLiveInfo{
+					SessionID:           response.Info.ID,
+					Backend:             response.Info.Backend,
+					EnvironmentID:       envID,
+					CWD:                 response.Info.CWD,
+					ActiveEnvironmentID: envID,
+					ActiveCWD:           response.Info.CWD,
+					SessionName:         response.Info.Name,
+					MessageCount:        response.Info.MessageCount,
+				}
 			}
 		} else {
 			service, err := openService()
@@ -136,12 +174,26 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 			if snapshot.LiveState != nil {
 				info = liveInfoFromState(*snapshot.LiveState)
 			} else {
+				envID := env.NormalizeID(snapshot.Info.EnvironmentID)
+				activeEnvID := strings.TrimSpace(snapshot.ActiveEnvironmentID)
+				if activeEnvID == "" {
+					activeEnvID = envID
+				} else {
+					activeEnvID = env.NormalizeID(activeEnvID)
+				}
+				activeCWD := snapshot.ActiveCWD
+				if activeCWD == "" {
+					activeCWD = snapshot.Info.CWD
+				}
 				info = sessionLiveInfo{
-					SessionID:    snapshot.SessionID,
-					Backend:      snapshot.Info.Backend,
-					CWD:          snapshot.Info.CWD,
-					SessionName:  snapshot.Info.Name,
-					MessageCount: snapshot.Info.MessageCount,
+					SessionID:           snapshot.SessionID,
+					Backend:             snapshot.Info.Backend,
+					EnvironmentID:       envID,
+					CWD:                 snapshot.Info.CWD,
+					ActiveEnvironmentID: activeEnvID,
+					ActiveCWD:           activeCWD,
+					SessionName:         snapshot.Info.Name,
+					MessageCount:        snapshot.Info.MessageCount,
 				}
 				if level, ok := snapshot.Context.ThinkingLevel(); ok {
 					info.ThinkingLevel = level
@@ -150,6 +202,13 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 					info.Provider = model.Provider
 					info.Model = model.ModelID
 				}
+			}
+			if envInfo, ok := service.GetEnvironment(info.ActiveEnvironmentID); ok {
+				if envInfo.Status == env.StatusOffline {
+					info.ActiveEnvOffline = true
+				}
+			} else if info.ActiveEnvironmentID != "" && info.ActiveEnvironmentID != env.LocalID {
+				info.ActiveEnvOffline = true
 			}
 		}
 		if *jsonOutput {
@@ -161,6 +220,15 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		} else {
 			fmt.Fprintln(stdout, "backend=native")
 		}
+		if info.EnvironmentID != "" {
+			fmt.Fprintf(stdout, "environment=%s\n", info.EnvironmentID)
+		}
+		if info.ActiveEnvironmentID != "" && info.ActiveEnvironmentID != info.EnvironmentID {
+			fmt.Fprintf(stdout, "active_environment=%s\n", info.ActiveEnvironmentID)
+		}
+		if info.ActiveEnvOffline {
+			fmt.Fprintln(stdout, "active_env_offline=true")
+		}
 		if info.Provider != "" || info.Model != "" {
 			fmt.Fprintf(stdout, "model=%s/%s\n", info.Provider, info.Model)
 		}
@@ -169,6 +237,9 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		}
 		if info.CWD != "" {
 			fmt.Fprintf(stdout, "cwd=%s\n", info.CWD)
+		}
+		if info.ActiveCWD != "" && info.ActiveCWD != info.CWD {
+			fmt.Fprintf(stdout, "active_cwd=%s\n", info.ActiveCWD)
 		}
 		if info.SessionName != "" {
 			fmt.Fprintf(stdout, "name=%s\n", info.SessionName)
@@ -180,9 +251,22 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		return 0
 	}
 	if args[0] == "list" {
-		if len(args) != 1 {
+		listFlags := flag.NewFlagSet(name+" list", flag.ContinueOnError)
+		listFlags.SetOutput(stderr)
+		listFlags.BoolVar(jsonOutput, "json", *jsonOutput, "machine-readable output")
+		listFlags.StringVar(id, "id", *id, "session ID")
+		listFlags.StringVar(agentDir, "agent-dir", *agentDir, "agent data directory")
+		listFlags.StringVar(file, "file", *file, "read an explicit session JSONL")
+		if err := parseSessionLeafFlags(listFlags, args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		if listFlags.NArg() != 0 {
 			return fail(fmt.Errorf("list takes no arguments"))
 		}
+		live = endpoint != "" && *id == os.Getenv("PI_SESSION_ID") && *file == ""
 		service, err := openService()
 		if err != nil {
 			return fail(err)
@@ -207,11 +291,14 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 				values = append(values, *response.Info)
 			}
 		}
+		for i := range values {
+			values[i].EnvironmentID = env.NormalizeID(values[i].EnvironmentID)
+		}
 		if *jsonOutput {
 			return writeSessionJSON(stdout, stderr, values)
 		}
 		for _, value := range values {
-			fmt.Fprintf(stdout, "%s\t%s\t%s\n", value.ID, value.CWD, value.Name)
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", value.ID, value.EnvironmentID, value.CWD, value.Name)
 		}
 		return 0
 	}
@@ -230,6 +317,7 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 		query := session.HistoryViewQuery{View: "dialogue", IgnoreCase: true}
 		flags := flag.NewFlagSet("history "+args[1], flag.ContinueOnError)
 		flags.SetOutput(stderr)
+		flags.BoolVar(jsonOutput, "json", *jsonOutput, "machine-readable output")
 		flags.StringVar(&query.View, "view", "dialogue", "dialogue or raw")
 		flags.StringVar(&query.WindowID, "window", "", "context window ID")
 		flags.StringVar(&query.FromID, "from", "", "inclusive first entry")
@@ -302,6 +390,7 @@ func (c CommandLine) runSession(ctx context.Context, args []string, stdin io.Rea
 	request := agent.ContextChangeRequest{}
 	flags := flag.NewFlagSet("context "+args[1], flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.BoolVar(jsonOutput, "json", *jsonOutput, "machine-readable output")
 	var handoff, handoffFile string
 	var handoffStdin bool
 	if args[1] == "new" {

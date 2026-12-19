@@ -21,11 +21,11 @@ type filePreviewAPI struct {
 	err      error
 }
 
-func (api filePreviewAPI) ResolveFile(context.Context, string, string) (application.FileResource, error) {
+func (api filePreviewAPI) ResolveFile(context.Context, string, string, string) (application.FileResource, error) {
 	return api.resource, api.err
 }
 
-func (api filePreviewAPI) OpenFileInEnv(context.Context, string, string) (io.ReadCloser, application.FileResource, error) {
+func (api filePreviewAPI) OpenFile(context.Context, string, string) (io.ReadCloser, application.FileResource, error) {
 	if api.err != nil {
 		return nil, application.FileResource{}, api.err
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/http"
 
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
@@ -25,34 +24,21 @@ type API interface {
 	TestEnvironment(context.Context, string) (env.Info, error)
 	TestEnvironmentConfig(context.Context, env.Config) (env.Info, error)
 	CreateWorkerPairingToken(context.Context, env.Config) (string, env.Info, error)
-	AcceptWorkerWebSocket(http.ResponseWriter, *http.Request)
 	ExecuteControl(context.Context, string, []string, string, func(string)) (string, error)
 
-	BrowseDirectories(context.Context, string) (DirectoryBrowseResult, error)
-	BrowseDirectoriesInEnv(context.Context, string, string) (DirectoryBrowseResult, error)
-	ResolveFile(context.Context, string, string) (FileResource, error)
-	ResolveFileInEnv(context.Context, string, string, string) (FileResource, error)
-	OpenFileInEnv(context.Context, string, string) (io.ReadCloser, FileResource, error)
-	ListFiles(context.Context, string) (FileList, error)
-	ListFilesInEnv(context.Context, string, string) (FileList, error)
-	DeleteFile(context.Context, string) error
-	DeleteFileInEnv(context.Context, string, string) error
-	InspectUploadTargets(context.Context, string, []string) (UploadTargetInspection, error)
-	InspectUploadTargetsInEnv(context.Context, string, string, []string) (UploadTargetInspection, error)
-	SaveUploads(context.Context, string, []UploadFile, UploadConflictStrategy) (UploadResult, error)
-	SaveUploadsInEnv(context.Context, string, string, []UploadFile, UploadConflictStrategy) (UploadResult, error)
-	QueryFileIndex(context.Context, string, string) (FileIndexResult, error)
-	QueryFileIndexInEnv(context.Context, string, string, string) (FileIndexResult, error)
-	GetGitStatus(context.Context, string) (GitStatus, error)
-	GetGitStatusInEnv(context.Context, string, string) (GitStatus, error)
-	GetGitFileDiff(context.Context, string, string) (GitFileDiff, error)
-	GetGitFileDiffInEnv(context.Context, string, string, string) (GitFileDiff, error)
-	ListWorktrees(context.Context, string) (WorktreeList, error)
-	ListWorktreesInEnv(context.Context, string, string) (WorktreeList, error)
-	AddWorktree(context.Context, string, string) (WorktreeCreated, error)
-	AddWorktreeInEnv(context.Context, string, string, string) (WorktreeCreated, error)
-	RemoveWorktree(context.Context, string, string, bool) error
-	RemoveWorktreeInEnv(context.Context, string, string, string, bool) error
+	BrowseDirectories(ctx context.Context, envID, path string) (DirectoryBrowseResult, error)
+	ResolveFile(ctx context.Context, envID, target, ref string) (FileResource, error)
+	OpenFile(ctx context.Context, envID, path string) (io.ReadCloser, FileResource, error)
+	ListFiles(ctx context.Context, envID, path string) (FileList, error)
+	DeleteFile(ctx context.Context, envID, path string) error
+	InspectUploadTargets(ctx context.Context, envID, directory string, fileNames []string) (UploadTargetInspection, error)
+	SaveUploads(ctx context.Context, envID, directory string, files []UploadFile, strategy UploadConflictStrategy) (UploadResult, error)
+	QueryFileIndex(ctx context.Context, envID, cwd, query string) (FileIndexResult, error)
+	GetGitStatus(ctx context.Context, envID, cwd string) (GitStatus, error)
+	GetGitFileDiff(ctx context.Context, envID, cwd, path string) (GitFileDiff, error)
+	ListWorktrees(ctx context.Context, envID, cwd string) (WorktreeList, error)
+	AddWorktree(ctx context.Context, envID, cwd, branch string) (WorktreeCreated, error)
+	RemoveWorktree(ctx context.Context, envID, cwd, path string, force bool) error
 	ReadDraftText(context.Context, string) (DraftText, error)
 	WriteDraftText(context.Context, string, DraftTextUpdate) (DraftTextWriteResult, error)
 
@@ -82,10 +68,8 @@ type API interface {
 	ReadOverview() (Overview, error)
 	ListProjects() ([]ProjectInfo, error)
 	Snapshot() (Snapshot, error)
-	AddProject(context.Context, string) (ProjectInfo, error)
-	AddProjectInEnv(context.Context, string, string) (ProjectInfo, error)
-	RemoveProject(context.Context, string) error
-	RemoveProjectInEnv(context.Context, string, string) error
+	AddProject(ctx context.Context, envID, path string) (ProjectInfo, error)
+	RemoveProject(ctx context.Context, envID, path string) error
 	SnapshotSession(string, string) (SessionSnapshot, error)
 	SessionExists(string) (bool, error)
 	RenameSession(context.Context, string, string) error
@@ -118,12 +102,10 @@ type API interface {
 	QueryModelCatalog(context.Context, string, string, string, int) (ModelCatalogResult, error)
 	TestModel(context.Context, string, json.RawMessage, json.RawMessage) (ModelProbeResult, error)
 
-	ProjectTrust(context.Context, string) (ProjectTrustStatus, error)
-	ProjectTrustInEnv(context.Context, string, string) (ProjectTrustStatus, error)
-	TrustProject(context.Context, string) (ProjectTrustStatus, error)
-	TrustProjectInEnv(context.Context, string, string) (ProjectTrustStatus, error)
-	ListSkills(context.Context, string) (SkillsSnapshot, error)
-	SetSkillModelInvocation(context.Context, string, string, bool) error
+	ProjectTrust(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error)
+	TrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error)
+	ListSkills(ctx context.Context, envID, cwd string) (SkillsSnapshot, error)
+	SetSkillModelInvocation(ctx context.Context, envID, cwd, filePath string, disabled bool) error
 	SearchSkills(context.Context, string, int) ([]SkillSearchResult, error)
 	InstallSkill(context.Context, SkillInstallRequest) (SkillInfo, error)
 	CheckSkillUpdates(context.Context, SkillUpdateRequest) ([]SkillUpdateResult, error)

@@ -26,6 +26,7 @@ import {
   LOCAL_ENVIRONMENT_ID,
   isRemoteEnvironment,
   normalizeEnvironmentId,
+  performForkSessionTo,
   resolveNewSessionCreateCwd,
   resolveNewSessionCwdForSwitch,
   sameProject,
@@ -120,6 +121,7 @@ export interface ApplicationController {
   copyLastAssistant(): Promise<void>;
   fork(entryId: string): Promise<void>;
   forkBefore(entryId: string): Promise<void>;
+  forkSessionTo(sessionId: string, environmentId: string, cwd?: string): Promise<void>;
   editAndResend(entryId: string, text: string): Promise<void>;
   clone(): Promise<void>;
   navigateTree(entryId: string): Promise<void>;
@@ -1282,6 +1284,26 @@ export function useApplicationController(client: ApplicationClient): Application
   const fork = useCallback((entryId: string) => forkAt(entryId, "at"), [forkAt]);
   const forkBefore = useCallback((entryId: string) => forkAt(entryId, "before"), [forkAt]);
 
+  const forkSessionTo = useCallback(async (sessionId: string, environmentId: string, cwd?: string) => {
+    if (!sessionId) return;
+    setError("");
+    try {
+      await performForkSessionTo({
+        client,
+        sessionId,
+        environmentId,
+        cwd,
+        localDefaultCwd: snapshot?.defaultCwd,
+        environments,
+        refreshSnapshot,
+        selectSession,
+      });
+    } catch (forkError) {
+      setError(errorMessage(forkError));
+      throw forkError;
+    }
+  }, [client, environments, refreshSnapshot, selectSession, snapshot?.defaultCwd]);
+
   const clone = useCallback(async () => {
     const leafId = sessionView?.leafId;
     if (!leafId) throw new Error("当前会话还没有可克隆的位置");
@@ -1495,6 +1517,7 @@ export function useApplicationController(client: ApplicationClient): Application
     copyLastAssistant,
     fork,
     forkBefore,
+    forkSessionTo,
     editAndResend,
     clone,
     navigateTree,

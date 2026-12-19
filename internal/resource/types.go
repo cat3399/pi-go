@@ -4,6 +4,7 @@
 package resource
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -104,6 +105,16 @@ func (s Snapshot) clone() Snapshot {
 	return s
 }
 
+// CoreSkillOptions configures Core-global skill discovery on Core host disk.
+type CoreSkillOptions struct {
+	AgentDir     string
+	HomeDir      string
+	ExtraPaths   []string
+	SkillSources []Source
+	NoDefault    bool
+	MaxFileBytes int64
+}
+
 type Tool struct {
 	Name             string
 	Snippet          string
@@ -111,17 +122,25 @@ type Tool struct {
 }
 type Config struct {
 	CWD, AgentDir string
-	// Env is the optional execution environment driver. When nil or local,
-	// project assets are loaded from Core host disk. When non-local, project
-	// assets are loaded via Env.FileIO() while Core global assets still load
-	// from Core disk.
+	// EnvResolver optionally acquires a fresh execution environment driver per
+	// operation (Reload, ExpandInputWithContext, etc.), taking precedence over
+	// static Env. When both EnvResolver and Env are nil, an in-process local
+	// driver is used.
+	EnvResolver func(ctx context.Context) (env.Driver, error)
+	// Env is the optional execution environment driver. When nil (and
+	// EnvResolver is nil), an in-process local driver is used. When non-local,
+	// project assets are loaded via Env.FileIO() while Core global assets still
+	// load from Core disk.
 	Env env.Driver
 	// EnvironmentID optionally overrides the environment identity recorded on
-	// discovered project resources and trust checks. Empty defaults to Env.ID()
-	// or env.LocalID.
+	// discovered project resources and trust checks. Empty defaults to
+	// resolved Env.ID() or env.LocalID.
 	EnvironmentID string
-	// HasControlTool enables control-tool prompt guidance in place of local
-	// bash "$PI_EXECUTABLE" and local doc path instructions.
+	// PathStyle optionally specifies the path style for CWD cleaning and system
+	// prompt formatting when no static Env is supplied.
+	PathStyle env.PathStyle
+	// HasControlTool suppresses obsolete local bash "$PI_EXECUTABLE" and local
+	// doc path prompt instructions when the built-in pi-go control tool is active.
 	HasControlTool bool
 	Tools          []Tool
 	// A nil SelectedTools uses pi's default read/bash/edit/write set. An
@@ -141,22 +160,66 @@ type Config struct {
 }
 
 func (c Config) isRemoteEnv() bool {
-	return c.Env != nil && c.Env.Kind() != env.DriverLocal
+	if c.Env != nil && c.Env.Kind() != env.DriverLocal {
+		return true
+	}
+	return c.EnvironmentID != "" && env.NormalizeID(c.EnvironmentID) != env.LocalID
 }
 
 func (c Config) effectiveEnvironmentID() string {
+	return effectiveConfigEnvID(c, c.Env)
+}
+
+func (c Config) effectivePathStyle() env.PathStyle {
+	return effectiveConfigPathStyle(c, c.Env)
+}
+
+func (c Config) resolveDriver(ctx context.Context) (env.Driver, error) {
+	if c.EnvResolver != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		drv, err := c.EnvResolver(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if drv != nil {
+			return drv, nil
+		}
+	}
+	if c.Env != nil {
+		return c.Env, nil
+	}
+	return newDefaultLocalDriver(), nil
+}
+
+func newDefaultLocalDriver() env.Driver {
+	return env.NewLocalDriver(env.Config{
+		ID:     env.LocalID,
+		Driver: env.DriverLocal,
+	})
+}
+
+func isRemoteDriver(drv env.Driver) bool {
+	return drv != nil && drv.Kind() != env.DriverLocal
+}
+
+func effectiveConfigEnvID(c Config, drv env.Driver) string {
 	if strings.TrimSpace(c.EnvironmentID) != "" {
 		return env.NormalizeID(c.EnvironmentID)
 	}
-	if c.Env != nil && strings.TrimSpace(c.Env.ID()) != "" {
-		return env.NormalizeID(c.Env.ID())
+	if drv != nil && strings.TrimSpace(drv.ID()) != "" {
+		return env.NormalizeID(drv.ID())
 	}
 	return env.LocalID
 }
 
-func (c Config) effectivePathStyle() env.PathStyle {
-	if c.Env != nil {
-		return c.Env.PathStyle()
+func effectiveConfigPathStyle(c Config, drv env.Driver) env.PathStyle {
+	if c.PathStyle != "" {
+		return c.PathStyle
+	}
+	if drv != nil && drv.PathStyle() != "" {
+		return drv.PathStyle()
 	}
 	return env.LocalPathStyle()
 }
@@ -223,11 +286,27 @@ func validateConfig(c Config) (Config, error) {
 		}
 		c.EnvironmentID = env.NormalizeID(c.EnvironmentID)
 	}
+	if c.PathStyle != "" && c.PathStyle != env.PathStylePOSIX && c.PathStyle != env.PathStyleWindows {
+		return Config{}, fmt.Errorf("%w: unsupported path style %q", ErrInvalidConfig, c.PathStyle)
+	}
 	if c.CWD == "" || !utf8.ValidString(c.CWD) || strings.IndexByte(c.CWD, 0) >= 0 {
 		return Config{}, fmt.Errorf("%w: cwd is invalid", ErrInvalidConfig)
 	}
 	if c.isRemoteEnv() {
-		c.CWD = env.CleanPath(c.Env.PathStyle(), c.CWD)
+		style := c.PathStyle
+		if style == "" && c.Env != nil {
+			style = c.Env.PathStyle()
+		}
+		if style == "" {
+			if env.IsAbsPath(env.PathStyleWindows, c.CWD) {
+				style = env.PathStyleWindows
+			} else {
+				style = env.PathStylePOSIX
+			}
+		}
+		c.CWD = env.CleanPath(style, c.CWD)
+	} else if c.PathStyle != "" && c.PathStyle != env.LocalPathStyle() {
+		c.CWD = env.CleanPath(c.PathStyle, c.CWD)
 	} else {
 		absolute, err := filepath.Abs(c.CWD)
 		if err != nil {

@@ -174,6 +174,9 @@ func newSFTPClient(ctx context.Context, rwc io.ReadWriteCloser) (*sftpClient, er
 	case res := <-verCh:
 		if res.err != nil {
 			_ = rwc.Close()
+			if ctx.Err() != nil {
+				return nil, interruptedErr(ctx)
+			}
 			return nil, fmt.Errorf("sftp version read: %w", res.err)
 		}
 		if res.typ != sshFXPVersion {
@@ -1163,7 +1166,12 @@ func (d *sftpDecoder) str() (string, error) {
 
 func isSFTPProtocolError(err error) bool {
 	var st *sftpStatusError
-	return errors.As(err, &st) || errors.Is(err, ErrNotRegularFile) || errors.Is(err, ErrInvalidConfig) || errors.Is(err, ErrInterrupted)
+	return errors.As(err, &st) ||
+		errors.Is(err, ErrNotRegularFile) ||
+		errors.Is(err, ErrInvalidConfig) ||
+		errors.Is(err, ErrInterrupted) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 func isSubsystemRejected(err error) bool {

@@ -26,6 +26,10 @@ const maxAPIRequestBytes = 64 << 20
 var errJSONContentType = errors.New("Content-Type must be application/json")
 
 func registerAPIRoutes(mux *http.ServeMux, api application.API) {
+	registerAPIRoutesWithWorkerWS(mux, api, nil)
+}
+
+func registerAPIRoutesWithWorkerWS(mux *http.ServeMux, api application.API, workerWS http.HandlerFunc) {
 	oauth := newOAuthBroker()
 	mux.HandleFunc("GET /api/v1/snapshot", handleApplicationSnapshot(api))
 	mux.HandleFunc("GET /api/v1/resources/{resource}", handleApplicationResource(api))
@@ -36,7 +40,7 @@ func registerAPIRoutes(mux *http.ServeMux, api application.API) {
 	mux.HandleFunc("GET /api/v1/sessions", handleSessions(api))
 	backendRoutes(mux, api)
 	translationRoutes(mux, api)
-	environmentRoutes(mux, api)
+	environmentRoutes(mux, api, workerWS)
 	mux.HandleFunc("POST /api/v1/sessions", handleCreateSession(api))
 	mux.HandleFunc("GET /api/v1/sessions/running", handleRunningSessions(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", handleSessionView(api))
@@ -557,7 +561,7 @@ func handleCWDValidation(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
 			return
 		}
-		browsed, err := api.BrowseDirectoriesInEnv(request.Context(), envID, target)
+		browsed, err := api.BrowseDirectories(request.Context(), envID, target)
 		if err != nil {
 			switch {
 			case errors.Is(err, application.ErrDirectoryNotFound), errors.Is(err, application.ErrPathNotDirectory), errors.Is(err, os.ErrNotExist):

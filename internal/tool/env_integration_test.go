@@ -113,7 +113,9 @@ func (d *testRemoteDriver) SnapshotInfo() env.Info {
 func (d *testRemoteDriver) Exec(ctx context.Context, req env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
 	d.mu.Lock()
 	copied := req
+	copied.Args = append([]string(nil), req.Args...)
 	copied.EnvOverlay = append([]string(nil), req.EnvOverlay...)
+	copied.UnsetEnv = append([]string(nil), req.UnsetEnv...)
 	copied.BaseEnv = append([]string(nil), req.BaseEnv...)
 	d.execCalls = append(d.execCalls, copied)
 	hook := d.onExec
@@ -127,12 +129,15 @@ func (d *testRemoteDriver) Exec(ctx context.Context, req env.ExecRequest, sink e
 	// request-level AND runtime-level isolation.
 	return d.backing.Exec(ctx, env.ExecRequest{
 		Command:        req.Command,
+		Args:           req.Args,
 		WorkingDir:     req.WorkingDir,
 		EnvOverlay:     req.EnvOverlay,
+		UnsetEnv:       req.UnsetEnv,
 		ShellPath:      req.ShellPath,
 		CommandPrefix:  req.CommandPrefix,
 		InheritHostEnv: false,
 		BaseEnv:        d.execBaseEnv,
+		StdoutOnly:     req.StdoutOnly,
 	}, sink)
 }
 func (d *testRemoteDriver) OpenPTY(ctx context.Context, opts env.PTYOptions) (env.PTYSession, error) {
@@ -323,8 +328,16 @@ func TestRemoteBashStreamingCancellationArtifactAndEnvIsolation(t *testing.T) {
 	if filepath.Dir(fullPath) != filepath.Clean(artifactDir) {
 		t.Fatalf("artifact path %q is not inside Core artifactDir %q", fullPath, artifactDir)
 	}
-	if !strings.Contains(overflowRes.Text(), "Core artifact "+filepath.Base(fullPath)) || !strings.Contains(overflowRes.Text(), "pi-go control tool") {
-		t.Fatalf("remote truncation footer must distinguish Core artifact reference, got:\n%s", overflowRes.Text())
+	wantHint := fmt.Sprintf(
+		`Full output archived on Core as %s (read via pi-go tool args ["artifact", "read", %q, "--offset", "1", "--limit", "100"]).`,
+		filepath.Base(fullPath),
+		filepath.Base(fullPath),
+	)
+	if !strings.Contains(overflowRes.Text(), wantHint) {
+		t.Fatalf("remote truncation footer must emit unified Core artifact hint %q, got:\n%s", wantHint, overflowRes.Text())
+	}
+	if strings.Contains(overflowRes.Text(), fullPath) {
+		t.Fatalf("remote truncation footer must NOT expose unreachable Core-host absolute path %q, got:\n%s", fullPath, overflowRes.Text())
 	}
 	// Verify remote working dir has ZERO spill files written to it.
 	remoteEntries, err := os.ReadDir(remoteDir)
@@ -813,7 +826,7 @@ func TestRemoteFilesystemGrepAndFindRGAndPOSIXFallback(t *testing.T) {
 				}
 			}
 
-			// 2. Grep with ignoreCase, context, glob, and match limit.
+			// 2. Grep with ignoreCase, context, glob, and exact vs exceeded match limit.
 			ignoreCase := true
 			ctxLines := 1
 			grepGlob := "*.go"
@@ -835,8 +848,19 @@ func TestRemoteFilesystemGrepAndFindRGAndPOSIXFallback(t *testing.T) {
 				!strings.Contains(grepRes.Text, "sub/b.go-4- // afterB") ||
 				strings.Contains(grepRes.Text, "c.md") ||
 				strings.Contains(grepRes.Text, ".git/") ||
-				!strings.Contains(grepRes.Text, "2 matches limit reached") {
-				t.Fatalf("Grep output =\n%s", grepRes.Text)
+				strings.Contains(grepRes.Text, "matches limit reached") {
+				t.Fatalf("Grep exact-limit output =\n%s", grepRes.Text)
+			}
+			grepLimOne := 1
+			grepTruncRes, err := suite.Grep(ctx, GrepInput{
+				Pattern:    "needle",
+				Glob:       &grepGlob,
+				IgnoreCase: &ignoreCase,
+				Context:    &ctxLines,
+				Limit:      &grepLimOne,
+			})
+			if err != nil || !strings.Contains(grepTruncRes.Text, "1 matches limit reached") {
+				t.Fatalf("Grep exceeded-limit output = (%q, %v)", grepTruncRes.Text, err)
 			}
 
 			// 3. Single-file Grep + literal match.
@@ -1023,8 +1047,20 @@ func TestRemoteTerminalToolHintAndDetails(t *testing.T) {
 			t.Fatalf("terminal tool tail: %v", err)
 		}
 	}
-	if !strings.Contains(runRes.Text, "Core artifact") || !strings.Contains(runRes.Text, "pi-go control tool") {
-		t.Fatalf("remote terminal truncated output missing Core artifact hint:\n%s", runRes.Text)
+	logPath, _ := runRes.Details["fullOutputPath"].(string)
+	wantTermHint := fmt.Sprintf(
+		`Full output archived on Core as %s (read via pi-go tool args ["artifact", "read", %q, "--offset", "1", "--limit", "100"]).`,
+		filepath.Base(logPath),
+		filepath.Base(logPath),
+	)
+	if !strings.Contains(runRes.Text, wantTermHint) {
+		t.Fatalf("remote terminal truncated output missing unified Core artifact hint %q:\n%s", wantTermHint, runRes.Text)
+	}
+	if logPath != "" && strings.Contains(runRes.Text, logPath) {
+		t.Fatalf("remote terminal truncated output exposed Core-host absolute path %q:\n%s", logPath, runRes.Text)
+	}
+	if !strings.Contains(openRes.Text, "env:docker-dev") || !strings.Contains(runRes.Text, "env:docker-dev") {
+		t.Fatalf("terminal tool open/run text missing env:docker-dev: open=%q run=%q", openRes.Text, runRes.Text)
 	}
 }
 
@@ -1243,29 +1279,11 @@ func (d *fakeMemDriver) RemoveAll(_ context.Context, p string) error {
 	return d.Remove(context.Background(), p)
 }
 
-func TestRemoteWindowsCmdModeMarkerNoTrailingSpaceAndTrimmed(t *testing.T) {
+func TestRemoteWindowsShellFreeRGArgsAndNoInjection(t *testing.T) {
 	t.Parallel()
 
-	// P1-11: cmd.exe command strings MUST NOT emit a trailing space before &&
-	// after mode markers (cmd.exe echoes trailing spaces literally!).
-	findCmd := buildRemoteFindCommand(env.PathStyleWindows)
-	if !strings.Contains(findCmd, "echo __PI_FIND_MODE__:rg&& ") || strings.Contains(findCmd, "echo __PI_FIND_MODE__:rg &&") {
-		t.Fatalf("Windows remote find command has trailing space before &&: %s", findCmd)
-	}
-	grepCmd := buildRemoteGrepCommand(env.PathStyleWindows, remoteGrepSpec{
-		pattern: "needle",
-		target:  ".",
-		isDir:   true,
-		limit:   10,
-	})
-	if !strings.Contains(grepCmd, "echo __PI_GREP_MODE__:rg&& ") || strings.Contains(grepCmd, "echo __PI_GREP_MODE__:rg &&") {
-		t.Fatalf("Windows remote grep command has trailing space before &&: %s", grepCmd)
-	}
-
-	// Even if a remote Windows shell echoes trailing whitespace on the mode marker,
-	// parsing MUST TrimSpace and recognize "rg" mode cleanly.
 	winDrv := newFakeMemDriver("win-search", env.PathStyleWindows, `C:\repo`, `C:\Users\dev`)
-	winDrv.putFile(`C:\repo\src\main.go`, "package main\n// needle hit\n", 0o644)
+	winDrv.putFile(`C:\repo\src\main.go`, "package main\n// needle & | %PATH% ^ \"quote\"\n", 0o644)
 
 	suite, err := NewFilesystemSuite(FilesystemOptions{
 		WorkingDir: `C:\repo`,
@@ -1275,21 +1293,30 @@ func TestRemoteWindowsCmdModeMarkerNoTrailingSpaceAndTrimmed(t *testing.T) {
 		t.Fatalf("NewFilesystemSuite Windows: %v", err)
 	}
 
+	var calls []env.ExecRequest
 	winDrv.onExecSink = func(_ context.Context, req env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
-		switch {
-		case strings.Contains(req.Command, "__PI_FIND_MODE__:"):
-			_ = sink([]byte("__PI_FIND_MODE__:rg \r\nsrc\\main.go\r\n"))
-			return env.ExitStatus{Code: 0, HasCode: true}, nil
-		case strings.Contains(req.Command, "__PI_GREP_MODE__:"):
-			matchLine := `{"type":"match","data":{"path":{"text":"src\\main.go"},"lines":{"text":"// needle hit\n"},"line_number":2}}`
-			_ = sink([]byte("__PI_GREP_MODE__:rg \r\n" + matchLine + "\r\n"))
-			return env.ExitStatus{Code: 0, HasCode: true}, nil
-		default:
-			return env.ExitStatus{}, fmt.Errorf("unexpected cmd: %s", req.Command)
+		copied := req
+		copied.Args = append([]string(nil), req.Args...)
+		calls = append(calls, copied)
+		if req.Command != "" {
+			t.Errorf("Windows remote search MUST NOT construct shell Command string, got %q", req.Command)
 		}
+		if !req.StdoutOnly {
+			t.Errorf("Windows remote search should set StdoutOnly=true")
+		}
+		if len(req.Args) == 0 || req.Args[0] != "rg" {
+			return env.ExitStatus{}, fmt.Errorf("unexpected argv: %v", req.Args)
+		}
+		if len(req.Args) > 1 && req.Args[1] == "--files" {
+			_ = sink([]byte("src\\main.go\r\n"))
+			return env.ExitStatus{Code: 0, HasCode: true}, nil
+		}
+		matchLine := `{"type":"match","data":{"path":{"text":"src\\main.go"},"lines":{"text":"// needle & | %PATH% ^ \"quote\"\n"},"line_number":2}}`
+		_ = sink([]byte(matchLine + "\r\n"))
+		return env.ExitStatus{Code: 0, HasCode: true}, nil
 	}
 
-	findRes, err := suite.Find(context.Background(), FindInput{Pattern: "**/*.go"})
+	findRes, err := suite.Find(context.Background(), FindInput{Pattern: `**/*.go`})
 	if err != nil {
 		t.Fatalf("Windows remote Find: %v", err)
 	}
@@ -1297,11 +1324,896 @@ func TestRemoteWindowsCmdModeMarkerNoTrailingSpaceAndTrimmed(t *testing.T) {
 		t.Fatalf("Windows remote Find text = %q, want %q", findRes.Text, "src/main.go")
 	}
 
-	grepRes, err := suite.Grep(context.Background(), GrepInput{Pattern: "needle"})
+	// Pass Windows cmd.exe metacharacters in BOTH pattern and glob; verify zero shell Command string and exact literal argv elements!
+	literal := true
+	nastyPattern := `needle & | %PATH% ^ "quote"`
+	nastyGlob := `*.go & | %PATH% ^ "g"`
+	grepRes, err := suite.Grep(context.Background(), GrepInput{
+		Pattern: nastyPattern,
+		Glob:    &nastyGlob,
+		Literal: &literal,
+	})
 	if err != nil {
 		t.Fatalf("Windows remote Grep: %v", err)
 	}
-	if grepRes.Text != "src/main.go:2: // needle hit" {
-		t.Fatalf("Windows remote Grep text = %q, want %q", grepRes.Text, "src/main.go:2: // needle hit")
+	if grepRes.Text != `src/main.go:2: // needle & | %PATH% ^ "quote"` {
+		t.Fatalf("Windows remote Grep text = %q", grepRes.Text)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 shell-free rg exec calls, got %d", len(calls))
+	}
+	foundPatternArg := false
+	foundGlobArg := false
+	for _, arg := range calls[1].Args {
+		if arg == nastyPattern {
+			foundPatternArg = true
+		}
+		if arg == "--glob="+nastyGlob {
+			foundGlobArg = true
+		}
+	}
+	if !foundPatternArg || !foundGlobArg {
+		t.Fatalf("Windows remote grep argv did not pass raw pattern/glob cleanly: %v", calls[1].Args)
+	}
+
+	// When rg is missing on Windows (ErrNotFound OR Windows exit 9009), fail cleanly with a descriptive error (and ZERO cmd.exe execution!).
+	for _, tc := range []struct {
+		name   string
+		status env.ExitStatus
+		err    error
+	}{
+		{"exec.ErrNotFound", env.ExitStatus{}, exec.ErrNotFound},
+		{"windows exit 9009", env.ExitStatus{Code: 9009, HasCode: true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			winDrv.onExecSink = func(_ context.Context, req env.ExecRequest, _ env.OutputSink) (env.ExitStatus, error) {
+				if req.Command != "" {
+					t.Errorf("missing-rg fallback unexpectedly ran shell Command: %q", req.Command)
+				}
+				return tc.status, tc.err
+			}
+			if _, err := suite.Find(context.Background(), FindInput{Pattern: "*.go"}); !errors.Is(err, ErrUnsupportedFilesystemFeature) || !strings.Contains(err.Error(), "rg") {
+				t.Fatalf("Windows missing-rg Find err = %v, want clear ErrUnsupportedFilesystemFeature mentioning rg", err)
+			}
+			if _, err := suite.Grep(context.Background(), GrepInput{Pattern: nastyPattern, Literal: &literal}); !errors.Is(err, ErrUnsupportedFilesystemFeature) || !strings.Contains(err.Error(), "rg") {
+				t.Fatalf("Windows missing-rg Grep err = %v, want clear ErrUnsupportedFilesystemFeature mentioning rg", err)
+			}
+		})
+	}
+}
+
+type closableTestDriver struct {
+	env.Driver
+	closed atomic.Bool
+}
+
+func (c *closableTestDriver) Close() error {
+	c.closed.Store(true)
+	return c.Driver.Close()
+}
+
+func (c *closableTestDriver) Exec(ctx context.Context, req env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
+	if c.closed.Load() {
+		return env.ExitStatus{}, fmt.Errorf("%w: stale driver was closed", env.ErrOffline)
+	}
+	return c.Driver.Exec(ctx, req, sink)
+}
+
+func (c *closableTestDriver) FileIO() env.FileIO {
+	return &closableFileIO{parent: c, inner: c.Driver.FileIO()}
+}
+
+type closableFileIO struct {
+	parent *closableTestDriver
+	inner  env.FileIO
+}
+
+func (f *closableFileIO) check() error {
+	if f.parent.closed.Load() {
+		return fmt.Errorf("%w: stale driver was closed", env.ErrOffline)
+	}
+	return nil
+}
+func (f *closableFileIO) Stat(ctx context.Context, p string) (env.FileInfo, error) {
+	if err := f.check(); err != nil {
+		return env.FileInfo{}, err
+	}
+	return f.inner.Stat(ctx, p)
+}
+func (f *closableFileIO) Lstat(ctx context.Context, p string) (env.FileInfo, error) {
+	if err := f.check(); err != nil {
+		return env.FileInfo{}, err
+	}
+	return f.inner.Lstat(ctx, p)
+}
+func (f *closableFileIO) Readlink(ctx context.Context, p string) (string, error) {
+	if err := f.check(); err != nil {
+		return "", err
+	}
+	return f.inner.Readlink(ctx, p)
+}
+func (f *closableFileIO) Realpath(ctx context.Context, p string) (string, error) {
+	if err := f.check(); err != nil {
+		return "", err
+	}
+	return f.inner.Realpath(ctx, p)
+}
+func (f *closableFileIO) ReadDir(ctx context.Context, p string) ([]env.DirEntry, error) {
+	if err := f.check(); err != nil {
+		return nil, err
+	}
+	return f.inner.ReadDir(ctx, p)
+}
+func (f *closableFileIO) OpenRead(ctx context.Context, p string) (io.ReadCloser, env.FileInfo, error) {
+	if err := f.check(); err != nil {
+		return nil, env.FileInfo{}, err
+	}
+	return f.inner.OpenRead(ctx, p)
+}
+func (f *closableFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode) error {
+	if err := f.check(); err != nil {
+		return err
+	}
+	return f.inner.WriteAtomic(ctx, p, r, perm)
+}
+func (f *closableFileIO) MkdirAll(ctx context.Context, p string, perm fs.FileMode) error {
+	if err := f.check(); err != nil {
+		return err
+	}
+	return f.inner.MkdirAll(ctx, p, perm)
+}
+func (f *closableFileIO) Remove(ctx context.Context, p string) error {
+	if err := f.check(); err != nil {
+		return err
+	}
+	return f.inner.Remove(ctx, p)
+}
+func (f *closableFileIO) RemoveAll(ctx context.Context, p string) error {
+	if err := f.check(); err != nil {
+		return err
+	}
+	return f.inner.RemoveAll(ctx, p)
+}
+
+func TestBashEnvResolverReacquiresLiveDriverAfterClose(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell bash resolver test")
+	}
+	t.Setenv("OPENAI_API_KEY", "test-secret-never-leak-resolver")
+
+	dir := t.TempDir()
+	home := t.TempDir()
+	drv1 := &closableTestDriver{Driver: newTestRemoteDriver(t, "ssh-swap", dir, home, map[string]string{"GEN": "v1"}, "/usr/bin:/bin")}
+	drv2 := &closableTestDriver{Driver: newTestRemoteDriver(t, "ssh-swap", dir, home, map[string]string{"GEN": "v2"}, "/usr/bin:/bin")}
+
+	var mu sync.Mutex
+	active := env.Driver(drv1)
+	var resolveCount atomic.Int32
+
+	bash, err := NewBash(BashOptions{
+		WorkingDir:  dir,
+		Environment: os.Environ(), // Must be ignored for remote driver!
+		EnvID:       "ssh-swap",
+		EnvResolver: func(context.Context) (env.Driver, error) {
+			resolveCount.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return active, nil
+		},
+		ShellPath: "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("NewBash with EnvResolver: %v", err)
+	}
+
+	cmd, _ := NewBashInput(`printf 'GEN=%s|KEY=%s\n' "$GEN" "$OPENAI_API_KEY"`, nil)
+	res1, err := bash.Execute(context.Background(), cmd)
+	if err != nil || res1.Text() != "GEN=v1|KEY=\n" {
+		t.Fatalf("first execute = (%q, %v), want GEN=v1|KEY=\\n", res1.Text(), err)
+	}
+
+	// Simulate Manager.SaveConfig closing drv1 and swapping in drv2.
+	_ = drv1.Close()
+	mu.Lock()
+	active = drv2
+	mu.Unlock()
+
+	res2, err := bash.Execute(context.Background(), cmd)
+	if err != nil || res2.Text() != "GEN=v2|KEY=\n" {
+		t.Fatalf("second execute after close/swap = (%q, %v), want GEN=v2|KEY=\\n", res2.Text(), err)
+	}
+
+	standalone, err := bash.ExecuteStandalone(context.Background(), `printf 'STANDALONE=%s\n' "$GEN"`, nil)
+	if err != nil || standalone.Output != "STANDALONE=v2\n" {
+		t.Fatalf("standalone execute after swap = (%+v, %v)", standalone, err)
+	}
+
+	if got := resolveCount.Load(); got != 3 {
+		t.Fatalf("EnvResolver call count = %d, want 3", got)
+	}
+}
+
+func TestLocalBashUnifiedDriverConfigEnvAndUnsetEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell local driver test")
+	}
+	dir := t.TempDir()
+	localDrv := env.NewLocalDriver(env.Config{
+		ID:         env.LocalID,
+		Driver:     env.DriverLocal,
+		DefaultCWD: dir,
+		Env: map[string]string{
+			"LOCAL_CFG_ONLY": "from-local-cfg",
+			"OVERRIDABLE":    "from-cfg",
+			"PI_SESSION_ID":  "stale-from-cfg",
+		},
+	})
+
+	bash, err := NewBash(BashOptions{
+		WorkingDir: dir,
+		Env:        localDrv,
+		Environment: []string{
+			"PATH=/usr/bin:/bin",
+			"HOST_KEEP=yes",
+			"OVERRIDABLE=from-host",
+			"PI_MODEL=stale-from-host",
+			"PI_ENVIRONMENT_ID=stale-env-id",
+		},
+		ShellPath: "/bin/sh",
+	})
+	if err != nil {
+		t.Fatalf("NewBash local driver: %v", err)
+	}
+
+	// 1. Plain execution: gets HOST_KEEP + LOCAL_CFG_ONLY (Config.Env wins over host), scrubs ALL stale PI_* via UnsetEnv.
+	cmd, _ := NewBashInput(`printf 'H=%s|C=%s|O=%s|SID=%s|MOD=%s|EID=%s|EXEC=%s\n' "$HOST_KEEP" "$LOCAL_CFG_ONLY" "$OVERRIDABLE" "$PI_SESSION_ID" "$PI_MODEL" "$PI_ENVIRONMENT_ID" "$PI_EXECUTABLE"`, nil)
+	res, err := bash.Execute(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("local bash execute: %v", err)
+	}
+	if want := "H=yes|C=from-local-cfg|O=from-cfg|SID=|MOD=|EID=|EXEC=\n"; res.Text() != want {
+		t.Fatalf("local bash output = %q, want %q", res.Text(), want)
+	}
+
+	// 2. Per-call session + additional overlay wins over Config.Env and sets PI_* cleanly on local.
+	ctx := WithBashSessionEnvironment(context.Background(), BashSessionEnvironment{
+		Executable: "/usr/local/bin/pi-go",
+		SessionID:  "sess-local-1",
+		Model:      "gpt-5",
+	})
+	ctx = WithAdditionalBashEnvironment(ctx, map[string]string{
+		"OVERRIDABLE":       "from-call",
+		"PI_ENVIRONMENT_ID": "local",
+	})
+	res2, err := bash.Execute(ctx, cmd)
+	if err != nil {
+		t.Fatalf("local bash with context: %v", err)
+	}
+	if want := "H=yes|C=from-local-cfg|O=from-call|SID=sess-local-1|MOD=gpt-5|EID=local|EXEC=/usr/local/bin/pi-go\n"; res2.Text() != want {
+		t.Fatalf("local bash with ctx output = %q, want %q", res2.Text(), want)
+	}
+}
+
+func TestFilesystemEnvResolverReacquiresLiveDriverAfterClose(t *testing.T) {
+	t.Parallel()
+
+	drv1 := &closableTestDriver{Driver: newFakeMemDriver("fs-swap", env.PathStylePOSIX, "/workspace", "/home/dev")}
+	drv2 := &closableTestDriver{Driver: newFakeMemDriver("fs-swap", env.PathStylePOSIX, "/workspace", "/home/dev")}
+	drv1.Driver.(*fakeMemDriver).putFile("/workspace/a.txt", "from-v1\n", 0o644)
+	drv2.Driver.(*fakeMemDriver).putFile("/workspace/a.txt", "from-v2\n", 0o644)
+
+	var mu sync.Mutex
+	active := env.Driver(drv1)
+
+	suite, err := NewFilesystemSuite(FilesystemOptions{
+		WorkingDir: "/workspace",
+		EnvID:      "fs-swap",
+		EnvResolver: func(context.Context) (env.Driver, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return active, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFilesystemSuite with EnvResolver: %v", err)
+	}
+
+	ctx := context.Background()
+	r1, err := suite.Read(ctx, ReadInput{Path: "a.txt"})
+	if err != nil || r1.Text != "from-v1\n" {
+		t.Fatalf("Read v1 = (%q, %v)", r1.Text, err)
+	}
+
+	// Simulate Manager.SaveConfig closing drv1 and swapping in drv2.
+	_ = drv1.Close()
+	mu.Lock()
+	active = drv2
+	mu.Unlock()
+
+	r2, err := suite.Read(ctx, ReadInput{Path: "a.txt"})
+	if err != nil || r2.Text != "from-v2\n" {
+		t.Fatalf("Read v2 after close/swap = (%q, %v)", r2.Text, err)
+	}
+	if _, err := suite.Edit(ctx, EditInput{Path: "a.txt", Edits: []Edit{{OldText: "from-v2", NewText: "edited-v2"}}}); err != nil {
+		t.Fatalf("Edit v2 after close/swap: %v", err)
+	}
+	if got := drv2.Driver.(*fakeMemDriver).getFile("/workspace/a.txt"); got != "edited-v2\n" {
+		t.Fatalf("v2 file after Edit = %q", got)
+	}
+	if _, err := suite.Write(ctx, WriteInput{Path: "b.txt", Content: "written-v2\n"}); err != nil {
+		t.Fatalf("Write v2 after close/swap: %v", err)
+	}
+	lsRes, err := suite.Ls(ctx, LsInput{})
+	if err != nil || lsRes.Text != "a.txt\nb.txt" {
+		t.Fatalf("Ls v2 after close/swap = (%q, %v)", lsRes.Text, err)
+	}
+}
+
+func TestRemoteFindAndGrepExactLimitNonTruncation(t *testing.T) {
+	t.Parallel()
+
+	drv := newFakeMemDriver("exact-limit", env.PathStylePOSIX, "/repo", "/home/dev")
+	drv.putFile("/repo/a.go", "l1\nneedle1\nl3\n", 0o644)
+	drv.putFile("/repo/b.go", "l1\nneedle2\nl3\n", 0o644)
+
+	suite, err := NewFilesystemSuite(FilesystemOptions{
+		WorkingDir: "/repo",
+		Env:        drv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Find with exact count == limit (2 files, limit=2) MUST NOT emit truncation banner.
+	drv.onExecSink = func(_ context.Context, req env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
+		_ = sink([]byte("a.go\nb.go\n"))
+		return env.ExitStatus{Code: 0, HasCode: true}, nil
+	}
+	lim2 := 2
+	exactFind, err := suite.Find(context.Background(), FindInput{Pattern: "*.go", Limit: &lim2})
+	if err != nil {
+		t.Fatalf("exact Find: %v", err)
+	}
+	if exactFind.Text != "a.go\nb.go" || exactFind.Details != nil {
+		t.Fatalf("exact-limit Find falsely truncated: text=%q details=%v", exactFind.Text, exactFind.Details)
+	}
+
+	// Find with count == limit+1 (3 files, limit=2) MUST emit truncation banner and return only 2.
+	drv.onExecSink = func(_ context.Context, req env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
+		_ = sink([]byte("a.go\nb.go\nc.go\n"))
+		return env.ExitStatus{Code: 0, HasCode: true}, nil
+	}
+	overFind, err := suite.Find(context.Background(), FindInput{Pattern: "*.go", Limit: &lim2})
+	if err != nil {
+		t.Fatalf("exceeded Find: %v", err)
+	}
+	if !strings.Contains(overFind.Text, "2 results limit reached") || overFind.Details["resultLimitReached"] != 2 || strings.Contains(overFind.Text, "c.go") {
+		t.Fatalf("exceeded Find = (text=%q, details=%v)", overFind.Text, overFind.Details)
+	}
+
+	// 2. Grep (rg JSON) with exact count == limit (2 matches, limit=2, context=1) MUST NOT emit truncation banner.
+	rgTwoMatches := strings.Join([]string{
+		`{"type":"begin","data":{"path":{"text":"a.go"}}}`,
+		`{"type":"context","data":{"path":{"text":"a.go"},"lines":{"text":"l1\n"},"line_number":1}}`,
+		`{"type":"match","data":{"path":{"text":"a.go"},"lines":{"text":"needle1\n"},"line_number":2}}`,
+		`{"type":"context","data":{"path":{"text":"a.go"},"lines":{"text":"l3\n"},"line_number":3}}`,
+		`{"type":"end","data":{"path":{"text":"a.go"}}}`,
+		`{"type":"begin","data":{"path":{"text":"b.go"}}}`,
+		`{"type":"context","data":{"path":{"text":"b.go"},"lines":{"text":"l1\n"},"line_number":1}}`,
+		`{"type":"match","data":{"path":{"text":"b.go"},"lines":{"text":"needle2\n"},"line_number":2}}`,
+		`{"type":"context","data":{"path":{"text":"b.go"},"lines":{"text":"l3\n"},"line_number":3}}`,
+		`{"type":"end","data":{"path":{"text":"b.go"}}}`,
+		`{"type":"summary","data":{}}`,
+	}, "\n") + "\n"
+
+	drv.onExecSink = func(_ context.Context, _ env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
+		_ = sink([]byte(rgTwoMatches))
+		return env.ExitStatus{Code: 0, HasCode: true}, nil
+	}
+	ctx1 := 1
+	exactGrep, err := suite.Grep(context.Background(), GrepInput{Pattern: "needle", Context: &ctx1, Limit: &lim2})
+	if err != nil {
+		t.Fatalf("exact Grep: %v", err)
+	}
+	if strings.Contains(exactGrep.Text, "matches limit reached") || exactGrep.Details != nil {
+		t.Fatalf("exact-limit Grep falsely truncated: text=%q details=%v", exactGrep.Text, exactGrep.Details)
+	}
+	if !strings.Contains(exactGrep.Text, "b.go:2: needle2") || !strings.Contains(exactGrep.Text, "b.go-3- l3") {
+		t.Fatalf("exact-limit Grep missing match or trailing context: %q", exactGrep.Text)
+	}
+
+	// Grep with 3rd match in c.go: MUST emit truncation banner, keep b.go-3- after-context, and NOT leak c.go's before-context!
+	rgThreeMatches := rgTwoMatches + strings.Join([]string{
+		`{"type":"begin","data":{"path":{"text":"c.go"}}}`,
+		`{"type":"context","data":{"path":{"text":"c.go"},"lines":{"text":"before3\n"},"line_number":1}}`,
+		`{"type":"match","data":{"path":{"text":"c.go"},"lines":{"text":"needle3\n"},"line_number":2}}`,
+	}, "\n") + "\n"
+	drv.onExecSink = func(_ context.Context, _ env.ExecRequest, sink env.OutputSink) (env.ExitStatus, error) {
+		_ = sink([]byte(rgThreeMatches))
+		return env.ExitStatus{Code: 0, HasCode: true}, nil
+	}
+	overGrep, err := suite.Grep(context.Background(), GrepInput{Pattern: "needle", Context: &ctx1, Limit: &lim2})
+	if err != nil {
+		t.Fatalf("exceeded Grep: %v", err)
+	}
+	if !strings.Contains(overGrep.Text, "2 matches limit reached") || overGrep.Details["matchLimitReached"] != 2 {
+		t.Fatalf("exceeded Grep missing limit notice: text=%q details=%v", overGrep.Text, overGrep.Details)
+	}
+	if !strings.Contains(overGrep.Text, "b.go-3- l3") {
+		t.Fatalf("exceeded Grep dropped after-context of 2nd match: %q", overGrep.Text)
+	}
+	if strings.Contains(overGrep.Text, "c.go") || strings.Contains(overGrep.Text, "before3") || strings.Contains(overGrep.Text, "needle3") {
+		t.Fatalf("exceeded Grep leaked 3rd match or its before-context: %q", overGrep.Text)
+	}
+}
+
+type oversizedStreamDriver struct {
+	*fakeMemDriver
+	declaredSize int64
+	streamBytes  int64
+	bytesRead    atomic.Int64
+}
+
+func (d *oversizedStreamDriver) FileIO() env.FileIO { return d }
+
+func (d *oversizedStreamDriver) OpenRead(_ context.Context, p string) (io.ReadCloser, env.FileInfo, error) {
+	return io.NopCloser(&countingRepeatedReader{
+			remaining: d.streamBytes,
+			readCount: &d.bytesRead,
+		}), env.FileInfo{
+			Name:      env.BasePath(d.style, p),
+			Path:      env.CleanPath(d.style, p),
+			Size:      d.declaredSize,
+			Mode:      0o644,
+			IsRegular: true,
+		}, nil
+}
+
+type countingRepeatedReader struct {
+	remaining int64
+	readCount *atomic.Int64
+}
+
+func (r *countingRepeatedReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := 0; i < n; i++ {
+		p[i] = 'a'
+	}
+	r.remaining -= int64(n)
+	r.readCount.Add(int64(n))
+	return n, nil
+}
+
+func TestRemoteEditBoundedMemoryLimit(t *testing.T) {
+	t.Parallel()
+
+	// 1. Declared size > DefaultMaxEditBytes fails fast with ZERO bytes read from the stream.
+	fastDrv := &oversizedStreamDriver{
+		fakeMemDriver: newFakeMemDriver("big-edit-declared", env.PathStylePOSIX, "/repo", "/home/dev"),
+		declaredSize:  DefaultMaxEditBytes + 1,
+		streamBytes:   DefaultMaxEditBytes + 1024,
+	}
+	fastDrv.putFile("/repo/huge.bin", "placeholder", 0o644)
+	fastSuite, err := NewFilesystemSuite(FilesystemOptions{WorkingDir: "/repo", Env: fastDrv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fastSuite.Edit(context.Background(), EditInput{
+		Path:  "huge.bin",
+		Edits: []Edit{{OldText: "a", NewText: "b"}},
+	})
+	if !errors.Is(err, ErrFilesystemReadTooLarge) {
+		t.Fatalf("declared oversized Edit err = %v, want ErrFilesystemReadTooLarge", err)
+	}
+	if read := fastDrv.bytesRead.Load(); read != 0 {
+		t.Fatalf("declared oversized Edit read %d bytes; expected 0 (fast-fail before read)", read)
+	}
+
+	// 2. Lying/zero declared size streaming > maxEditBytes stops immediately at the bound without OOMing!
+	streamDrv := &oversizedStreamDriver{
+		fakeMemDriver: newFakeMemDriver("big-edit-stream", env.PathStylePOSIX, "/repo", "/home/dev"),
+		declaredSize:  0,
+		streamBytes:   1 << 30, // 1 GiB virtual stream
+	}
+	streamDrv.putFile("/repo/stream.bin", "placeholder", 0o644)
+	streamSuite, err := NewFilesystemSuite(FilesystemOptions{WorkingDir: "/repo", Env: streamDrv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamSuite.maxEditBytes = 64 * 1024 // 64 KiB bound for fast deterministic test
+	_, err = streamSuite.Edit(context.Background(), EditInput{
+		Path:  "stream.bin",
+		Edits: []Edit{{OldText: "a", NewText: "b"}},
+	})
+	if !errors.Is(err, ErrFilesystemReadTooLarge) {
+		t.Fatalf("streaming oversized Edit err = %v, want ErrFilesystemReadTooLarge", err)
+	}
+	// Must stop within one read chunk (32 KiB) of the 64 KiB cap, never reading the 1 GiB stream!
+	if read := streamDrv.bytesRead.Load(); read > 128*1024 {
+		t.Fatalf("streaming oversized Edit read %d bytes past 64 KiB bound", read)
+	}
+}
+
+func TestTerminalToolConsistentEnvVisibilityLocalAndRemote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX terminal tool test")
+	}
+
+	// Verify terminalSpecification clarifies active env cwd and environment binding.
+	spec := terminalSpecification()
+	desc := spec.Description()
+	if !strings.Contains(desc, "active execution environment") || !strings.Contains(desc, "stays bound to the environment") {
+		t.Fatalf("terminalSpecification description missing env clarity: %q", desc)
+	}
+	if !strings.Contains(string(spec.ParametersJSON()), "active execution environment's working directory") {
+		t.Fatalf("terminalSpecification cwd schema missing active execution environment wording: %s", spec.ParametersJSON())
+	}
+
+	// Verify local terminal tool output includes env:local across open, list, run, and read.
+	svc := terminal.New(terminal.Options{
+		CWD:         t.TempDir(),
+		Shell:       "/bin/sh",
+		Environment: []string{"PATH=/usr/bin:/bin", "PS1=", "PS2="},
+	})
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	tt := terminalTool{service: svc}
+	openRes, err := tt.ExecuteJSON(context.Background(), []byte(`{"action":"open","wait_ms":0}`))
+	if err != nil {
+		t.Fatalf("local terminal open: %v", err)
+	}
+	if !strings.Contains(openRes.Text, "env:local") {
+		t.Fatalf("local terminal open text missing env:local: %q", openRes.Text)
+	}
+	id, _ := openRes.Details["terminalId"].(string)
+
+	listRes, err := tt.ExecuteJSON(context.Background(), []byte(`{"action":"list"}`))
+	if err != nil || !strings.Contains(listRes.Text, "env:local") {
+		t.Fatalf("local terminal list text missing env:local: (%q, %v)", listRes.Text, err)
+	}
+
+	runArgs, _ := json.Marshal(map[string]any{"action": "run", "id": id, "command": "printf 'HELLO\\n'", "wait_ms": 200})
+	runRes, err := tt.ExecuteJSON(context.Background(), runArgs)
+	if err != nil || !strings.Contains(runRes.Text, "env:local") {
+		t.Fatalf("local terminal run text missing env:local: (%q, %v)", runRes.Text, err)
+	}
+
+	readArgs, _ := json.Marshal(map[string]any{"action": "read", "id": id, "wait_ms": 0})
+	readRes, err := tt.ExecuteJSON(context.Background(), readArgs)
+	if err != nil || !strings.Contains(readRes.Text, "env:local") {
+		t.Fatalf("local terminal read text missing env:local: (%q, %v)", readRes.Text, err)
+	}
+}
+
+type failingStatFileIO struct {
+	statErr error
+}
+
+func (f failingStatFileIO) Stat(context.Context, string) (env.FileInfo, error) {
+	return env.FileInfo{}, f.statErr
+}
+func (f failingStatFileIO) Lstat(context.Context, string) (env.FileInfo, error) {
+	return env.FileInfo{}, f.statErr
+}
+func (f failingStatFileIO) Readlink(context.Context, string) (string, error) { return "", f.statErr }
+func (f failingStatFileIO) Realpath(context.Context, string) (string, error) { return "", f.statErr }
+func (f failingStatFileIO) ReadDir(context.Context, string) ([]env.DirEntry, error) {
+	return nil, f.statErr
+}
+func (f failingStatFileIO) OpenRead(context.Context, string) (io.ReadCloser, env.FileInfo, error) {
+	return nil, env.FileInfo{}, f.statErr
+}
+func (f failingStatFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+	return f.statErr
+}
+func (f failingStatFileIO) MkdirAll(context.Context, string, fs.FileMode) error { return f.statErr }
+func (f failingStatFileIO) Remove(context.Context, string) error                { return f.statErr }
+func (f failingStatFileIO) RemoveAll(context.Context, string) error             { return f.statErr }
+
+type failingStatDriver struct {
+	id   string
+	kind env.DriverKind
+	fio  env.FileIO
+}
+
+func (d failingStatDriver) ID() string               { return d.id }
+func (d failingStatDriver) Kind() env.DriverKind     { return d.kind }
+func (d failingStatDriver) PathStyle() env.PathStyle { return env.PathStylePOSIX }
+func (d failingStatDriver) SnapshotInfo() env.Info {
+	return env.Info{
+		ID:         d.id,
+		Driver:     d.kind,
+		PathStyle:  env.PathStylePOSIX,
+		DefaultCWD: "/workspace",
+		HomeDir:    "/home/dev",
+	}
+}
+func (d failingStatDriver) Exec(context.Context, env.ExecRequest, env.OutputSink) (env.ExitStatus, error) {
+	return env.ExitStatus{}, env.ErrUnsupported
+}
+func (d failingStatDriver) OpenPTY(context.Context, env.PTYOptions) (env.PTYSession, error) {
+	return nil, env.ErrUnsupported
+}
+func (d failingStatDriver) FileIO() env.FileIO                     { return d.fio }
+func (d failingStatDriver) Ping(context.Context) (env.Info, error) { return d.SnapshotInfo(), nil }
+func (d failingStatDriver) Close() error                           { return nil }
+
+func TestRemoteFilesystemStatErrorsNotMaskedAsNotFound(t *testing.T) {
+	transportErr := errors.New("ssh transport broken pipe")
+	cases := []struct {
+		name        string
+		statErr     error
+		wantWrapped error
+		wantSubstr  string
+		forbidNotF  bool
+	}{
+		{
+			name:        "offline_propagated",
+			statErr:     fmt.Errorf("%w: worker disconnected", env.ErrOffline),
+			wantWrapped: env.ErrOffline,
+			forbidNotF:  true,
+		},
+		{
+			name:        "access_denied_propagated",
+			statErr:     fmt.Errorf("%w: outside allowed roots", env.ErrAccessDenied),
+			wantWrapped: env.ErrAccessDenied,
+			forbidNotF:  true,
+		},
+		{
+			name:        "transport_error_propagated",
+			statErr:     transportErr,
+			wantWrapped: transportErr,
+			forbidNotF:  true,
+		},
+		{
+			name:       "not_exist_translated",
+			statErr:    &os.PathError{Op: "stat", Path: "/workspace/missing", Err: fs.ErrNotExist},
+			wantSubstr: "path not found: /workspace/missing",
+		},
+	}
+
+	target := "/workspace/missing"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := failingStatDriver{
+				id:   "remote-err",
+				kind: env.DriverWorker,
+				fio:  failingStatFileIO{statErr: tc.statErr},
+			}
+			suite, err := NewFilesystemSuite(FilesystemOptions{
+				WorkingDir: "/workspace",
+				Env:        drv,
+			})
+			if err != nil {
+				t.Fatalf("NewFilesystemSuite: %v", err)
+			}
+
+			checkErr := func(op string, opErr error) {
+				t.Helper()
+				if opErr == nil {
+					t.Fatalf("%s: expected error, got nil", op)
+				}
+				if tc.wantWrapped != nil && !errors.Is(opErr, tc.wantWrapped) {
+					t.Fatalf("%s: err = %v, want errors.Is(_, %v)", op, opErr, tc.wantWrapped)
+				}
+				if tc.forbidNotF && strings.Contains(opErr.Error(), "path not found") {
+					t.Fatalf("%s: error was masked as path not found: %v", op, opErr)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(opErr.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", op, opErr.Error(), tc.wantSubstr)
+				}
+			}
+
+			_, lsErr := suite.Ls(context.Background(), LsInput{Path: &target})
+			checkErr("Ls", lsErr)
+
+			_, findErr := suite.Find(context.Background(), FindInput{Pattern: "*", Path: &target})
+			checkErr("Find", findErr)
+
+			_, grepErr := suite.Grep(context.Background(), GrepInput{Pattern: "foo", Path: &target})
+			checkErr("Grep", grepErr)
+		})
+	}
+}
+
+func TestRemoteGrepPOSIXFallbackSemicolonPattern(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX rg-less fallback grep test")
+	}
+
+	// Build a clean PATH containing only sh, find, grep, printf (explicitly NO rg).
+	noRGDir := t.TempDir()
+	for _, bin := range []string{"sh", "find", "grep", "printf"} {
+		p, err := exec.LookPath(bin)
+		if err != nil {
+			t.Skipf("required POSIX binary %q not found: %v", bin, err)
+		}
+		if err := os.Symlink(p, filepath.Join(noRGDir, bin)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	remoteDir := t.TempDir()
+	homeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(remoteDir, "code.js"), []byte("const x = 1;\nconst obj = {};\nconst clean = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	driver := newTestRemoteDriver(t, "ssh-posix-semi", remoteDir, homeDir, nil, noRGDir)
+	suite, err := NewFilesystemSuite(FilesystemOptions{
+		WorkingDir: remoteDir,
+		Env:        driver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Searching for ";" MUST NOT terminate find's -exec clause!
+	resSemi, err := suite.Grep(context.Background(), GrepInput{Pattern: ";"})
+	if err != nil {
+		t.Fatalf("Grep(\";\") in rg-less POSIX fallback failed: %v", err)
+	}
+	if !strings.Contains(resSemi.Text, "code.js:1: const x = 1;") || !strings.Contains(resSemi.Text, "code.js:2: const obj = {};") {
+		t.Fatalf("Grep(\";\") unexpected output:\n%s", resSemi.Text)
+	}
+
+	// Searching for "{}" literally MUST NOT be substituted with filenames by find!
+	literal := true
+	resBraces, err := suite.Grep(context.Background(), GrepInput{Pattern: "{}", Literal: &literal})
+	if err != nil {
+		t.Fatalf("Grep(\"{}\") in rg-less POSIX fallback failed: %v", err)
+	}
+	if !strings.Contains(resBraces.Text, "code.js:2: const obj = {};") {
+		t.Fatalf("Grep(\"{}\") unexpected output:\n%s", resBraces.Text)
+	}
+}
+
+func TestTerminalToolLocalTerminalUsesCoreHintWhenActiveEnvRemote(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX terminal tool test")
+	}
+
+	localDir := t.TempDir()
+	var activeRemote atomic.Bool
+	remoteDriver := newFakeMemDriver("remote-box", env.PathStylePOSIX, "/remote/work", "/home/remote")
+
+	svc := terminal.New(terminal.Options{
+		Resolve: func() (terminal.Defaults, error) {
+			if activeRemote.Load() {
+				return terminal.Defaults{
+					CWD:           "/remote/work",
+					EnvironmentID: "remote-box",
+					Env:           remoteDriver,
+				}, nil
+			}
+			return terminal.Defaults{
+				CWD:           localDir,
+				Shell:         "/bin/sh",
+				Environment:   []string{"PATH=/usr/bin:/bin", "PS1=", "PS2="},
+				EnvironmentID: env.LocalID,
+			}, nil
+		},
+	})
+	t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+	// 1. Open a LOCAL terminal while active env is local, and produce enough output to truncate.
+	tt := terminalTool{service: svc}
+	openRes, err := tt.ExecuteJSON(context.Background(), []byte(`{"action":"open","wait_ms":0}`))
+	if err != nil {
+		t.Fatalf("open local terminal: %v", err)
+	}
+	if openRes.Details["environmentId"] != env.LocalID {
+		t.Fatalf("expected local terminal, got details=%v", openRes.Details)
+	}
+	id, _ := openRes.Details["terminalId"].(string)
+
+	runArgs, _ := json.Marshal(map[string]any{
+		"action":    "run",
+		"id":        id,
+		"command":   "i=0; while [ $i -lt 200 ]; do printf 'LINE_%03d_0123456789\\n' $i; i=$((i+1)); done; printf 'DONE_TRUNC_TEST\\n'",
+		"wait_ms":   500,
+		"max_bytes": 64,
+		"max_lines": 5,
+	})
+	if _, err := tt.ExecuteJSON(context.Background(), runArgs); err != nil {
+		t.Fatalf("run in local terminal: %v", err)
+	}
+
+	readFromZeroArgs, _ := json.Marshal(map[string]any{
+		"action":    "read",
+		"id":        id,
+		"after":     0,
+		"wait_ms":   0,
+		"max_bytes": 64,
+		"max_lines": 5,
+	})
+
+	// Wait deterministically for the shell loop to finish emitting output and trigger truncation.
+	var localReadRes ToolResult
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		localReadRes, err = tt.ExecuteJSON(context.Background(), readFromZeroArgs)
+		if err != nil {
+			t.Fatalf("local read: %v", err)
+		}
+		if localReadRes.Details["truncated"] == true && strings.Contains(localReadRes.Text, "DONE_TRUNC_TEST") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if localReadRes.Details["truncated"] != true {
+		t.Fatalf("expected truncated output from read(after=0), got details=%v text=%q", localReadRes.Details, localReadRes.Text)
+	}
+	logPath, _ := localReadRes.Details["fullOutputPath"].(string)
+	if logPath == "" || !strings.Contains(localReadRes.Text, "Full output: "+logPath) {
+		t.Fatalf("local active env read missing full output path %q:\n%s", logPath, localReadRes.Text)
+	}
+	wantHint := remoteCoreArtifactHint(logPath)
+
+	// 3a. Reading truncated output of the SAME local terminal while ctx carries a remote PI_ENVIRONMENT_ID
+	// MUST use remoteCoreArtifactHint and MUST NOT leak Core host logPath!
+	remoteCtx := WithAdditionalBashEnvironment(context.Background(), map[string]string{
+		"PI_ENVIRONMENT_ID": "remote-box",
+	})
+	ctxReadRes, err := tt.ExecuteJSON(remoteCtx, readFromZeroArgs)
+	if err != nil {
+		t.Fatalf("remote-ctx read: %v", err)
+	}
+	if !strings.Contains(ctxReadRes.Text, wantHint) {
+		t.Fatalf("local terminal read with remote ctx missing Core artifact hint %q:\n%s", wantHint, ctxReadRes.Text)
+	}
+	if strings.Contains(ctxReadRes.Text, logPath) {
+		t.Fatalf("local terminal read with remote ctx leaked Core host path %q:\n%s", logPath, ctxReadRes.Text)
+	}
+
+	// 3b. Reading truncated output of the SAME local terminal via a registry wired with a remote Bash
+	// (even before svc.Resolve switches) MUST ALSO use remoteCoreArtifactHint!
+	remoteBash, err := NewBash(BashOptions{
+		WorkingDir: "/remote/work",
+		Env:        remoteDriver,
+		EnvID:      "remote-box",
+	})
+	if err != nil {
+		t.Fatalf("NewBash(remote): %v", err)
+	}
+	remoteFS, err := NewFilesystemSuite(FilesystemOptions{
+		WorkingDir: "/remote/work",
+		Env:        remoteDriver,
+		EnvID:      "remote-box",
+	})
+	if err != nil {
+		t.Fatalf("NewFilesystemSuite(remote): %v", err)
+	}
+	reg, err := NewBuiltInRegistryWithTerminal(remoteBash, remoteFS, svc)
+	if err != nil {
+		t.Fatalf("NewBuiltInRegistryWithTerminal: %v", err)
+	}
+	regReadRes, err := reg.ExecuteJSON(context.Background(), TerminalToolName, readFromZeroArgs)
+	if err != nil {
+		t.Fatalf("remote-registry read: %v", err)
+	}
+	if !strings.Contains(regReadRes.Text, wantHint) {
+		t.Fatalf("local terminal read via remote registry missing Core artifact hint %q:\n%s", wantHint, regReadRes.Text)
+	}
+	if strings.Contains(regReadRes.Text, logPath) {
+		t.Fatalf("local terminal read via remote registry leaked Core host path %q:\n%s", logPath, regReadRes.Text)
+	}
+
+	// 3c. Reading truncated output of the SAME local terminal after switching active env to remote
+	// via Service.Resolve (without ctx override or bash) MUST ALSO use remoteCoreArtifactHint!
+	activeRemote.Store(true)
+	switchedReadRes, err := tt.ExecuteJSON(context.Background(), readFromZeroArgs)
+	if err != nil {
+		t.Fatalf("switched-env read: %v", err)
+	}
+	if !strings.Contains(switchedReadRes.Text, wantHint) {
+		t.Fatalf("local terminal read after remote switch missing Core artifact hint %q:\n%s", wantHint, switchedReadRes.Text)
+	}
+	if strings.Contains(switchedReadRes.Text, logPath) {
+		t.Fatalf("local terminal read after remote switch leaked Core host path %q:\n%s", logPath, switchedReadRes.Text)
 	}
 }

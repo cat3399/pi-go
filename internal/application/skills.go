@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/resource"
 )
@@ -86,17 +88,25 @@ type skillLockFile struct {
 	Skills  map[string]skillLockEntry `json:"skills"`
 }
 
-func (s *Service) ListSkills(ctx context.Context, cwd string) (SkillsSnapshot, error) {
-	cwd, err := ValidateCWD(cwd)
+func (s *Service) ListSkills(ctx context.Context, envID, cwd string) (SkillsSnapshot, error) {
+	ctx = normalizeContext(ctx)
+	normID, err := validateOptionalEnvID(envID)
 	if err != nil {
 		return SkillsSnapshot{}, err
 	}
-	snapshot, err := s.loadResourceSnapshot(ctx, cwd)
+	snapshot, driver, resolved, style, err := s.loadResourceSnapshot(ctx, normID, cwd)
 	if err != nil {
 		return SkillsSnapshot{}, err
 	}
 	globalLock := readSkillLock(s.globalSkillLockPath())
-	projectLock := readSkillLock(filepath.Join(cwd, "skills-lock.json"))
+	var projectLock map[string]skillLockEntry
+	if normID == env.LocalID {
+		projectLock = readSkillLock(filepath.Join(resolved, "skills-lock.json"))
+	} else if driver != nil && driver.FileIO() != nil {
+		projectLock = readSkillLockInEnv(ctx, driver.FileIO(), env.JoinPath(style, resolved, "skills-lock.json"))
+	} else {
+		projectLock = map[string]skillLockEntry{}
+	}
 	result := SkillsSnapshot{
 		Skills:                 make([]SkillInfo, 0, len(snapshot.Skills)),
 		Diagnostics:            make([]ResourceDiagnostic, 0, len(snapshot.Diagnostics)),
@@ -108,7 +118,7 @@ func (s *Service) ListSkills(ctx context.Context, cwd string) (SkillsSnapshot, e
 			DisableModelInvocation: value.DisableModelInvocation,
 			SourceInfo:             SkillSourceInfo{Source: value.Source.Source, Scope: string(value.Source.Scope)},
 		}
-		info.Install = s.skillInstallInfo(cwd, value, globalLock, projectLock)
+		info.Install = s.skillInstallInfoInEnv(normID, style, resolved, value, globalLock, projectLock)
 		result.Skills = append(result.Skills, info)
 	}
 	for _, diagnostic := range snapshot.Diagnostics {
@@ -125,17 +135,38 @@ func (s *Service) ListSkills(ctx context.Context, cwd string) (SkillsSnapshot, e
 	return result, nil
 }
 
+func isRemoteSkillRecord(normID string, skill resource.Skill) bool {
+	if normID == env.LocalID {
+		return false
+	}
+	skillEnv := strings.TrimSpace(skill.EnvironmentID)
+	return skillEnv != "" && skillEnv != "core" && env.NormalizeID(skillEnv) != env.LocalID
+}
+
 func (s *Service) skillInstallInfo(cwd string, skill resource.Skill, global, project map[string]skillLockEntry) *SkillInstallInfo {
+	return s.skillInstallInfoInEnv(env.LocalID, env.LocalPathStyle(), cwd, skill, global, project)
+}
+
+func (s *Service) skillInstallInfoInEnv(envID string, style env.PathStyle, cwd string, skill resource.Skill, global, project map[string]skillLockEntry) *SkillInstallInfo {
 	var scope SkillInstallScope
 	var entries map[string]skillLockEntry
-	file := filepath.Clean(skill.Path)
-	switch {
-	case pathWithin(file, filepath.Join(s.paths.AgentDir, "skills")), pathWithin(file, s.globalSkillsDirectory()):
-		scope, entries = SkillScopeGlobal, global
-	case pathWithin(file, filepath.Join(cwd, product.DirectoryName, "skills")):
-		scope, entries = SkillScopeProject, project
-	default:
-		return nil
+	if isRemoteSkillRecord(envID, skill) {
+		projectSkillsDir := env.JoinPath(style, env.JoinPath(style, cwd, product.DirectoryName), "skills")
+		if env.PathWithin(style, projectSkillsDir, skill.Path) {
+			scope, entries = SkillScopeProject, project
+		} else {
+			return nil
+		}
+	} else {
+		file := filepath.Clean(skill.Path)
+		switch {
+		case pathWithin(file, filepath.Join(s.paths.AgentDir, "skills")), pathWithin(file, s.globalSkillsDirectory()):
+			scope, entries = SkillScopeGlobal, global
+		case envID == env.LocalID && pathWithin(file, filepath.Join(cwd, product.DirectoryName, "skills")):
+			scope, entries = SkillScopeProject, project
+		default:
+			return nil
+		}
 	}
 	entry, ok := findSkillLockEntry(entries, skill.Name)
 	if !ok || strings.TrimSpace(entry.Source) == "" {
@@ -158,41 +189,130 @@ func (s *Service) skillInstallInfo(cwd string, skill resource.Skill, global, pro
 	}
 }
 
-func (s *Service) SetSkillModelInvocation(ctx context.Context, cwd, filePath string, disabled bool) error {
+func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, filePath string, disabled bool) error {
 	ctx = normalizeContext(ctx)
-	cwd, err := ValidateCWD(cwd)
+	normID, err := validateOptionalEnvID(envID)
 	if err != nil {
 		return err
 	}
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	snapshot, err := s.ListSkills(ctx, cwd)
+	snapshot, driver, resolved, style, err := s.loadResourceSnapshot(ctx, normID, cwd)
 	if err != nil {
 		return err
 	}
-	requested, err := canonicalExistingPath(filePath)
-	if err != nil {
-		return os.ErrNotExist
+
+	var (
+		fio             env.FileIO
+		remoteRequested string
+		remoteKey       string
+		remoteExists    bool
+	)
+	if normID != env.LocalID && driver != nil && driver.FileIO() != nil {
+		fio = driver.FileIO()
+		if trimmed := strings.TrimSpace(filePath); trimmed != "" && env.IsAbsPath(style, trimmed) {
+			if canonical, canonErr := canonicalExistingEnvPath(ctx, fio, style, trimmed); canonErr == nil {
+				remoteRequested = canonical
+				remoteKey = env.PathKey(style, canonical)
+				remoteExists = true
+			}
+		}
 	}
-	var selected *SkillInfo
+	localRequested, localErr := canonicalExistingPath(filePath)
+	localExists := localErr == nil
+
+	var (
+		selected         *resource.Skill
+		selectedIsRemote bool
+	)
 	for index := range snapshot.Skills {
-		candidate, candidateErr := canonicalExistingPath(snapshot.Skills[index].FilePath)
-		if candidateErr == nil && candidate == requested {
+		candidate := snapshot.Skills[index]
+		if isRemoteSkillRecord(normID, candidate) {
+			if !remoteExists || fio == nil {
+				continue
+			}
+			candPath, candErr := canonicalExistingEnvPath(ctx, fio, style, candidate.Path)
+			if candErr == nil && env.PathKey(style, candPath) == remoteKey {
+				selected = &snapshot.Skills[index]
+				selectedIsRemote = true
+				break
+			}
+			continue
+		}
+		if !localExists {
+			continue
+		}
+		candPath, candErr := canonicalExistingPath(candidate.Path)
+		if candErr == nil && candPath == localRequested {
 			selected = &snapshot.Skills[index]
+			selectedIsRemote = false
 			break
 		}
 	}
 	if selected == nil {
-		return os.ErrPermission
+		if localExists || remoteExists {
+			return os.ErrPermission
+		}
+		return os.ErrNotExist
 	}
 	if selected.DisableModelInvocation == disabled {
 		return nil
 	}
-	info, err := os.Stat(requested)
+
+	if selectedIsRemote {
+		info, statErr := fio.Stat(ctx, remoteRequested)
+		if statErr != nil || !info.IsRegular {
+			return os.ErrNotExist
+		}
+		rc, _, openErr := fio.OpenRead(ctx, remoteRequested)
+		if openErr != nil {
+			return openErr
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, resource.DefaultMaxFileBytes+1))
+		_ = rc.Close()
+		if readErr != nil {
+			return readErr
+		}
+		if int64(len(data)) > resource.DefaultMaxFileBytes || !utf8.Valid(data) {
+			return errors.New("skill file is invalid or too large")
+		}
+		updated, rewriteErr := rewriteSkillInvocation(data, disabled)
+		if rewriteErr != nil {
+			return rewriteErr
+		}
+		if bytes.Equal(updated, data) {
+			return nil
+		}
+		perm := info.Mode.Perm()
+		if perm == 0 {
+			perm = 0o644
+		}
+		if err := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(updated), perm); err != nil {
+			return err
+		}
+		defer s.publishConfiguration(resolved, false, true)
+		verified, _, _, _, verifyErr := s.loadResourceSnapshot(ctx, normID, resolved)
+		if verifyErr == nil {
+			for _, value := range verified.Skills {
+				if !isRemoteSkillRecord(normID, value) {
+					continue
+				}
+				candPath, candErr := canonicalExistingEnvPath(ctx, fio, style, value.Path)
+				if candErr == nil && env.PathKey(style, candPath) == remoteKey && value.DisableModelInvocation == disabled {
+					return nil
+				}
+			}
+			verifyErr = errors.New("updated skill was not discoverable")
+		}
+		rollbackErr := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(data), perm)
+		return errors.Join(fmt.Errorf("verify updated skill: %w", verifyErr), rollbackErr)
+	}
+
+	info, err := os.Stat(localRequested)
 	if err != nil || !info.Mode().IsRegular() {
 		return os.ErrNotExist
 	}
-	data, err := os.ReadFile(requested)
+	data, err := os.ReadFile(localRequested)
 	if err != nil {
 		return err
 	}
@@ -206,26 +326,65 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, cwd, filePath str
 	if bytes.Equal(updated, data) {
 		return nil
 	}
-	if err := writeFileAtomic(requested, updated, info.Mode().Perm()); err != nil {
+	if err := writeFileAtomic(localRequested, updated, info.Mode().Perm()); err != nil {
 		return err
 	}
-	scope := cwd
-	if selected.SourceInfo.Scope == "user" || selected.SourceInfo.Scope == "global" {
+	scope := resolved
+	if selected.Source.Scope == resource.ScopeUser || selected.Source.Scope == resource.ScopeGlobal {
 		scope = ""
 	}
 	defer s.publishConfiguration(scope, false, true)
-	verified, verifyErr := s.ListSkills(ctx, cwd)
+	verified, _, _, _, verifyErr := s.loadResourceSnapshot(ctx, normID, resolved)
 	if verifyErr == nil {
 		for _, value := range verified.Skills {
-			candidate, candidateErr := canonicalExistingPath(value.FilePath)
-			if candidateErr == nil && candidate == requested && value.DisableModelInvocation == disabled {
+			if isRemoteSkillRecord(normID, value) {
+				continue
+			}
+			candidate, candidateErr := canonicalExistingPath(value.Path)
+			if candidateErr == nil && candidate == localRequested && value.DisableModelInvocation == disabled {
 				return nil
 			}
 		}
 		verifyErr = errors.New("updated skill was not discoverable")
 	}
-	rollbackErr := writeFileAtomic(requested, data, info.Mode().Perm())
+	rollbackErr := writeFileAtomic(localRequested, data, info.Mode().Perm())
 	return errors.Join(fmt.Errorf("verify updated skill: %w", verifyErr), rollbackErr)
+}
+
+func canonicalExistingEnvPath(ctx context.Context, fio env.FileIO, style env.PathStyle, path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || !env.IsAbsPath(style, trimmed) {
+		return "", os.ErrNotExist
+	}
+	cleaned := env.CleanPath(style, trimmed)
+	resolved, err := fio.Realpath(ctx, cleaned)
+	if errors.Is(err, env.ErrUnsupported) {
+		if _, statErr := fio.Stat(ctx, cleaned); statErr != nil {
+			return "", statErr
+		}
+		return cleaned, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return env.CleanPath(style, resolved), nil
+}
+
+func readSkillLockInEnv(ctx context.Context, fio env.FileIO, lockPath string) map[string]skillLockEntry {
+	rc, _, err := fio.OpenRead(ctx, lockPath)
+	if err != nil {
+		return map[string]skillLockEntry{}
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, 1<<20))
+	if err != nil {
+		return map[string]skillLockEntry{}
+	}
+	var lock skillLockFile
+	if json.Unmarshal(data, &lock) != nil || lock.Skills == nil {
+		return map[string]skillLockEntry{}
+	}
+	return lock.Skills
 }
 
 func rewriteSkillInvocation(data []byte, disabled bool) ([]byte, error) {

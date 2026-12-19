@@ -5,6 +5,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 type options struct {
@@ -14,6 +16,7 @@ type options struct {
 	modelID     string
 	apiKey      string
 	hasAPIKey   bool
+	envID       string
 }
 
 func parseArgs(args []string) (options, error) {
@@ -22,6 +25,7 @@ func parseArgs(args []string) (options, error) {
 	seenSession := false
 	seenProvider := false
 	seenModel := false
+	seenEnv := false
 	for index := 0; index < len(args); index++ {
 		switch args[index] {
 		case "-p", "--print":
@@ -74,6 +78,16 @@ func parseArgs(args []string) (options, error) {
 			}
 			index++
 			parsed.apiKey = args[index]
+		case "--env":
+			if seenEnv {
+				return options{}, fmt.Errorf("%w: --env may be specified only once", ErrInvalidArguments)
+			}
+			seenEnv = true
+			if index+1 >= len(args) {
+				return options{}, fmt.Errorf("%w: --env requires an environment ID", ErrInvalidArguments)
+			}
+			index++
+			parsed.envID = args[index]
 		default:
 			return options{}, fmt.Errorf("%w: unsupported argument at position %d", ErrInvalidArguments, index+1)
 		}
@@ -99,6 +113,16 @@ func parseArgs(args []string) (options, error) {
 	if parsed.hasAPIKey && strings.ContainsFunc(parsed.apiKey, unicode.IsControl) {
 		return options{}, fmt.Errorf("%w: API key contains a control character", ErrInvalidArguments)
 	}
+	if seenEnv {
+		trimmed := strings.TrimSpace(parsed.envID)
+		if !validSelectorValue(trimmed) {
+			return options{}, fmt.Errorf("%w: environment ID must be non-empty valid UTF-8 without control characters", ErrInvalidArguments)
+		}
+		if err := env.ValidateID(trimmed); err != nil {
+			return options{}, fmt.Errorf("%w: environment ID: %w", ErrInvalidArguments, err)
+		}
+		parsed.envID = trimmed
+	}
 	return parsed, nil
 }
 
@@ -109,5 +133,5 @@ func validSelectorValue(value string) bool {
 }
 
 func (o options) hasProductionSelection() bool {
-	return o.providerID != "" || o.modelID != "" || o.hasAPIKey
+	return o.providerID != "" || o.modelID != "" || o.hasAPIKey || o.envID != ""
 }

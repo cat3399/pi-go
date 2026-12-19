@@ -165,6 +165,7 @@ type Service struct {
 	openRuntime         RuntimeOpener
 	attachExternal      func(target SessionControlTarget) (map[string]string, io.Closer, error)
 	mutationMu          sync.Mutex
+	envConfigMu         sync.Mutex
 	resourceMu          sync.Mutex
 	modelMu             sync.Mutex
 	modelHTTP           HTTPDoer
@@ -685,17 +686,15 @@ func (s *Service) openExisting(ctx context.Context, id string) (*managedSession,
 	if !found {
 		return nil, os.ErrNotExist
 	}
-	envID := env.NormalizeID(info.EnvironmentID)
 	config := cloneProductionConfig(s.production)
-	config.WorkingDir = info.Cwd
+	config.WorkingDir = s.paths.WorkingDir
 	config.AgentDir = s.paths.AgentDir
-	config.EnvironmentID = envID
+	config.EnvironmentID = ""
 	config.EnvManager = s.envs
 	config.SessionID = ""
 	runtime, err := s.openRuntime(ctx, config, app.ProductionRuntimeOptions{
-		SessionPath:   info.Path,
-		EnvManager:    s.envs,
-		EnvironmentID: envID,
+		SessionPath: info.Path,
+		EnvManager:  s.envs,
 	})
 	if err != nil {
 		return nil, err
@@ -823,6 +822,9 @@ func (s *Service) LiveState(id string) (State, bool, error) {
 		return State{}, false, nil
 	}
 	state, err := managed.runner().State()
+	if err == nil && s != nil && s.envs != nil {
+		state.ActiveEnvOffline = isActiveEnvOffline(s.envs, state.ActiveEnvironmentID, state.ActiveEnvOffline)
+	}
 	return state, true, err
 }
 

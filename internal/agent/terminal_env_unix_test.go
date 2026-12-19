@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/session"
 	"github.com/cat3399/pi-go/internal/terminal"
@@ -37,6 +38,7 @@ func TestSessionTerminalEnvironmentInjectsOnlyStableVariables(t *testing.T) {
 		"PI_PROVIDER=stale",
 		"PI_MODEL=stale",
 		"PI_REASONING_LEVEL=stale",
+		"PI_ENVIRONMENT_ID=stale",
 	}
 	terminals := terminal.New(terminal.Options{CWD: cwd, Shell: "/bin/sh", Environment: baseEnv})
 	bash, err := tool.NewBash(tool.BashOptions{WorkingDir: cwd, Runner: &sessionEnvironmentRunner{}, Environment: baseEnv})
@@ -97,12 +99,12 @@ func TestSessionTerminalEnvironmentInjectsOnlyStableVariables(t *testing.T) {
 
 	wantAgent := "AGENT|" + strings.Join([]string{
 		"value", executable, manager.SessionID(), sessionFile, agentDir,
-		"http://127.0.0.1:12345/session", "session-token", "", "", "",
+		"http://127.0.0.1:12345/session", "session-token", "", "", "", env.LocalID,
 	}, "|") + "|END\n"
 	runArgs, _ := json.Marshal(map[string]any{
 		"action":  "run",
 		"id":      agentTermID,
-		"command": `stty -echo; printf 'AGENT|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|END\n' "$KEEP" "$PI_EXECUTABLE" "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_SESSION_AGENT_DIR" "$PI_SESSION_ENDPOINT" "$PI_SESSION_TOKEN" "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL"`,
+		"command": `stty -echo; printf 'AGENT|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|END\n' "$KEEP" "$PI_EXECUTABLE" "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_SESSION_AGENT_DIR" "$PI_SESSION_ENDPOINT" "$PI_SESSION_TOKEN" "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL" "$PI_ENVIRONMENT_ID"`,
 		"wait_ms": 1000,
 	})
 	out, err := executeNamedToolSafely(selected, ctx, "call-run", tool.TerminalToolName, runArgs, nil)
@@ -130,11 +132,11 @@ func TestSessionTerminalEnvironmentInjectsOnlyStableVariables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantUser := "USER|value||||||||||END\n"
+	wantUser := "USER|value|||||||||||END\n"
 	userRes, err := coordinator.Terminal(ctx, terminal.Request{
 		Action:  terminal.Run,
 		ID:      userOpened.Terminal.ID,
-		Command: `stty -echo; printf 'USER|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|END\n' "$KEEP" "$PI_EXECUTABLE" "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_SESSION_AGENT_DIR" "$PI_SESSION_ENDPOINT" "$PI_SESSION_TOKEN" "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL"`,
+		Command: `stty -echo; printf 'USER|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|END\n' "$KEEP" "$PI_EXECUTABLE" "$PI_SESSION_ID" "$PI_SESSION_FILE" "$PI_SESSION_AGENT_DIR" "$PI_SESSION_ENDPOINT" "$PI_SESSION_TOKEN" "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL" "$PI_ENVIRONMENT_ID"`,
 		Wait:    &wait,
 	})
 	if err != nil {

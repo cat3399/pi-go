@@ -23,14 +23,6 @@ Commands:
                                          Read a Core documentation file (e.g. README.md or usage.md)
 `
 
-const skillHelp = `Usage: pi-go skill <command> [args...]
-
-Commands:
-  list                                   List Core global skills
-  read <name> [relpath] [--offset N] [--limit N]
-                                         Read a Core global skill's SKILL.md or a supporting file
-`
-
 const artifactHelp = `Usage: pi-go artifact <command> [args...]
 
 Commands:
@@ -54,7 +46,7 @@ func executeDocs(ctx context.Context, deps Deps, args []string) (string, error) 
 	case "read":
 		return executeDocsRead(deps.Assets, args[1:])
 	default:
-		return "", fmt.Errorf("unknown docs command %q (run `pi docs --help`)", args[0])
+		return "", fmt.Errorf("unknown docs command %q (run `pi-go docs --help`)", args[0])
 	}
 }
 
@@ -181,7 +173,7 @@ func executeDocsRead(assets CoreAssetAccess, args []string) (string, error) {
 		}
 		targetPath = resolved
 	}
-	return readBoundedTextFile(targetPath, *offset, *limit, fmt.Sprintf("pi docs read %s", relpath))
+	return readBoundedTextFile(targetPath, *offset, *limit, fmt.Sprintf("pi-go docs read %s", relpath))
 }
 
 func normalizeDocsSubdir(subdir string) string {
@@ -196,299 +188,6 @@ func normalizeDocsSubdir(subdir string) string {
 	return normalized
 }
 
-type coreSkillEntry struct {
-	Name        string
-	Description string
-	Path        string
-	BaseDir     string
-	Standalone  bool
-}
-
-func executeSkill(ctx context.Context, deps Deps, args []string) (string, error) {
-	if len(args) == 0 || isHelpArg(args[0]) {
-		return skillHelp, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if deps.Assets == nil {
-		return "", fmt.Errorf("Core skill assets are not available")
-	}
-	switch args[0] {
-	case "list":
-		return executeSkillList(deps.Assets, args[1:])
-	case "read":
-		return executeSkillRead(deps.Assets, args[1:])
-	default:
-		return "", fmt.Errorf("unknown skill command %q (run `pi skill --help`)", args[0])
-	}
-}
-
-func executeSkillList(assets CoreAssetAccess, args []string) (string, error) {
-	fs := newSilentFlagSet("skill list")
-	if err := parseInterleavedFlags(fs, args); err != nil {
-		if isHelpErr(err) {
-			return "Usage: pi-go skill list\n", nil
-		}
-		return "", err
-	}
-	if fs.NArg() != 0 {
-		return "", fmt.Errorf("skill list takes no positional arguments")
-	}
-	skills := discoverCoreSkills(assets.AgentDir())
-	if len(skills) == 0 {
-		return "(no Core global skills found)", nil
-	}
-	var out strings.Builder
-	for i, sk := range skills {
-		if i > 0 {
-			out.WriteByte('\n')
-		}
-		if sk.Description != "" {
-			fmt.Fprintf(&out, "%s\t%s", sk.Name, sk.Description)
-		} else {
-			out.WriteString(sk.Name)
-		}
-	}
-	return out.String(), nil
-}
-
-func executeSkillRead(assets CoreAssetAccess, args []string) (string, error) {
-	fs := newSilentFlagSet("skill read")
-	offset := fs.Int("offset", 1, "1-indexed starting line")
-	limit := fs.Int("limit", tool.DefaultFilesystemMaxLines, "maximum lines to read")
-	if err := parseInterleavedFlags(fs, args); err != nil {
-		if isHelpErr(err) {
-			return "Usage: pi-go skill read <name> [relpath] [--offset N] [--limit N]\n", nil
-		}
-		return "", err
-	}
-	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return "", fmt.Errorf("skill read requires <name> [relpath]")
-	}
-	name := strings.TrimSpace(fs.Arg(0))
-	if name == "" {
-		return "", fmt.Errorf("skill name is required")
-	}
-	skills := discoverCoreSkills(assets.AgentDir())
-	var found *coreSkillEntry
-	for i := range skills {
-		if skills[i].Name == name {
-			found = &skills[i]
-			break
-		}
-	}
-	if found == nil {
-		return "", fmt.Errorf("Core skill %q not found", name)
-	}
-
-	var targetPath string
-	continueHint := fmt.Sprintf("pi skill read %s", name)
-	if fs.NArg() == 1 || strings.TrimSpace(fs.Arg(1)) == "" {
-		resolved, err := resolveRegularFilePath(found.Path)
-		if err != nil {
-			return "", err
-		}
-		targetPath = resolved
-	} else {
-		relpath := strings.TrimSpace(fs.Arg(1))
-		if err := validateRelativeAssetPath(relpath); err != nil {
-			return "", err
-		}
-		if found.Standalone {
-			if filepath.Base(found.Path) != filepath.Clean(relpath) {
-				return "", fmt.Errorf("path %q escapes standalone skill %q", relpath, name)
-			}
-			resolved, err := resolveRegularFilePath(found.Path)
-			if err != nil {
-				return "", err
-			}
-			targetPath = resolved
-		} else {
-			resolved, err := resolveConfinedPath(found.BaseDir, relpath, false)
-			if err != nil {
-				return "", err
-			}
-			targetPath = resolved
-		}
-		continueHint = fmt.Sprintf("pi skill read %s %s", name, relpath)
-	}
-	return readBoundedTextFile(targetPath, *offset, *limit, continueHint)
-}
-
-func discoverCoreSkills(agentDir string) []coreSkillEntry {
-	type rootSpec struct {
-		dir              string
-		includeRootFiles bool
-	}
-	var roots []rootSpec
-	seenRoots := map[string]struct{}{}
-	addRoot := func(dir string, includeRootFiles bool) {
-		if strings.TrimSpace(dir) == "" {
-			return
-		}
-		abs, err := filepath.Abs(dir)
-		if err != nil {
-			return
-		}
-		canonical := filepath.Clean(abs)
-		if real, err := filepath.EvalSymlinks(canonical); err == nil {
-			canonical = filepath.Clean(real)
-		}
-		if _, dup := seenRoots[canonical]; dup {
-			return
-		}
-		seenRoots[canonical] = struct{}{}
-		roots = append(roots, rootSpec{dir: canonical, includeRootFiles: includeRootFiles})
-	}
-	if strings.TrimSpace(agentDir) != "" {
-		addRoot(filepath.Join(agentDir, "skills"), true)
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		addRoot(filepath.Join(home, ".agents", "skills"), false)
-	}
-
-	byName := map[string]struct{}{}
-	seenFiles := map[string]struct{}{}
-	var out []coreSkillEntry
-	for _, root := range roots {
-		info, err := os.Stat(root.dir)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		visitedDirs := map[string]struct{}{}
-		found := scanCoreSkillDir(root.dir, root.includeRootFiles, visitedDirs)
-		for _, item := range found {
-			realFile := item.Path
-			if eval, err := filepath.EvalSymlinks(item.Path); err == nil {
-				realFile = filepath.Clean(eval)
-			}
-			if _, dup := seenFiles[realFile]; dup {
-				continue
-			}
-			if _, dup := byName[item.Name]; dup {
-				continue
-			}
-			seenFiles[realFile] = struct{}{}
-			byName[item.Name] = struct{}{}
-			out = append(out, item)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-func scanCoreSkillDir(dir string, includeRootFiles bool, visited map[string]struct{}) []coreSkillEntry {
-	realDir := dir
-	if eval, err := filepath.EvalSymlinks(dir); err == nil {
-		realDir = filepath.Clean(eval)
-	}
-	if _, seen := visited[realDir]; seen {
-		return nil
-	}
-	visited[realDir] = struct{}{}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	for _, entry := range entries {
-		if entry.Name() == "SKILL.md" {
-			path := filepath.Join(dir, "SKILL.md")
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-				if sk, ok := parseCoreSkillFile(path, false); ok {
-					return []coreSkillEntry{sk}
-				}
-				return nil
-			}
-		}
-	}
-	var out []coreSkillEntry
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || name == "node_modules" {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		info, err := os.Stat(full)
-		if err != nil {
-			continue
-		}
-		if info.IsDir() {
-			out = append(out, scanCoreSkillDir(full, false, visited)...)
-			continue
-		}
-		if includeRootFiles && info.Mode().IsRegular() && strings.HasSuffix(name, ".md") {
-			if sk, ok := parseCoreSkillFile(full, true); ok {
-				out = append(out, sk)
-			}
-		}
-	}
-	return out
-}
-
-func parseCoreSkillFile(path string, standalone bool) (coreSkillEntry, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return coreSkillEntry{}, false
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 128<<10))
-	if err != nil {
-		return coreSkillEntry{}, false
-	}
-	name, desc := parseSimpleFrontmatter(string(raw))
-	if name == "" {
-		if standalone {
-			name = strings.TrimSuffix(filepath.Base(path), ".md")
-		} else {
-			name = filepath.Base(filepath.Dir(path))
-		}
-	}
-	if name == "" {
-		return coreSkillEntry{}, false
-	}
-	return coreSkillEntry{
-		Name:        name,
-		Description: desc,
-		Path:        path,
-		BaseDir:     filepath.Dir(path),
-		Standalone:  standalone,
-	}, true
-}
-
-func parseSimpleFrontmatter(raw string) (name, description string) {
-	normalized := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
-	if !strings.HasPrefix(normalized, "---\n") {
-		return "", ""
-	}
-	rest := normalized[4:]
-	end := strings.Index(rest, "\n---")
-	if end < 0 {
-		return "", ""
-	}
-	for _, line := range strings.Split(rest[:end], "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		val = strings.Trim(val, `"'`)
-		switch key {
-		case "name":
-			if name == "" {
-				name = val
-			}
-		case "description":
-			if description == "" {
-				description = val
-			}
-		}
-	}
-	return name, description
-}
-
 func executeArtifact(ctx context.Context, deps Deps, args []string) (string, error) {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		return artifactHelp, nil
@@ -497,7 +196,7 @@ func executeArtifact(ctx context.Context, deps Deps, args []string) (string, err
 		return "", err
 	}
 	if args[0] != "read" {
-		return "", fmt.Errorf("unknown artifact command %q (run `pi artifact --help`)", args[0])
+		return "", fmt.Errorf("unknown artifact command %q (run `pi-go artifact --help`)", args[0])
 	}
 	fs := newSilentFlagSet("artifact read")
 	offset := fs.Int("offset", 1, "1-indexed starting line")
@@ -529,7 +228,7 @@ func executeArtifact(ctx context.Context, deps Deps, args []string) (string, err
 	out := page.Content
 	if page.HasMore {
 		endLine := page.NextOffset - 1
-		out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Continue with: pi artifact read %s --offset %d]",
+		out += fmt.Sprintf("\n\n[Showing lines %d-%d of %d. Continue with: pi-go artifact read %s --offset %d]",
 			page.Offset, endLine, page.TotalLines, page.Ref, page.NextOffset)
 	}
 	return out, nil

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -26,6 +28,20 @@ func isRemoteEnv(driver env.Driver) bool {
 	return driver != nil && driver.Kind() != env.DriverLocal
 }
 
+func isStrippedSessionEnvFold(key string, foldCase bool) bool {
+	if _, ok := strippedSessionEnvironment[key]; ok {
+		return true
+	}
+	if foldCase {
+		for name := range strippedSessionEnvironment {
+			if strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isRemoteStrippedSessionEnv(key string, foldCase bool) bool {
 	if _, ok := remoteStrippedSessionEnvironment[key]; ok {
 		return true
@@ -38,6 +54,27 @@ func isRemoteStrippedSessionEnv(key string, foldCase bool) bool {
 		}
 	}
 	return false
+}
+
+func strippedSessionEnvKeys() []string {
+	keys := make([]string, 0, len(strippedSessionEnvironment))
+	for name := range strippedSessionEnvironment {
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// remoteCoreArtifactHint returns the unified copy-pasteable control-tool hint
+// for overflow artifacts stored on Core when executing on a non-local
+// environment. It intentionally omits Core-host absolute paths.
+func remoteCoreArtifactHint(path string) string {
+	ref := filepath.Base(path)
+	return fmt.Sprintf(
+		`Full output archived on Core as %s (read via pi-go tool args ["artifact", "read", %q, "--offset", "1", "--limit", "100"]).`,
+		ref,
+		ref,
+	)
 }
 
 // EnvRunner adapts an env.Driver's Exec method to tool.Runner.
@@ -70,16 +107,6 @@ func (r *EnvRunner) run(ctx context.Context, request RunRequest, sink OutputSink
 	if r == nil || r.driver == nil {
 		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("env driver is nil"))
 	}
-	if ctx == nil {
-		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("context is nil"))
-	}
-	if sink == nil {
-		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("output sink is nil"))
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		return UnknownExitStatus(), newRunInterruptedError(cause)
-	}
-
 	prefix := ""
 	if applyPrefix {
 		prefix = r.commandPrefix
@@ -89,6 +116,7 @@ func (r *EnvRunner) run(ctx context.Context, request RunRequest, sink OutputSink
 		WorkingDir:    request.WorkingDir(),
 		ShellPath:     r.shellPath,
 		CommandPrefix: prefix,
+		UnsetEnv:      strippedSessionEnvKeys(),
 	}
 
 	if isRemoteEnv(r.driver) {
@@ -105,6 +133,34 @@ func (r *EnvRunner) run(ctx context.Context, request RunRequest, sink OutputSink
 			execReq.BaseEnv = envEntries
 		} else {
 			execReq.InheritHostEnv = true
+		}
+	}
+	return execOnEnvDriver(ctx, r.driver, execReq, sink)
+}
+
+func execOnEnvDriver(ctx context.Context, driver env.Driver, execReq env.ExecRequest, sink OutputSink) (ExitStatus, error) {
+	if driver == nil {
+		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("env driver is nil"))
+	}
+	if ctx == nil {
+		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("context is nil"))
+	}
+	if sink == nil {
+		return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, errors.New("output sink is nil"))
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return UnknownExitStatus(), newRunInterruptedError(cause)
+	}
+
+	if !isRemoteEnv(driver) && len(execReq.Args) == 0 {
+		effectiveShell := execReq.ShellPath
+		if effectiveShell == "" {
+			effectiveShell = driver.SnapshotInfo().Config.ShellPath
+		}
+		if effectiveShell != "" {
+			if err := existingShell(effectiveShell); err != nil {
+				return UnknownExitStatus(), newRunnerFailure(RunnerFailureSetup, err)
+			}
 		}
 	}
 
@@ -129,7 +185,7 @@ func (r *EnvRunner) run(ctx context.Context, request RunRequest, sink OutputSink
 		return nil
 	}
 
-	envStatus, execErr := r.driver.Exec(ctx, execReq, envSink)
+	envStatus, execErr := driver.Exec(ctx, execReq, envSink)
 
 	sinkMu.Lock()
 	accepting = false
@@ -183,6 +239,14 @@ func filterSafeRemoteEnv(entries []string, foldCase bool) []string {
 }
 
 func snapshotRemoteBashEnvironment(cfgEnv map[string]string, foldCase bool) ([]string, error) {
+	return snapshotDriverConfigEnvironment(cfgEnv, foldCase, true)
+}
+
+func snapshotLocalConfigBashEnvironment(cfgEnv map[string]string) ([]string, error) {
+	return snapshotDriverConfigEnvironment(cfgEnv, runtime.GOOS == "windows", false)
+}
+
+func snapshotDriverConfigEnvironment(cfgEnv map[string]string, foldCase bool, remote bool) ([]string, error) {
 	if len(cfgEnv) == 0 {
 		return nil, nil
 	}
@@ -196,12 +260,15 @@ func snapshotRemoteBashEnvironment(cfgEnv map[string]string, foldCase bool) ([]s
 	for _, key := range keys {
 		value := cfgEnv[key]
 		if key == "" || strings.Contains(key, "=") || !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
-			return nil, fmt.Errorf("%w: remote environment key %q is invalid", ErrInvalidBashOptions, key)
+			return nil, fmt.Errorf("%w: environment key %q is invalid", ErrInvalidBashOptions, key)
 		}
 		if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
-			return nil, fmt.Errorf("%w: remote environment value for %q is invalid", ErrInvalidBashOptions, key)
+			return nil, fmt.Errorf("%w: environment value for %q is invalid", ErrInvalidBashOptions, key)
 		}
-		if isRemoteStrippedSessionEnv(key, foldCase) {
+		if isStrippedSessionEnvFold(key, foldCase) {
+			continue
+		}
+		if remote && isRemoteStrippedSessionEnv(key, foldCase) {
 			continue
 		}
 		snapshot = append(snapshot, key+"="+value)

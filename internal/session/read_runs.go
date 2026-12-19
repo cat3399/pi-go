@@ -83,6 +83,9 @@ func visibleRunEntry(entry Entry) bool {
 	if _, ok := entry.ContextHandoff(); ok {
 		return true
 	}
+	if _, ok := entry.EnvironmentChange(); ok {
+		return true
+	}
 	if entry.typeName == "custom_message" {
 		if value, ok := entry.payload.(CustomMessagePayload); ok {
 			return value.Message.Display()
@@ -103,6 +106,14 @@ func isCompactionResultEntry(entry Entry) bool {
 	return false
 }
 
+func isEnvironmentChangeEntry(entry Entry) bool {
+	if entry.readRecord != nil {
+		return entry.readRecord.envChange
+	}
+	_, ok := entry.EnvironmentChange()
+	return ok
+}
+
 func (s *Session) historyRunsLocked(path []int) []historyRunSpan {
 	runs := make([]historyRunSpan, 0, len(path)/4+1)
 	for position, index := range path {
@@ -110,6 +121,16 @@ func (s *Session) historyRunsLocked(path []int) []historyRunSpan {
 		startRun := entry.messageRole == "user" || len(runs) == 0 && visibleRunEntry(entry)
 		if !startRun && len(runs) > 0 && isCompactionResultEntry(entry) && s.entries[path[runs[len(runs)-1].start]].messageRole != "user" {
 			startRun = true
+		}
+		if !startRun && len(runs) > 0 && isEnvironmentChangeEntry(entry) {
+			// Start a standalone run when an environment switch occurs outside an
+			// active unfinished user turn (after a completed turn or after another
+			// non-user standalone run). Mid-turn switches stay inside the active
+			// turn's process fold.
+			last := runs[len(runs)-1]
+			if last.result >= 0 || s.entries[path[last.start]].messageRole != "user" {
+				startRun = true
+			}
 		}
 		if startRun {
 			if len(runs) > 0 {

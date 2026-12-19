@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/control"
@@ -16,49 +13,6 @@ import (
 	"github.com/cat3399/pi-go/internal/resource"
 	"github.com/cat3399/pi-go/internal/session"
 )
-
-type activeEnvState struct {
-	mu         sync.RWMutex
-	driver     env.Driver
-	envID      string
-	cwd        string
-	offlineErr error
-}
-
-func newActiveEnvState(driver env.Driver, envID, cwd string) *activeEnvState {
-	return &activeEnvState{
-		driver: driver,
-		envID:  env.NormalizeID(envID),
-		cwd:    cwd,
-	}
-}
-
-func (a *activeEnvState) get() (env.Driver, string, string, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.driver, a.envID, a.cwd, a.offlineErr
-}
-
-func (a *activeEnvState) set(driver env.Driver, envID, cwd string) {
-	a.mu.Lock()
-	a.driver = driver
-	a.envID = env.NormalizeID(envID)
-	a.cwd = cwd
-	a.offlineErr = nil
-	a.mu.Unlock()
-}
-
-func (a *activeEnvState) setOffline(envID, cwd string, err error) {
-	if err == nil {
-		err = env.ErrOffline
-	}
-	a.mu.Lock()
-	a.driver = nil
-	a.envID = env.NormalizeID(envID)
-	a.cwd = cwd
-	a.offlineErr = err
-	a.mu.Unlock()
-}
 
 type controlToolBundle struct {
 	executor     agent.ToolExecutor
@@ -169,133 +123,28 @@ func (a productionCoreAssets) DocsDir() string     { return a.docsDir }
 func (a productionCoreAssets) ReadmePath() string  { return a.readmePath }
 func (a productionCoreAssets) ArtifactDir() string { return a.artifactDir }
 
-type productionControlSession struct {
-	manager *session.SessionManager
-	session atomic.Pointer[agent.AgentSession]
-}
-
-func newProductionControlSession(manager *session.SessionManager) *productionControlSession {
-	return &productionControlSession{manager: manager}
-}
-
-func (s *productionControlSession) bind(current *agent.AgentSession) {
-	s.session.Store(current)
-}
-
-func (s *productionControlSession) SessionID() string {
-	if current := s.session.Load(); current != nil {
-		return current.SessionManager().SessionID()
-	}
-	if s.manager != nil {
-		return s.manager.SessionID()
-	}
-	return ""
-}
-
-func (s *productionControlSession) EnvironmentID() string {
-	if current := s.session.Load(); current != nil {
-		return current.EnvironmentID()
-	}
-	if s.manager != nil {
-		return s.manager.EnvironmentID()
-	}
-	return env.LocalID
-}
-
-func (s *productionControlSession) ActiveEnvironment() (string, string) {
-	if current := s.session.Load(); current != nil {
-		return current.ActiveEnvironment()
-	}
-	if s.manager != nil {
-		envID, cwd, _ := s.manager.ActiveEnvironment()
-		return envID, cwd
-	}
-	return env.LocalID, ""
-}
-
-func (s *productionControlSession) SwitchEnvironment(ctx context.Context, envID, cwd string) (agent.EnvironmentChangeResult, error) {
-	current := s.session.Load()
-	if current == nil {
-		return agent.EnvironmentChangeResult{}, errors.New("session is not initialized")
-	}
-	return current.SwitchEnvironment(ctx, envID, cwd)
-}
-
-func (s *productionControlSession) ContextStatus() (agent.ContextStatus, error) {
-	current := s.session.Load()
-	if current == nil {
-		return agent.ContextStatus{}, errors.New("session is not initialized")
-	}
-	return current.ContextStatus()
-}
-
-func (s *productionControlSession) RequestContextChange(ctx context.Context, req agent.ContextChangeRequest) (agent.ContextChangeResult, error) {
-	current := s.session.Load()
-	if current == nil {
-		return agent.ContextChangeResult{}, errors.New("session is not initialized")
-	}
-	return current.RequestContextChange(ctx, req)
-}
-
-func (s *productionControlSession) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {
-	if current := s.session.Load(); current != nil {
-		return current.SessionManager().ReadHistoryView(query)
-	}
-	if s.manager != nil {
-		return s.manager.ReadHistoryView(query)
-	}
-	return session.HistoryView{}, errors.New("session manager is not initialized")
-}
-
-func (s *productionControlSession) LiveInfo() control.SessionLiveInfo {
-	current := s.session.Load()
-	if current == nil {
-		envID, cwd, _ := s.manager.ActiveEnvironment()
-		name, _ := s.manager.SessionName()
-		return control.SessionLiveInfo{
-			SessionID:           s.manager.SessionID(),
-			EnvironmentID:       s.manager.EnvironmentID(),
-			ActiveEnvironmentID: envID,
-			ActiveCWD:           cwd,
-			SessionName:         name,
-		}
-	}
-	state := current.State()
-	activeEnvID, activeCWD := current.ActiveEnvironment()
-	name, _ := current.SessionManager().SessionName()
-	info := control.SessionLiveInfo{
-		SessionID:           current.SessionManager().SessionID(),
-		EnvironmentID:       current.EnvironmentID(),
-		ActiveEnvironmentID: activeEnvID,
-		ActiveCWD:           activeCWD,
-		ThinkingLevel:       string(state.ThinkingLevel),
-		SessionName:         name,
-		Phase:               string(current.Activity().Phase),
-		MessageCount:        len(state.Active.Messages()),
-	}
-	if state.HasModel {
-		info.Provider = state.Model.Provider()
-		info.Model = state.Model.ID()
-	}
-	if usage, ok, err := current.GetContextUsage(); err == nil && ok {
-		copyUsage := usage
-		info.ContextUsage = &copyUsage
-	}
-	return info
-}
-
 func newProductionControlTool(
 	envManager *env.Manager,
-	controlSession *productionControlSession,
+	loadSession func() *agent.AgentSession,
+	fallbackManager *session.SessionManager,
 	assets productionCoreAssets,
 	agentDir string,
 ) *controlToolBundle {
+	controlSession := control.NewAgentSessionAccess(loadSession, fallbackManager)
+	currentManager := func() *session.SessionManager {
+		if loadSession != nil {
+			if current := loadSession(); current != nil && current.SessionManager() != nil {
+				return current.SessionManager()
+			}
+		}
+		return fallbackManager
+	}
 	listSessions := func() ([]session.SessionInfo, error) {
 		items, err := session.ListAllSessionsInAgentDir(agentDir, nil)
 		if err != nil {
 			return nil, err
 		}
-		if controlSession != nil && controlSession.manager != nil {
+		if mgr := currentManager(); mgr != nil {
 			liveID := controlSession.SessionID()
 			found := false
 			for _, item := range items {
@@ -305,13 +154,13 @@ func newProductionControlTool(
 				}
 			}
 			if !found && liveID != "" {
-				filePath, _ := controlSession.manager.SessionFile()
-				name, hasName := controlSession.manager.SessionName()
+				filePath, _ := mgr.SessionFile()
+				name, hasName := mgr.SessionName()
 				live := controlSession.LiveInfo()
 				items = append(items, session.SessionInfo{
 					Path:          filePath,
 					ID:            liveID,
-					Cwd:           controlSession.manager.Cwd(),
+					Cwd:           mgr.Cwd(),
 					EnvironmentID: controlSession.EnvironmentID(),
 					Name:          name,
 					HasName:       hasName,
@@ -322,7 +171,7 @@ func newProductionControlTool(
 		return items, nil
 	}
 	readHistoryByID := func(id string, query session.HistoryViewQuery) (session.HistoryView, error) {
-		if controlSession != nil && id == controlSession.SessionID() {
+		if id == controlSession.SessionID() {
 			return controlSession.ReadHistoryView(query)
 		}
 		items, err := session.ListAllSessionsInAgentDir(agentDir, nil)
@@ -354,42 +203,102 @@ func newProductionControlTool(
 	}
 }
 
-func envMapToSlice(values map[string]string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+values[k])
-	}
-	return out
+// handoffEnvManager transfers single-owner custody of a runtime-owned
+// *env.Manager created during production assembly to the first created
+// AgentSession, closing it if assembly aborts before session creation.
+type handoffEnvManager struct {
+	mu  sync.Mutex
+	mgr *env.Manager
 }
 
-func overlayLocalEnv(base []string, overlay map[string]string) []string {
-	result := append([]string(nil), base...)
-	if len(overlay) == 0 {
-		return result
+func newHandoffEnvManager(mgr *env.Manager) *handoffEnvManager {
+	if mgr == nil {
+		return nil
 	}
-	keys := make([]string, 0, len(overlay))
-	for k := range overlay {
-		keys = append(keys, k)
+	return &handoffEnvManager{mgr: mgr}
+}
+
+func (h *handoffEnvManager) take() *env.Manager {
+	if h == nil {
+		return nil
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		filtered := result[:0]
-		for _, entry := range result {
-			existing, _, ok := strings.Cut(entry, "=")
-			if ok && existing == key {
-				continue
-			}
-			filtered = append(filtered, entry)
-		}
-		result = append(filtered, key+"="+overlay[key])
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	mgr := h.mgr
+	h.mgr = nil
+	return mgr
+}
+
+func (h *handoffEnvManager) closeIfUnused() error {
+	if mgr := h.take(); mgr != nil {
+		return mgr.Close()
 	}
-	return result
+	return nil
+}
+
+// offlineResourceDriver is a stateless remote metadata stub returned to
+// resource.Service (and supplied as a remote-kind hint to model.Runtime) when a
+// session's non-local primary environment is offline. Its FileIO() is nil so
+// resource discovery degrades cleanly to Core-only assets while preserving
+// non-local semantics and fail-closed trust checks.
+type offlineResourceDriver struct {
+	id        string
+	kind      env.DriverKind
+	pathStyle env.PathStyle
+	cause     error
+}
+
+func newOfflineResourceDriver(envID string, kind env.DriverKind, style env.PathStyle, cause error) *offlineResourceDriver {
+	if kind == "" || kind == env.DriverLocal {
+		kind = env.DriverWorker
+	}
+	if style == "" {
+		style = env.PathStylePOSIX
+	}
+	if cause == nil {
+		cause = env.ErrOffline
+	}
+	return &offlineResourceDriver{
+		id:        env.NormalizeID(envID),
+		kind:      kind,
+		pathStyle: style,
+		cause:     cause,
+	}
+}
+
+func (d *offlineResourceDriver) ID() string               { return d.id }
+func (d *offlineResourceDriver) Kind() env.DriverKind     { return d.kind }
+func (d *offlineResourceDriver) PathStyle() env.PathStyle { return d.pathStyle }
+func (d *offlineResourceDriver) SnapshotInfo() env.Info {
+	return env.Info{
+		ID:        d.id,
+		Driver:    d.kind,
+		PathStyle: d.pathStyle,
+		Status:    env.StatusOffline,
+		LastError: d.cause.Error(),
+	}
+}
+func (d *offlineResourceDriver) Exec(context.Context, env.ExecRequest, env.OutputSink) (env.ExitStatus, error) {
+	return env.ExitStatus{}, d.offlineError()
+}
+func (d *offlineResourceDriver) OpenPTY(context.Context, env.PTYOptions) (env.PTYSession, error) {
+	return nil, d.offlineError()
+}
+func (d *offlineResourceDriver) FileIO() env.FileIO { return nil }
+func (d *offlineResourceDriver) Ping(context.Context) (env.Info, error) {
+	return d.SnapshotInfo(), d.offlineError()
+}
+func (d *offlineResourceDriver) Close() error { return nil }
+func (d *offlineResourceDriver) offlineError() error {
+	if errors.Is(d.cause, env.ErrOffline) {
+		return d.cause
+	}
+	return fmt.Errorf("%w: %v", env.ErrOffline, d.cause)
+}
+
+func isCallerCancelled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
 }

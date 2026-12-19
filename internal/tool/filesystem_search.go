@@ -12,6 +12,8 @@ import (
 	"regexp/syntax"
 	"sort"
 	"strings"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func errorsJoinCancel(cause error) error { return errors.Join(ErrOperationCancelled, cause) }
@@ -47,10 +49,18 @@ func (s *FilesystemSuite) Find(ctx context.Context, input FindInput) (ToolResult
 			return inputError(err)
 		}
 	}
-	if s.isRemote() {
-		return s.findRemote(ctx, input, rootInput)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	root, err := resolveToolPath(s.workingDir, rootInput)
+	if isRemoteEnv(driver) {
+		return s.findRemote(ctx, driver, input, rootInput)
+	}
+	baseDir, err := s.workingDirForDriver(driver)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	root, err := resolveToolPath(baseDir, rootInput)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -123,54 +133,83 @@ func (s *FilesystemSuite) Ls(ctx context.Context, input LsInput) (ToolResult, er
 			return inputError(err)
 		}
 	}
-	if s.isRemote() {
-		return s.lsRemote(ctx, input, rootInput)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	root, err := resolveToolPath(s.workingDir, rootInput)
+	fio, err := driverFileIO(driver)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
+	}
+	baseDir, err := s.workingDirForDriver(driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	info, err := os.Stat(root)
+	root, err := resolveToolPathForDriver(ctx, driver, baseDir, rootInput)
 	if err != nil {
-		return ToolResult{}, fmt.Errorf("path not found: %s", root)
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
+		return ToolResult{}, err
 	}
-	if !info.IsDir() {
+	info, err := fio.Stat(ctx, root)
+	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return ToolResult{}, fmt.Errorf("path not found: %s", root)
+		}
+		return ToolResult{}, err
+	}
+	if !info.IsDir {
 		return ToolResult{}, fmt.Errorf("not a directory: %s", root)
 	}
 	limit := DefaultLsEntries
 	if input.Limit != nil {
 		limit = *input.Limit
 	}
-	directoryEntries, err := os.ReadDir(root)
+	directoryEntries, err := fio.ReadDir(ctx, root)
 	if err != nil {
+		if failure := contextFailure(ctx); failure != nil {
+			return ToolResult{Text: operationErrorText(failure)}, failure
+		}
 		return ToolResult{}, fmt.Errorf("cannot read directory: %w", err)
 	}
 	if err := contextFailure(ctx); err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
 	sort.Slice(directoryEntries, func(left, right int) bool {
-		l, r := strings.ToLower(directoryEntries[left].Name()), strings.ToLower(directoryEntries[right].Name())
+		l, r := strings.ToLower(directoryEntries[left].Name), strings.ToLower(directoryEntries[right].Name)
 		if l == r {
-			return directoryEntries[left].Name() < directoryEntries[right].Name()
+			return directoryEntries[left].Name < directoryEntries[right].Name
 		}
 		return l < r
 	})
+	style := driver.PathStyle()
 	result := make([]string, 0, maxInt(0, minInt(limit, len(directoryEntries))))
 	more := false
 	for _, entry := range directoryEntries {
-		if err := context.Cause(ctx); err != nil {
-			return ToolResult{Text: operationErrorText(err)}, errorsJoinCancel(err)
+		if err := contextFailure(ctx); err != nil {
+			return ToolResult{Text: operationErrorText(err)}, err
+		}
+		name := entry.Name
+		isDir := entry.IsDir
+		if entry.IsSymlink {
+			targetInfo, statErr := fio.Stat(ctx, env.JoinPath(style, root, name))
+			if statErr != nil {
+				if failure := contextFailure(ctx); failure != nil {
+					return ToolResult{Text: operationErrorText(failure)}, failure
+				}
+				continue
+			}
+			isDir = targetInfo.IsDir
 		}
 		if len(result) >= limit {
 			more = true
 			break
 		}
-		name := entry.Name()
-		entryInfo, statErr := os.Stat(filepath.Join(root, name))
-		if statErr != nil {
-			continue
-		}
-		if entryInfo.IsDir() {
+		if isDir {
 			name += "/"
 		}
 		result = append(result, name)
@@ -195,10 +234,18 @@ func (s *FilesystemSuite) Grep(ctx context.Context, input GrepInput) (ToolResult
 			return inputError(err)
 		}
 	}
-	if s.isRemote() {
-		return s.grepRemote(ctx, input, rootInput)
+	driver, err := s.resolveDriver(ctx)
+	if err != nil {
+		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	root, err := resolveToolPath(s.workingDir, rootInput)
+	if isRemoteEnv(driver) {
+		return s.grepRemote(ctx, driver, input, rootInput)
+	}
+	baseDir, err := s.workingDirForDriver(driver)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	root, err := resolveToolPath(baseDir, rootInput)
 	if err != nil {
 		return ToolResult{}, err
 	}

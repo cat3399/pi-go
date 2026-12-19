@@ -46,7 +46,7 @@ type SessionControlTarget interface {
 
 // SessionControlExecutor is an optional capability interface implemented by
 // SessionControlTarget implementations to execute in-process control commands
-// (such as `env`, `session`, `docs`, `skill`, `artifact`) directly against
+// (such as `env`, `session`, `docs`, `artifact`) directly against
 // Core's pooled *env.Manager and live session state.
 type SessionControlExecutor interface {
 	ExecuteControl(ctx context.Context, args []string, stdin string, report func(string)) (string, error)
@@ -83,7 +83,7 @@ func (a SessionContextAccess) Info() SessionInfo {
 	return discoveredSessionInfo(a.current.SessionManager().Summary(), nil)
 }
 func (a SessionContextAccess) LiveState() (State, error) {
-	return snapshotSession(a.current, false)
+	return snapshotSession(a.current, nil, false)
 }
 func (a SessionContextAccess) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {
 	return a.current.SessionManager().ReadHistoryView(query)
@@ -97,7 +97,7 @@ func (a SessionContextAccess) Dispatch(ctx context.Context, command Command) (Co
 		status, err := a.current.ContextStatus()
 		return ContextStatusResult{Status: status}, err
 	case SwitchEnvironmentCommand:
-		result, err := a.current.SwitchEnvironment(ctx, value.EnvironmentID, value.CWD)
+		result, err := a.current.SwitchEnvironmentWithSource(ctx, value.EnvironmentID, value.CWD, "user")
 		return SwitchEnvironmentResult{Result: result}, err
 	default:
 		return nil, fmt.Errorf("%w: unsupported context command", ErrInvalidCommand)
@@ -108,8 +108,14 @@ func (a SessionContextAccess) ExecuteControl(ctx context.Context, args []string,
 	if a.executeControl != nil {
 		return a.executeControl(ctx, args, stdin, report)
 	}
+	var fallbackManager *session.SessionManager
+	if a.current != nil {
+		fallbackManager = a.current.SessionManager()
+	}
 	return control.Execute(normalizeContext(ctx), control.Deps{
-		Session: &serviceNativeControlSession{current: a.current},
+		Session: control.NewAgentSessionAccess(func() *agent.AgentSession {
+			return a.current
+		}, fallbackManager),
 	}, args, stdin, report)
 }
 

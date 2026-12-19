@@ -65,7 +65,7 @@ func (s *AgentSession) requestContextCompaction(ctx context.Context, request Con
 			return ContextChangeResult{}, nil, err
 		}
 	}
-	text := "A context handoff has been requested. Use your existing tools to submit a brief handoff through the CLI, with current progress, relevant files or references, and the next direction. Original history remains available, so keep the handoff concise. " + access.Handoff
+	text := "A context handoff has been requested. Use your existing tools to submit a brief handoff with current progress, relevant files or references, and the next direction; if you worked across multiple execution environments, note the active and relevant environments and paths. Original history remains available, so keep the handoff concise. " + access.Handoff
 	if request.Instructions != "" {
 		text += "\nAdditional focus: " + request.Instructions
 	}
@@ -249,7 +249,7 @@ func (s *AgentSession) settleContextCompaction(run *sessionRun, runErr error) {
 		return
 	}
 	if runErr == nil {
-		runErr = fmt.Errorf("agent ended without submitting a context handoff through the CLI")
+		runErr = fmt.Errorf("agent ended without submitting a context handoff")
 	}
 	if cause := context.Cause(run.ctx); cause != nil {
 		runErr = cause

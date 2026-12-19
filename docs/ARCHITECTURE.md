@@ -41,23 +41,23 @@ Android 宿主通过 Web 协议访问远程 Core。
 | SessionManager | 会话树、分支、context、fork、恢复、压缩记录、活跃环境记录与 custom data |
 | AgentSession | 组合 Agent 和 SessionManager，负责有序持久化、重试、压缩、活跃环境切换、动态配置、reload、standalone bash 和产品事件 |
 | Runtime | 服务装配、AgentSession 生命周期、session replacement 与独立 fork 的创建 |
-| Environment (`internal/env`) | 传输无关的执行面契约（`local`/`ssh`/`docker`/`worker`）、懒连接池、跨 OS 路径与目标机文件/进程/PTY 原语 |
-| Control (`internal/control`) | 跑在控制面进程内的会话控制命令分发与 `pi-go` 内置工具（`env`/`session`/`docs`/`skill`/`artifact`） |
+| Environment (`internal/env`) | 传输无关的执行面契约（`Driver`、`LocalDriver` 与 `ssh`/`docker`/`worker` 驱动）、`Manager`、懒连接池、跨 OS 路径与目标机文件/进程/PTY 原语 |
+| Control (`internal/control`) | 跑在控制面进程内的会话控制命令分发与 `pi-go` 内置工具（`env`/`session`/`docs`/`artifact`） |
 | ApplicationSession | 单会话 command、snapshot、有序 event stream 和 shutdown |
-| application.Service | 多会话发现、打开去重、环境管理、`(envId, path)` 工作区路由、空闲回收、应用级 revision/event stream 和独立草稿文本存储 |
-| Surface | 输入、渲染、连接和协议编解码，以及选中标签、滚动、草稿等呈现状态 |
+| application.Service | 多会话发现、打开去重、通过完全传输无关且零 `net/http` 依赖的 `application.API` 提供环境管理与规范化 `(ctx, envID, ...)` 工作区路由（反向 Worker 的 WebSocket 升级由组合根通过 `web.Options.WorkerWebSocket` 从具体 `*application.Service` 注入 `surface/web`）、空闲回收、应用级 revision/event stream 和独立草稿文本存储 |
+| Surface | 输入、渲染、连接和协议编解码（含 `surface/web` 的 HTTP/SSE 与 Worker WebSocket 升级），以及选中标签、滚动、草稿等呈现状态 |
 
 运行中的 model、thinking、system prompt、tools 和 messages 由 AgentState 持有。
-AgentSession 发布配置与活跃执行环境变更，AgentLoop 在每一轮开始时取得不可变快照。Provider 通过统一契约接入，
-工具与工作区服务通过 `Environment` 驱动接入，通用运行循环不依赖具体厂商的 wire 类型或底层执行环境传输。
+AgentSession 发布配置与活跃执行环境变更，AgentLoop 在每一轮开始时取得不可变快照。Provider 通过统一契约接入；
+`tool`、`terminal`、`resource`、`model` 与 `application` 统一经 `internal/env` 的 `LocalDriver` / `EnvResolver` 消费执行面能力（本机走 `LocalDriver`，动态按次解析保证配置更新或重连后始终命中最新活跃驱动），通用运行循环不依赖具体厂商的 wire 类型或底层执行环境传输。
 控制面与执行面分离、凭据隔离与多环境协作契约见[执行环境与多机协作](environments.md)。
 
 ## 持久化与会话发现
 
 JSONL 会话文件是持久对话和会话树的事实源，集中存放在控制面 `AgentDir`。SessionManager 将 entry 解释为当前分支上下文，
-保留 header `environmentId`、model/thinking change、environment change、compaction、branch summary、name、label 和 custom entry/message。
+保留 header `environmentId`、model/thinking change、environment change（`pi-go.environment-change.v1`）、compaction、branch summary、name、label 和 custom entry/message。
 短交接是带版本的 custom 检查点，SessionManager 在同一投影中识别其窗口边界；原始历史不变。
-AgentSession 在现有工具回合结束边界提交交接与运行中活跃环境切换，并复用请求前准备更新 Agent 上下文、工具执行器和交付队列。
+AgentSession 在现有工具回合结束边界提交交接与运行中活跃环境切换，并复用请求前准备更新 Agent 上下文、工具执行器和交付队列；当活跃环境非 `local`、发生变化、换窗、重开或进入离线态时，在回合边界动态注入隐藏的 `[Execution environment]` 提示而不改写静态 `SystemPrompt`。活跃环境不可达时工作区工具以 fail-closed 方式拒绝执行，同时保持 `pi-go` 控制工具可用。
 手动要求和余量提醒均由原生 Agent 使用内置 `pi-go` 控制工具提交交接（外部 ACP 会话通过宿主机 CLI 控制桥）；上下文溢出保留原窗口和
 失败结果。交接说明随运行时提醒提供，历史检索入口在换窗后的恢复消息中提供，系统提示词不注入这些细节。
 `surface/cli` 提供参数、帮助、输出与面向外部 ACP 的本地控制连接，通过 typed Application API 与共享控制命令层调用核心。

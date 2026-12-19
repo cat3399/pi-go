@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
-	"github.com/cat3399/pi-go/internal/env"
 )
 
 var dirtyWorktreeError = regexp.MustCompile(`(?i)contains modified or untracked files|is dirty`)
@@ -26,12 +25,7 @@ func handleWorktreeList(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var result application.WorktreeList
-		if envID == env.LocalID {
-			result, err = api.ListWorktrees(request.Context(), cwd)
-		} else {
-			result, err = api.ListWorktreesInEnv(request.Context(), envID, cwd)
-		}
+		result, err := api.ListWorktrees(request.Context(), envID, cwd)
 		if err != nil {
 			writeWorktreeError(writer, err, http.StatusInternalServerError)
 			return
@@ -78,12 +72,7 @@ func handleWorktreeAdd(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var result application.WorktreeCreated
-		if envID == env.LocalID {
-			result, err = api.AddWorktree(request.Context(), input.CWD, input.Branch)
-		} else {
-			result, err = api.AddWorktreeInEnv(request.Context(), envID, input.CWD, input.Branch)
-		}
+		result, err := api.AddWorktree(request.Context(), envID, input.CWD, input.Branch)
 		if err != nil {
 			writeWorktreeError(writer, err, http.StatusBadRequest)
 			return
@@ -126,12 +115,7 @@ func handleWorktreeRemove(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		if envID == env.LocalID {
-			err = api.RemoveWorktree(request.Context(), input.CWD, input.Path, input.Force)
-		} else {
-			err = api.RemoveWorktreeInEnv(request.Context(), envID, input.CWD, input.Path, input.Force)
-		}
-		if err != nil {
+		if err := api.RemoveWorktree(request.Context(), envID, input.CWD, input.Path, input.Force); err != nil {
 			if dirtyWorktreeError.MatchString(err.Error()) {
 				writeJSON(writer, http.StatusConflict, map[string]any{"error": err.Error(), "dirty": true})
 				return

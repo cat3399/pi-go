@@ -1,19 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ENVIRONMENT_STATUS_LABELS,
   LOCAL_ENVIRONMENT_ID,
   decodeProjectTarget,
   encodeProjectTarget,
   environmentDisplayName,
+  environmentStatusLabel,
   formatWorkerPairingCommand,
   isRemoteEnvironment,
   normalizeEnvironmentId,
+  performForkSessionTo,
   projectKey,
+  resolveEnvironmentStatus,
+  resolveForkTargetCwd,
   resolveNewSessionCreateCwd,
   resolveNewSessionCwdForSwitch,
   sameProject,
   sortEnvironments,
 } from "../src/environments.ts";
+import {
+  ENVIRONMENT_CHANGE_CUSTOM_TYPE,
+  EXECUTION_CONTEXT_CUSTOM_TYPE,
+  environmentChangeSourceLabel,
+  parseEnvironmentChangeMessage,
+  visibleMessage,
+} from "../src/workbench/message.ts";
 import {
   PRESET_DEFAULT,
   PRESET_FULL,
@@ -178,17 +190,102 @@ test("new-session environment switch and create CWD resolution never leak Core-l
 
 test("worker pairing command and environment sorting/display helpers", () => {
   assert.equal(
-    formatWorkerPairingCommand("https://pi.example.com/", "piw_tok123", "gpu-box"),
-    "pi-go worker --hub https://pi.example.com --token piw_tok123 --id gpu-box",
+    formatWorkerPairingCommand("https://pi.example.com:30141/", "piw_tok-123.abc", "gpu-box_01"),
+    "pi-go worker --hub https://pi.example.com:30141 --token piw_tok-123.abc --id gpu-box_01",
   );
+  // Values outside ^[A-Za-z0-9_.:/@-]+$ (spaces, +, shell metacharacters, empty) are quoted.
+  assert.equal(
+    formatWorkerPairingCommand("https://pi.example.com/my hub", "tok+plus", "gpu box"),
+    "pi-go worker --hub 'https://pi.example.com/my hub' --token 'tok+plus' --id 'gpu box'",
+  );
+  assert.equal(
+    formatWorkerPairingCommand("", "piw_tok123", "gpu-box"),
+    "pi-go worker --hub 'http://<hub-host>:30141' --token piw_tok123 --id gpu-box",
+  );
+
   const sorted = sortEnvironments([
     { id: "win-box", name: "Windows", driver: "worker", status: "offline", config: { id: "win-box", driver: "worker" } },
     { id: "local", name: "Local", driver: "local", status: "online", config: { id: "local", driver: "local" } },
-    { id: "alpha-ssh", name: "Alpha", driver: "ssh", status: "online", config: { id: "alpha-ssh", driver: "ssh" } },
+    { id: "alpha-ssh", name: "Alpha", driver: "ssh", status: "ready", config: { id: "alpha-ssh", driver: "ssh" } },
   ]);
   assert.deepEqual(sorted.map((item) => item.id), ["local", "alpha-ssh", "win-box"]);
   assert.equal(environmentDisplayName(sorted, "alpha-ssh"), "Alpha");
   assert.equal(environmentDisplayName(sorted, "unknown-env"), "unknown-env");
+});
+
+test("honest ready status labels and fallback semantics", () => {
+  assert.deepEqual(ENVIRONMENT_STATUS_LABELS, {
+    online: "在线",
+    ready: "待命",
+    connecting: "连接中",
+    offline: "离线",
+    error: "异常",
+  });
+  assert.equal(environmentStatusLabel("online"), "在线");
+  assert.equal(environmentStatusLabel("ready"), "待命");
+  assert.equal(environmentStatusLabel("connecting"), "连接中");
+  assert.equal(environmentStatusLabel("offline"), "离线");
+  assert.equal(environmentStatusLabel("error"), "异常");
+
+  // Explicit statuses are always preserved.
+  assert.equal(resolveEnvironmentStatus({ id: "ssh-1", driver: "ssh", status: "ready" }), "ready");
+  assert.equal(resolveEnvironmentStatus({ id: "ssh-1", driver: "ssh", status: "online" }), "online");
+  assert.equal(resolveEnvironmentStatus({ id: "w-1", driver: "worker", status: "offline" }), "offline");
+  assert.equal(resolveEnvironmentStatus({ id: "ssh-1", driver: "ssh", status: "error" }), "error");
+
+  // Missing envInfo falls back honestly: local -> online, non-local non-worker -> ready, worker -> offline.
+  assert.equal(resolveEnvironmentStatus(undefined, "local"), "online");
+  assert.equal(resolveEnvironmentStatus(undefined, undefined), "online");
+  assert.equal(resolveEnvironmentStatus(undefined, "ssh-unknown"), "ready");
+  assert.equal(resolveEnvironmentStatus({ id: "docker-1", driver: "docker", status: "" }, "docker-1"), "ready");
+  assert.equal(resolveEnvironmentStatus({ id: "worker-1", driver: "worker", status: "" }, "worker-1"), "offline");
+});
+
+test("environment-change timeline records remain visible while execution-context notices stay hidden", () => {
+  const envChangeMsg = {
+    role: "custom",
+    customType: ENVIRONMENT_CHANGE_CUSTOM_TYPE,
+    display: true,
+    content: "[Execution environment switched to gpu-box (cwd: /srv/train)]",
+    details: { environmentId: "gpu-box", cwd: "/srv/train", source: "user" },
+  };
+  assert.equal(visibleMessage(envChangeMsg), true);
+  assert.deepEqual(parseEnvironmentChangeMessage(envChangeMsg), {
+    environmentId: "gpu-box",
+    cwd: "/srv/train",
+    source: "user",
+    sourceLabel: "手动",
+  });
+
+  assert.equal(environmentChangeSourceLabel("user"), "手动");
+  assert.equal(environmentChangeSourceLabel("agent"), "Agent");
+  assert.equal(environmentChangeSourceLabel("fork"), "派生");
+  assert.equal(environmentChangeSourceLabel(""), undefined);
+
+  // Fallback text parsing if details are omitted.
+  const textOnlyEnvChange = {
+    role: "custom",
+    customType: ENVIRONMENT_CHANGE_CUSTOM_TYPE,
+    content: "[Execution environment switched to ssh-b (cwd: /srv/b)]",
+  };
+  assert.equal(visibleMessage(textOnlyEnvChange), true);
+  assert.deepEqual(parseEnvironmentChangeMessage(textOnlyEnvChange), {
+    environmentId: "ssh-b",
+    cwd: "/srv/b",
+  });
+
+  // Hidden execution-context messages must never show.
+  assert.equal(visibleMessage({
+    role: "custom",
+    customType: EXECUTION_CONTEXT_CUSTOM_TYPE,
+    display: false,
+    content: "active env notice",
+  }), false);
+  assert.equal(visibleMessage({
+    role: "custom",
+    customType: EXECUTION_CONTEXT_CUSTOM_TYPE,
+    content: "active env notice without explicit display flag",
+  }), false);
 });
 
 test("ApplicationDataStore keeps identical /workspace paths across environments isolated and tracks environment_changed events", async () => {
@@ -392,6 +489,12 @@ test("RemoteApplicationClient routes environment management and env-scoped works
       if (path.startsWith("/api/v1/sessions/s1/commands")) {
         return { status: 200, body: JSON.stringify({ data: { state: "completed", environmentId: "ssh-dev", cwd: "/workspace" } }) };
       }
+      if (path.startsWith("/api/v1/skills") && (init.method ?? "GET") === "GET") {
+        return { status: 200, body: JSON.stringify({ skills: [], diagnostics: [], projectResourcesLoaded: true }) };
+      }
+      if (path === "/api/v1/skills" && init.method === "PATCH") {
+        return { status: 200, body: JSON.stringify({ success: true }) };
+      }
       return { status: 200, body: JSON.stringify({ ok: true }) };
     },
     async upload(endpoint, path, token, files) {
@@ -468,6 +571,15 @@ test("RemoteApplicationClient routes environment management and env-scoped works
   // Switch environment command dispatch
   await client.dispatch("s1", { type: "switch_environment", environmentId: "ssh-dev", cwd: "/workspace" });
 
+  // Skills API: local omits env/environmentId, remote includes env query / environmentId body
+  const localSkills = await client.skills("/workspace");
+  assert.equal(localSkills.projectResourcesLoaded, true);
+  await client.skills("/workspace", "local");
+  await client.skills("/workspace", "ssh-dev");
+  await client.setSkillModelInvocation("/workspace", "/workspace/.pi-go/skills/review/SKILL.md", true);
+  await client.setSkillModelInvocation("/workspace", "/workspace/.pi-go/skills/review/SKILL.md", false, "local");
+  await client.setSkillModelInvocation("/workspace", "/workspace/.pi-go/skills/review/SKILL.md", true, "ssh-dev");
+
   const findReq = (predicate) => requests.find(predicate);
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/system/cwd/browse?path=%2Fworkspace"));
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/system/cwd/browse?path=%2Fworkspace&env=ssh-dev"));
@@ -519,6 +631,124 @@ test("RemoteApplicationClient routes environment management and env-scoped works
   ]);
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/files/tmp/pi-term.log?type=meta"));
   assert.ok(findReq((r) => r.method === "POST" && r.path === "/api/v1/sessions/s1/commands" && r.body === JSON.stringify({ type: "switch_environment", environmentId: "ssh-dev", cwd: "/workspace" })));
+  assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/skills?cwd=%2Fworkspace"));
+  assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/skills?cwd=%2Fworkspace&env=ssh-dev"));
+  assert.ok(findReq((r) =>
+    r.method === "PATCH"
+    && r.path === "/api/v1/skills"
+    && r.body === JSON.stringify({
+      cwd: "/workspace",
+      filePath: "/workspace/.pi-go/skills/review/SKILL.md",
+      disableModelInvocation: true,
+    })));
+  assert.ok(findReq((r) =>
+    r.method === "PATCH"
+    && r.path === "/api/v1/skills"
+    && r.body === JSON.stringify({
+      cwd: "/workspace",
+      filePath: "/workspace/.pi-go/skills/review/SKILL.md",
+      disableModelInvocation: false,
+    })));
+  assert.ok(findReq((r) =>
+    r.method === "PATCH"
+    && r.path === "/api/v1/skills"
+    && r.body === JSON.stringify({
+      cwd: "/workspace",
+      filePath: "/workspace/.pi-go/skills/review/SKILL.md",
+      disableModelInvocation: true,
+      environmentId: "ssh-dev",
+    })));
+});
+
+test("forkSessionTo resolves fallback CWD, calls client.forkSessionTo, refreshes snapshot, and selects forked session", async () => {
+  const environments = [
+    { id: "local", name: "Local", driver: "local", status: "online", config: { id: "local", driver: "local" } },
+    { id: "ssh-gpu", name: "SSH GPU", driver: "ssh", status: "ready", defaultCwd: "/srv/gpu", homeDir: "/home/gpu", config: { id: "ssh-gpu", driver: "ssh" } },
+    { id: "docker-ci", name: "Docker CI", driver: "docker", status: "ready", homeDir: "/root", config: { id: "docker-ci", driver: "docker" } },
+    { id: "worker-empty", name: "Worker Empty", driver: "worker", status: "offline", config: { id: "worker-empty", driver: "worker" } },
+  ];
+
+  assert.equal(resolveForkTargetCwd({ targetEnvironmentId: "ssh-gpu", environments }), "/srv/gpu");
+  assert.equal(resolveForkTargetCwd({ targetEnvironmentId: "docker-ci", environments }), "/root");
+  assert.equal(resolveForkTargetCwd({ targetEnvironmentId: "local", localDefaultCwd: "/Users/dev", environments }), "/Users/dev");
+  assert.equal(resolveForkTargetCwd({ targetEnvironmentId: "ssh-gpu", targetCwd: " /custom/path ", environments }), "/custom/path");
+  assert.equal(resolveForkTargetCwd({ targetEnvironmentId: "worker-empty", localDefaultCwd: "/Users/dev", environments }), "");
+
+  const trace = [];
+  const client = {
+    async forkSessionTo(sessionId, request) {
+      trace.push({ step: "fork", sessionId, request });
+      return { sessionId: "forked-s2", environmentId: request.environmentId, revision: 9, model: null, thinkingLevel: "off" };
+    },
+  };
+
+  // Optional cwd resolves from target environment defaultCwd, then refreshes snapshot before selecting new session.
+  const created = await performForkSessionTo({
+    client,
+    sessionId: "offline-s1",
+    environmentId: "ssh-gpu",
+    localDefaultCwd: "/Users/dev",
+    environments,
+    async refreshSnapshot() {
+      trace.push({ step: "refreshSnapshot" });
+    },
+    async selectSession(id) {
+      trace.push({ step: "selectSession", id });
+    },
+  });
+
+  assert.equal(created?.sessionId, "forked-s2");
+  assert.deepEqual(trace, [
+    { step: "fork", sessionId: "offline-s1", request: { environmentId: "ssh-gpu", cwd: "/srv/gpu" } },
+    { step: "refreshSnapshot" },
+    { step: "selectSession", id: "forked-s2" },
+  ]);
+
+  // Rejects cleanly when target CWD cannot be resolved, without calling backend.
+  await assert.rejects(
+    performForkSessionTo({
+      client,
+      sessionId: "offline-s1",
+      environmentId: "worker-empty",
+      localDefaultCwd: "/Users/dev",
+      environments,
+      async refreshSnapshot() { throw new Error("should not refresh"); },
+      async selectSession() { throw new Error("should not select"); },
+    }),
+    /目标工作目录/,
+  );
+
+  // Rejects cleanly when client does not support forkSessionTo.
+  await assert.rejects(
+    performForkSessionTo({
+      client: {},
+      sessionId: "offline-s1",
+      environmentId: "ssh-gpu",
+      cwd: "/srv/gpu",
+      environments,
+      async refreshSnapshot() {},
+      async selectSession() {},
+    }),
+    /不支持跨环境派生会话/,
+  );
+
+  // Propagates backend error without refreshing or selecting.
+  await assert.rejects(
+    performForkSessionTo({
+      client: {
+        async forkSessionTo() {
+          throw new Error("target environment offline");
+        },
+      },
+      sessionId: "offline-s1",
+      environmentId: "ssh-gpu",
+      cwd: "/srv/gpu",
+      environments,
+      async refreshSnapshot() { throw new Error("should not refresh on error"); },
+      async selectSession() { throw new Error("should not select on error"); },
+    }),
+    /target environment offline/,
+  );
 });
 
 test("default and full tool presets include the built-in pi-go control tool", () => {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"sort"
 	"strings"
@@ -45,6 +47,7 @@ type ManagerOptions struct {
 // worker pairing token issuance, WebSocket acceptance, and status subscriptions.
 type Manager struct {
 	mu           sync.RWMutex
+	persistMu    sync.Mutex // serializes config mutations + disk I/O; always acquired BEFORE mu
 	agentDir     string
 	localCWD     string
 	configs      map[string]Config
@@ -93,21 +96,41 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.drivers[LocalID] = localDrv
 
 	if m.agentDir != "" {
-		loaded, err := LoadConfigs(m.agentDir)
+		loaded, err := loadConfigsLenient(m.agentDir)
 		if err != nil {
 			return nil, err
 		}
-		for _, cfg := range loaded {
+		for _, entry := range loaded {
+			cfg := entry.cfg
 			if cfg.ID == LocalID {
+				if entry.err != nil {
+					// Never let a corrupted local entry break the built-in local environment.
+					continue
+				}
 				m.configs[LocalID] = cfg
 				drv := NewLocalDriver(cfg)
 				drv.setFallbackCWD(m.localCWD)
 				m.drivers[LocalID] = drv
 				continue
 			}
-			drv, err := m.buildDriver(cfg)
-			if err != nil {
-				return nil, err
+			if entry.err != nil {
+				if ValidateID(cfg.ID) == nil {
+					if _, exists := m.drivers[cfg.ID]; !exists {
+						m.configs[cfg.ID] = cfg
+						m.drivers[cfg.ID] = newInvalidConfigDriver(cfg, entry.err)
+					}
+				}
+				continue
+			}
+			drv, buildErr := m.buildDriver(cfg, m.emitStatusChanged)
+			if buildErr != nil {
+				if ValidateID(cfg.ID) == nil {
+					if _, exists := m.drivers[cfg.ID]; !exists {
+						m.configs[cfg.ID] = cfg
+						m.drivers[cfg.ID] = newInvalidConfigDriver(cfg, buildErr)
+					}
+				}
+				continue
 			}
 			m.configs[cfg.ID] = cfg
 			m.drivers[cfg.ID] = drv
@@ -122,14 +145,15 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	return m, nil
 }
 
-func (m *Manager) buildDriver(cfg Config) (Driver, error) {
-	onStatus := func(info Info) {
-		m.emit(Event{
-			Type:  EventStatusChanged,
-			EnvID: info.ID,
-			Info:  info,
-		})
-	}
+func (m *Manager) emitStatusChanged(info Info) {
+	m.emit(Event{
+		Type:  EventStatusChanged,
+		EnvID: info.ID,
+		Info:  info,
+	})
+}
+
+func (m *Manager) buildDriver(cfg Config, onStatus func(Info)) (Driver, error) {
 	switch cfg.Driver {
 	case DriverLocal:
 		d := NewLocalDriver(cfg)
@@ -279,6 +303,8 @@ func (m *Manager) Acquire(ctx context.Context, id string) (Driver, error) {
 			return nil, err
 		}
 		return drv, nil
+	case *invalidConfigDriver:
+		return nil, drv.err
 	default:
 		return d, nil
 	}
@@ -300,13 +326,30 @@ func (m *Manager) SaveConfig(cfg Config) (Info, error) {
 		return Info{}, err
 	}
 
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return Info{}, ErrOffline
+	m.persistMu.Lock()
+	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next)
+	m.persistMu.Unlock()
+	if err != nil {
+		return Info{}, err
 	}
 
+	m.finishSaveSideEffects(info, oldToClose, updateWorkerInPlace)
+	return info, nil
+}
+
+// saveConfigUnderPersistMu executes config secret preservation, driver construction,
+// cross-process merged disk persistence (WITHOUT holding m.mu), and atomic live state commit.
+// Caller MUST hold m.persistMu and MUST NOT hold m.mu.
+func (m *Manager) saveConfigUnderPersistMu(next Config) (Info, Driver, *WorkerDriver, error) {
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return Info{}, nil, nil, ErrOffline
+	}
 	existing, existed := m.configs[next.ID]
+	existingDrv, hasExistingDrv := m.drivers[next.ID]
+	m.mu.RUnlock()
+
 	if existed {
 		preserveSecrets(&next, existing)
 	}
@@ -314,17 +357,13 @@ func (m *Manager) SaveConfig(cfg Config) (Info, error) {
 		next.Worker = &WorkerConfig{}
 	}
 
-	// Snapshot configs for persistence before mutating live state.
-	persisted := m.collectPersistableConfigsLocked(next.ID, &next)
-	if err := SaveConfigs(m.agentDir, persisted); err != nil {
-		m.mu.Unlock()
-		return Info{}, err
-	}
-
-	var oldToClose Driver
-	var info Info
-
-	if existingDrv, ok := m.drivers[next.ID]; ok {
+	// Build replacement driver BEFORE writing environments.json so an invalid
+	// driver build never leaves disk and live state out of sync.
+	var (
+		updateWorkerInPlace *WorkerDriver
+		newDrv              Driver
+	)
+	if hasExistingDrv {
 		if wd, isWorker := existingDrv.(*WorkerDriver); isWorker && next.Driver == DriverWorker {
 			oldToken := ""
 			if existing.Worker != nil {
@@ -336,50 +375,83 @@ func (m *Manager) SaveConfig(cfg Config) (Info, error) {
 			}
 			if oldToken != "" && newToken != oldToken {
 				// Token rotated: replace driver to disconnect stale client.
-				newDrv, err := m.buildDriver(next)
+				var err error
+				newDrv, err = m.buildDriver(next, m.emitStatusChanged)
 				if err != nil {
-					m.mu.Unlock()
-					return Info{}, err
+					return Info{}, nil, nil, err
 				}
-				oldToClose = existingDrv
-				m.drivers[next.ID] = newDrv
-				info = newDrv.SnapshotInfo()
 			} else {
-				wd.updateConfig(next)
-				info = wd.SnapshotInfo()
+				updateWorkerInPlace = wd
 			}
 		} else {
-			newDrv, err := m.buildDriver(next)
+			var err error
+			newDrv, err = m.buildDriver(next, m.emitStatusChanged)
 			if err != nil {
-				m.mu.Unlock()
-				return Info{}, err
+				return Info{}, nil, nil, err
 			}
-			oldToClose = existingDrv
-			m.drivers[next.ID] = newDrv
-			info = newDrv.SnapshotInfo()
 		}
 	} else {
-		newDrv, err := m.buildDriver(next)
+		var err error
+		newDrv, err = m.buildDriver(next, m.emitStatusChanged)
 		if err != nil {
-			m.mu.Unlock()
-			return Info{}, err
+			return Info{}, nil, nil, err
+		}
+	}
+
+	// Persist environments.json via locked read-modify-write WITHOUT holding m.mu
+	// so List/GetInfo/Acquire never stall behind disk or file-lock waits.
+	var persistErr error
+	if next.ID == LocalID && isDefaultLocalConfig(next) {
+		persistErr = DeleteConfigOnDisk(m.agentDir, LocalID)
+	} else {
+		persistErr = UpsertConfigOnDisk(m.agentDir, next)
+	}
+	if persistErr != nil {
+		if newDrv != nil {
+			_ = newDrv.Close()
+		}
+		return Info{}, nil, nil, persistErr
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		if newDrv != nil {
+			_ = newDrv.Close()
+		}
+		return Info{}, nil, nil, ErrOffline
+	}
+
+	var oldToClose Driver
+	var info Info
+	if updateWorkerInPlace != nil {
+		updateWorkerInPlace.updateConfig(next)
+		info = updateWorkerInPlace.SnapshotInfo()
+	} else {
+		if hasExistingDrv {
+			oldToClose = existingDrv
 		}
 		m.drivers[next.ID] = newDrv
 		info = newDrv.SnapshotInfo()
 	}
-
 	m.configs[next.ID] = next
 	m.mu.Unlock()
 
+	return info, oldToClose, updateWorkerInPlace, nil
+}
+
+func (m *Manager) finishSaveSideEffects(info Info, oldToClose Driver, updateWorkerInPlace *WorkerDriver) {
 	if oldToClose != nil {
 		_ = oldToClose.Close()
+	}
+	if updateWorkerInPlace != nil {
+		updateWorkerInPlace.pushCurrentConfig()
 	}
 	m.emit(Event{
 		Type:  EventConfigSaved,
 		EnvID: info.ID,
 		Info:  info,
 	})
-	return info, nil
 }
 
 func preserveSecrets(next *Config, existing Config) {
@@ -394,25 +466,6 @@ func preserveSecrets(next *Config, existing Config) {
 			next.Worker.TokenHash = existing.Worker.TokenHash
 		}
 	}
-}
-
-func (m *Manager) collectPersistableConfigsLocked(overrideID string, override *Config) []Config {
-	out := make([]Config, 0, len(m.configs)+1)
-	for id, cfg := range m.configs {
-		if id == overrideID {
-			continue
-		}
-		if id == LocalID && isDefaultLocalConfig(cfg) {
-			continue
-		}
-		out = append(out, cfg.Clone())
-	}
-	if override != nil {
-		if override.ID != LocalID || !isDefaultLocalConfig(*override) {
-			out = append(out, override.Clone())
-		}
-	}
-	return out
 }
 
 func isDefaultLocalConfig(cfg Config) bool {
@@ -434,25 +487,42 @@ func (m *Manager) DeleteConfig(id string) error {
 		return fmt.Errorf("%w: cannot delete built-in %q environment", ErrInvalidConfig, LocalID)
 	}
 
+	m.persistMu.Lock()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		m.persistMu.Unlock()
+		return ErrOffline
+	}
+	_, ok := m.drivers[id]
+	m.mu.RUnlock()
+	if !ok {
+		m.persistMu.Unlock()
+		return fmt.Errorf("%w: environment %q", ErrNotFound, id)
+	}
+
+	if err := DeleteConfigOnDisk(m.agentDir, id); err != nil {
+		m.persistMu.Unlock()
+		return err
+	}
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.persistMu.Unlock()
 		return ErrOffline
 	}
 	drv, ok := m.drivers[id]
 	if !ok {
 		m.mu.Unlock()
+		m.persistMu.Unlock()
 		return fmt.Errorf("%w: environment %q", ErrNotFound, id)
-	}
-	persisted := m.collectPersistableConfigsLocked(id, nil)
-	if err := SaveConfigs(m.agentDir, persisted); err != nil {
-		m.mu.Unlock()
-		return err
 	}
 	info := drv.SnapshotInfo()
 	delete(m.drivers, id)
 	delete(m.configs, id)
 	m.mu.Unlock()
+	m.persistMu.Unlock()
 
 	_ = drv.Close()
 	m.emit(Event{
@@ -516,7 +586,9 @@ func (m *Manager) TestConfig(ctx context.Context, cfg Config) (Info, error) {
 		}, ErrOffline
 	}
 
-	tmp, err := m.buildDriver(candidate)
+	// Build ephemeral driver with onStatus == nil so probing unsaved/edited
+	// configs NEVER emits spurious EventStatusChanged onto Manager's live stream.
+	tmp, err := m.buildDriver(candidate, nil)
 	if err != nil {
 		return Info{}, err
 	}
@@ -529,46 +601,113 @@ func (m *Manager) TestConfig(ctx context.Context, cfg Config) (Info, error) {
 // environments.json, and returns the plaintext token once.
 // If id does not yet exist, a Worker environment configuration is created for it.
 func (m *Manager) CreatePairingToken(id string) (string, error) {
-	id = strings.TrimSpace(id)
+	token, _, err := m.SaveAndCreatePairingToken(Config{
+		ID:     id,
+		Driver: DriverWorker,
+	})
+	return token, err
+}
+
+// SaveAndCreatePairingToken atomically creates or updates a worker environment
+// configuration with a freshly generated pairing token hash, persists
+// environments.json, and returns the plaintext token once alongside the redacted
+// Info snapshot.
+func (m *Manager) SaveAndCreatePairingToken(cfg Config) (string, Info, error) {
+	id := strings.TrimSpace(cfg.ID)
 	if err := ValidateID(id); err != nil {
-		return "", err
+		return "", Info{}, err
 	}
 	if id == LocalID {
-		return "", fmt.Errorf("%w: cannot create worker pairing token for %q", ErrInvalidConfig, LocalID)
+		return "", Info{}, fmt.Errorf("%w: cannot create worker pairing token for %q", ErrInvalidConfig, LocalID)
+	}
+	if cfg.Driver != "" && cfg.Driver != DriverWorker {
+		return "", Info{}, fmt.Errorf("%w: worker pairing token requires %q driver, got %q", ErrInvalidConfig, DriverWorker, cfg.Driver)
 	}
 
 	token, err := GenerateToken()
 	if err != nil {
-		return "", err
+		return "", Info{}, err
 	}
 	tokenHash := HashToken(token)
 
+	m.persistMu.Lock()
 	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		m.persistMu.Unlock()
+		return "", Info{}, ErrOffline
+	}
 	existing, exists := m.configs[id]
 	m.mu.RUnlock()
 
-	var cfg Config
+	var next Config
 	if exists {
 		if existing.Driver != DriverWorker {
-			return "", fmt.Errorf("%w: environment %q uses driver %q, not worker", ErrInvalidConfig, id, existing.Driver)
+			m.persistMu.Unlock()
+			return "", Info{}, fmt.Errorf("%w: environment %q uses driver %q, not worker", ErrInvalidConfig, id, existing.Driver)
 		}
-		cfg = existing.Clone()
-		if cfg.Worker == nil {
-			cfg.Worker = &WorkerConfig{}
+		next = existing.Clone()
+		mergeWorkerPairingFields(&next, cfg)
+		if next.Worker == nil {
+			next.Worker = &WorkerConfig{}
 		}
-		cfg.Worker.TokenHash = tokenHash
+		next.Worker.TokenHash = tokenHash
 	} else {
-		cfg = Config{
-			ID:     id,
-			Name:   id,
-			Driver: DriverWorker,
-			Worker: &WorkerConfig{TokenHash: tokenHash},
+		next = cfg.Clone()
+		next.ID = id
+		next.Driver = DriverWorker
+		if strings.TrimSpace(next.Name) == "" {
+			next.Name = id
+		}
+		if next.Worker == nil {
+			next.Worker = &WorkerConfig{}
+		}
+		next.Worker.TokenHash = tokenHash
+	}
+	clearDerivedSecretFlags(&next)
+	if err := next.Validate(); err != nil {
+		m.persistMu.Unlock()
+		return "", Info{}, err
+	}
+
+	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next)
+	m.persistMu.Unlock()
+	if err != nil {
+		return "", Info{}, err
+	}
+
+	m.finishSaveSideEffects(info, oldToClose, updateWorkerInPlace)
+	return token, info, nil
+}
+
+func mergeWorkerPairingFields(next *Config, cfg Config) {
+	if cfg.Name != "" {
+		next.Name = cfg.Name
+	}
+	if cfg.Description != "" {
+		next.Description = cfg.Description
+	}
+	if cfg.DefaultCWD != "" {
+		next.DefaultCWD = cfg.DefaultCWD
+	}
+	if cfg.ShellPath != "" {
+		next.ShellPath = cfg.ShellPath
+	}
+	if cfg.CommandPrefix != "" {
+		next.CommandPrefix = cfg.CommandPrefix
+	}
+	if cfg.Env != nil {
+		next.Env = make(map[string]string, len(cfg.Env))
+		for k, v := range cfg.Env {
+			next.Env[k] = v
 		}
 	}
-	if _, err := m.SaveConfig(cfg); err != nil {
-		return "", err
+	if next.Worker == nil {
+		next.Worker = &WorkerConfig{}
 	}
-	return token, nil
+	if cfg.Worker != nil && cfg.Worker.AllowedRoots != nil {
+		next.Worker.AllowedRoots = append([]string(nil), cfg.Worker.AllowedRoots...)
+	}
 }
 
 // AcceptWorkerWebSocket authenticates a reverse-connecting WorkerClient via
@@ -618,15 +757,16 @@ func (m *Manager) AcceptWorkerWebSocket(w http.ResponseWriter, r *http.Request) 
 	}
 	hello.ID = envID
 
+	sentRoots := wd.configuredAllowedRoots()
 	if err := writeHandshakeAck(ws, workerHelloAck{
 		OK:           true,
 		EnvID:        envID,
-		AllowedRoots: wd.configuredAllowedRoots(),
+		AllowedRoots: sentRoots,
 	}); err != nil {
 		return
 	}
 
-	wd.attach(r.Context(), ws, hello)
+	wd.attach(r.Context(), ws, hello, sentRoots)
 }
 
 func writeHandshakeAck(ws *websocket.Conn, ack workerHelloAck) error {
@@ -643,9 +783,6 @@ func extractBearerToken(r *http.Request) string {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 		return strings.TrimSpace(auth[7:])
-	}
-	if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
-		return q
 	}
 	return ""
 }
@@ -734,3 +871,86 @@ func (m *Manager) Close() error {
 	})
 	return closeErr
 }
+
+// invalidConfigDriver exposes a persisted environment config that failed
+// validation or driver construction with StatusError + LastError so Hub startup
+// remains healthy for local and all other valid environments.
+type invalidConfigDriver struct {
+	cfg Config
+	err error
+}
+
+func newInvalidConfigDriver(cfg Config, err error) *invalidConfigDriver {
+	cloned := cfg.Clone()
+	if strings.TrimSpace(cloned.Name) == "" {
+		cloned.Name = cloned.ID
+	}
+	return &invalidConfigDriver{
+		cfg: cloned,
+		err: err,
+	}
+}
+
+func (d *invalidConfigDriver) ID() string           { return d.cfg.ID }
+func (d *invalidConfigDriver) Kind() DriverKind     { return d.cfg.Driver }
+func (d *invalidConfigDriver) PathStyle() PathStyle { return PathStylePOSIX }
+func (d *invalidConfigDriver) Close() error         { return nil }
+
+func (d *invalidConfigDriver) SnapshotInfo() Info {
+	errMsg := ""
+	if d.err != nil {
+		errMsg = d.err.Error()
+	}
+	return Info{
+		ID:          d.cfg.ID,
+		Name:        d.cfg.Name,
+		Description: d.cfg.Description,
+		Driver:      d.cfg.Driver,
+		PathStyle:   PathStylePOSIX,
+		DefaultCWD:  d.cfg.DefaultCWD,
+		Status:      StatusError,
+		LastError:   errMsg,
+		Config:      d.cfg.Redacted(),
+	}
+}
+
+func (d *invalidConfigDriver) Exec(context.Context, ExecRequest, OutputSink) (ExitStatus, error) {
+	return ExitStatus{}, d.err
+}
+
+func (d *invalidConfigDriver) OpenPTY(context.Context, PTYOptions) (PTYSession, error) {
+	return nil, d.err
+}
+
+func (d *invalidConfigDriver) FileIO() FileIO {
+	return invalidConfigFileIO{err: d.err}
+}
+
+func (d *invalidConfigDriver) Ping(context.Context) (Info, error) {
+	return d.SnapshotInfo(), d.err
+}
+
+type invalidConfigFileIO struct {
+	err error
+}
+
+func (f invalidConfigFileIO) Stat(context.Context, string) (FileInfo, error) {
+	return FileInfo{}, f.err
+}
+func (f invalidConfigFileIO) Lstat(context.Context, string) (FileInfo, error) {
+	return FileInfo{}, f.err
+}
+func (f invalidConfigFileIO) Readlink(context.Context, string) (string, error) { return "", f.err }
+func (f invalidConfigFileIO) Realpath(context.Context, string) (string, error) { return "", f.err }
+func (f invalidConfigFileIO) ReadDir(context.Context, string) ([]DirEntry, error) {
+	return nil, f.err
+}
+func (f invalidConfigFileIO) OpenRead(context.Context, string) (io.ReadCloser, FileInfo, error) {
+	return nil, FileInfo{}, f.err
+}
+func (f invalidConfigFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+	return f.err
+}
+func (f invalidConfigFileIO) MkdirAll(context.Context, string, fs.FileMode) error { return f.err }
+func (f invalidConfigFileIO) Remove(context.Context, string) error                { return f.err }
+func (f invalidConfigFileIO) RemoveAll(context.Context, string) error             { return f.err }

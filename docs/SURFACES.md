@@ -28,11 +28,11 @@ URL 编解码属于 Web 宿主，共享 Workbench 只接收导航适配。
 
 ## Application API 与 Web 协议
 
-`internal/application.API` 提供 command、query、snapshot、项目目录、会话生命周期和应用级事件。
-`application.Service` 管理多个独立的 ApplicationSession；各会话拥有自己的 Runtime。
+`internal/application.API` 提供 command、query、snapshot、规范化的环境参数化工作区接口（`(ctx, envID, ...)` 签名覆盖目录浏览、文件读写、索引、Git、Worktree、项目与信任/技能管理）、环境管理、会话生命周期和应用级事件，保持完全传输无关且零 `net/http` 依赖。
+`application.Service` 管理多个独立的 ApplicationSession 与共享的 `env.Manager`；各会话拥有自己的 Runtime。
 `internal/protocol/v1` 为实际的协议消费者提供字段映射。
 
-`surface/web` 的 HTTP 边界位于 `/api/v1`，主要端点包括：
+`surface/web` 负责 HTTP/SSE 传输边界与反向 Worker 的 WebSocket HTTP 升级（`/api/v1/environments/worker-ws` 由组合根通过 `web.Options.WorkerWebSocket` 从具体 `*application.Service` 注入，不穿透 `application.API`），主要端点位于 `/api/v1`：
 
 | 方法和路径 | 用途 |
 |---|---|
@@ -63,7 +63,7 @@ URL 编解码属于 Web 宿主，共享 Workbench 只接收导航适配。
 | `POST /api/v1/translation/test` | 使用当前表单草稿执行一次测试翻译 |
 | `GET /api/v1/events` | 全局 SSE（含 `environment_changed` 状态与配置变化事件） |
 
-目录浏览、文件读写/预览/上传/下载、文件索引、Git、Worktree 与项目信任端点均接受可选的 `env`（或请求体 `environmentId`，缺省 `local`）；文件接口同时支持 `/api/v1/files/{path...}` 与 `/api/v1/files?path=…&env=…` 以兼容 Windows 盘符路径。桌面 GUI IPC 提供对称的 `*InEnv` 与环境管理方法；共享 Workbench 在「设置 → 执行环境」、目录选择器、侧栏项目徽标与顶栏环境切换器中消费同一契约，详见[执行环境与多机协作](environments.md)。
+目录浏览、文件读写/预览/上传/下载、文件索引、Git、Worktree、项目信任与技能端点均接受可选的 `env`（或请求体 `environmentId`，缺省 `local`）；文件接口同时支持 `/api/v1/files/{path...}` 与 `/api/v1/files?path=…&env=…` 以兼容 Windows 盘符路径。桌面 GUI IPC（`GUIBridge`）提供与 `application.API` 对称的规范化 `(envID, ...)` 工作区方法（含项目信任、技能、Git 与 Worktree）及环境管理方法；共享 Workbench 界面在「设置 → 执行环境」、目录选择器、侧栏项目徽标与文件浏览/预览/上传/下载、顶栏右上角「更多操作」菜单（折叠「终端」与原生会话的「执行环境」切换器，手动切换仅在会话空闲时可用，外部 ACP 会话不提供环境切换器）以及会话菜单「派生到其他环境…」中消费同一契约，详见[执行环境与多机协作](environments.md)。
 
 SSE 的资源订阅使用 `cursor=<epoch>:<sequence>`，重连时 `Last-Event-ID` 优先于查询参数；
 快照的 `cursor` 在读取开始前取得。`sessions` 是需要详细事件的会话 ID JSON 数组，空数组
@@ -118,7 +118,7 @@ Markdown 预览按实际渲染的 H1–H6 标题生成章节节点，复用消�
 
 文件菜单和预览面板均提供单文件下载，下载不受预览大小或格式限制。
 `ApplicationClient.downloadFile` 由宿主完成保存：Web 使用现有 `GET /api/v1/files/{path}?type=download`（远端或含盘符路径走 `GET /api/v1/files?path=…&env=…&type=download`）
-及浏览器保存；桌面本地模式通过 `Application.OpenFileInEnv` 流式读取目标环境授权文件，远程模式保留浏览器鉴权、分块经 IPC
+及浏览器保存；桌面本地模式通过 `Application.OpenFile` 按 `(envID, path)` 流式读取目标环境授权文件，远程模式保留浏览器鉴权、分块经 IPC
 写入系统保存窗口选择的位置，完整传输后才替换目标文件。Android 由 Go 网络桥携带原生凭据流式
 下载到私有暂存文件，再通过系统文档保存器导出；取消或失败会清理暂存文件，凭据不进入下载 URL。
 

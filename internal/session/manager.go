@@ -176,6 +176,9 @@ func OpenSessionManagerWithOptions(path, sessionDir, cwdOverride string, options
 		pathStyle = options.NewSession.PathStyle
 	}
 	cwd := header.WorkingDir()
+	if pathStyle == "" {
+		pathStyle = inferSessionPathStyle(envID, cwd)
+	}
 	if cwdOverride != "" {
 		cwd, err = resolveWorkingDirForEnv(envID, pathStyle, cwdOverride)
 		if err != nil {
@@ -184,6 +187,19 @@ func OpenSessionManagerWithOptions(path, sessionDir, cwdOverride string, options
 		}
 	}
 	return &SessionManager{cwd: cwd, envID: envID, pathStyle: pathStyle, sessionDir: dir, sessionFile: resolvedPath, persist: true, flushed: true, runtime: runtime, store: s}, nil
+}
+
+func inferSessionPathStyle(envID, cwd string) env.PathStyle {
+	if env.NormalizeID(envID) == env.LocalID {
+		return env.LocalPathStyle()
+	}
+	if env.IsAbsPath(env.PathStyleWindows, cwd) {
+		return env.PathStyleWindows
+	}
+	if env.IsAbsPath(env.PathStylePOSIX, cwd) {
+		return env.PathStylePOSIX
+	}
+	return ""
 }
 
 // InMemorySessionManager creates a manager with all normal tree/context
@@ -320,10 +336,25 @@ func (m *SessionManager) SetSessionFile(path string) error {
 	if !m.persist {
 		return m.setVolatileSessionFile(resolved)
 	}
-	next, err := OpenSessionManagerWithOptions(resolved, m.sessionDir, m.cwd, ManagerOptions{
-		EnvironmentID: m.envIDLocked(), PathStyle: m.pathStyle,
-		Now: m.runtime.now, NewEntryID: m.runtime.newEntryID,
-	})
+	info, statErr := os.Stat(resolved)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat %s: %v", ErrStorage, resolved, statErr)
+	}
+	cwdOverride := m.cwd
+	openOpts := ManagerOptions{
+		EnvironmentID: m.envIDLocked(),
+		PathStyle:     m.pathStyle,
+		Now:           m.runtime.now,
+		NewEntryID:    m.runtime.newEntryID,
+	}
+	if statErr == nil && info.Size() != 0 {
+		// Opening an existing session file preserves its header cwd and
+		// environment identity instead of overwriting with the current manager's.
+		cwdOverride = ""
+		openOpts.EnvironmentID = ""
+		openOpts.PathStyle = ""
+	}
+	next, err := OpenSessionManagerWithOptions(resolved, m.sessionDir, cwdOverride, openOpts)
 	if err != nil {
 		return err
 	}
@@ -341,6 +372,7 @@ func (m *SessionManager) setVolatileSessionFile(path string) error {
 	}
 	var next *Session
 	flushed := false
+	openedExisting := false
 	if statErr == nil && info.Size() != 0 {
 		var err error
 		next, err = loadVolatileSessionSnapshot(path, m.runtime)
@@ -348,6 +380,7 @@ func (m *SessionManager) setVolatileSessionFile(path string) error {
 			return fmt.Errorf("session file is not a valid pi session: %s: %w", path, err)
 		}
 		flushed = true
+		openedExisting = true
 	} else {
 		header, err := newManagerHeader(m.cwd, NewSessionOptions{EnvironmentID: m.envIDLocked(), PathStyle: m.pathStyle}, m.runtime)
 		if err != nil {
@@ -358,6 +391,10 @@ func (m *SessionManager) setVolatileSessionFile(path string) error {
 	}
 	old := m.store
 	m.envID = next.Header().EnvironmentID()
+	if openedExisting {
+		m.cwd = next.Header().WorkingDir()
+		m.pathStyle = inferSessionPathStyle(m.envID, m.cwd)
+	}
 	m.setStore(next)
 	m.sessionFile = path
 	m.flushed = flushed

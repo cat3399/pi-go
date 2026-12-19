@@ -47,7 +47,7 @@ Use this EXACT format:
 ## Next Steps
 1. [What should happen next to continue this work]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`
+Keep each section concise. Preserve exact file paths, function names, and error messages. If the branch switched or operated across multiple execution environments, preserve which environment each file path belongs to.`
 
 type BranchSummaryDetails struct {
 	ReadFiles     []string `json:"readFiles"`
@@ -194,6 +194,11 @@ func branchMessageFromEntry(entry Entry) (agentmsg.Message, bool, error) {
 			return nil, false, nil
 		}
 		return message, true, nil
+	}
+	if change, ok := entry.EnvironmentChange(); ok {
+		text := fmt.Sprintf("[Execution environment switched to %s (cwd: %s)]", change.EnvironmentID, change.CWD)
+		message, err := agentmsg.NewCustomText(EnvironmentChangeType, text, true, nil, entry.Timestamp())
+		return message, err == nil, err
 	}
 	switch payload := entry.Payload().(type) {
 	case BranchSummaryPayload:

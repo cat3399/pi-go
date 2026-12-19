@@ -31,11 +31,10 @@ func Models(ctx context.Context, api application.API, cwd string) (ModelsView, e
 	if strings.TrimSpace(cwd) == "" {
 		cwd = api.DefaultCWD()
 	}
-	resolved, err := application.ValidateCWD(cwd)
-	if err != nil {
-		return ModelsView{}, err
+	if resolved, err := application.ValidateCWD(cwd); err == nil {
+		cwd = resolved
 	}
-	snapshot, err := api.ListModels(ctx, resolved)
+	snapshot, err := api.ListModels(ctx, cwd)
 	if err != nil {
 		return ModelsView{}, err
 	}

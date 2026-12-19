@@ -63,11 +63,16 @@ func OpenProductionRuntime(ctx context.Context, config ProductionConfig, selecti
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if dependencies.closeOwned != nil {
+			_ = dependencies.closeOwned()
+		}
+	}()
 	sessionPath, err := resolveSessionPath(selection.SessionPath, dependencies)
 	if err != nil {
 		return nil, err
 	}
-	manager, err := openOrCreateSessionManager(ctx, sessionPath, dependencies)
+	manager, existed, err := openOrCreateSessionManager(ctx, sessionPath, dependencies)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +93,10 @@ func OpenProductionRuntime(ctx context.Context, config ProductionConfig, selecti
 		return nil, fmt.Errorf("initialize agent runtime: %w", err)
 	}
 	ownedByRuntime = true
+	if err := applyExplicitSessionEnvironment(ctx, runtime, dependencies, existed); err != nil {
+		_ = runtime.Dispose(context.Background())
+		return nil, err
+	}
 	return runtime, nil
 }
 

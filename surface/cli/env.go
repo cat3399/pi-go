@@ -22,11 +22,11 @@ Configuration commands:
   add --id <id> --driver ssh|docker [options]
                                         Add or update an environment in environments.json
   remove <id> [--json]                  Remove a configured environment
-  test <id> [--json]                    Probe connectivity to an environment
 
 Control & execution commands:
   list [--json]                         List configured environments (no network I/O)
   info <id> [--json]                    Show metadata for one environment
+  test <id> [--json]                    Probe connectivity to an environment
   exec <id> [--cwd <dir>] [--] <cmd...> Run a one-shot command in an environment
   read <id> <path> [--offset N] [--limit N]
                                         Read a file in an environment
@@ -120,34 +120,47 @@ parsedRoot:
 	token := strings.TrimSpace(os.Getenv("PI_SESSION_TOKEN"))
 	useLoopback := !explicitAgentDir && endpoint != "" && token != ""
 
+	var controlArgs []string
 	if len(args) == 0 {
-		fmt.Fprintf(stdout, cliEnvHelp, name)
-		return 0
-	}
-
-	sub := args[0]
-	rest := args[1:]
-
-	switch sub {
-	case "add":
-		return runEnvAdd(name, agentDirFlag, rest, stdout, stderr)
-	case "remove":
-		return runEnvRemove(name, agentDirFlag, rest, stdout, stderr)
-	case "test":
-		return runEnvTest(ctx, name, agentDirFlag, rest, stdout, stderr)
-	case "--help", "-h", "help":
 		if !useLoopback {
 			fmt.Fprintf(stdout, cliEnvHelp, name)
 			return 0
 		}
-	case "list", "info", "use", "exec", "read", "write", "edit", "ls", "grep", "find", "cp":
-		// Handled by control dispatcher (either via ACP loopback or standalone).
-	default:
-		if useLoopback {
-			// Forward to Core control so consistent error handling applies.
-			break
+		controlArgs = []string{"env", "--help"}
+	} else {
+		sub := args[0]
+		rest := args[1:]
+
+		switch sub {
+		case "add":
+			if useLoopback {
+				return fail(fmt.Errorf("%s cannot run inside a hosted session; run pi-go env %s directly on the Core host", sub, sub))
+			}
+			return runEnvAdd(name, agentDirFlag, rest, stdout, stderr)
+		case "remove":
+			if useLoopback {
+				return fail(fmt.Errorf("%s cannot run inside a hosted session; run pi-go env %s directly on the Core host", sub, sub))
+			}
+			return runEnvRemove(name, agentDirFlag, rest, stdout, stderr)
+		case "test":
+			if !useLoopback {
+				return runEnvTest(ctx, name, agentDirFlag, rest, stdout, stderr)
+			}
+		case "--help", "-h", "help":
+			if !useLoopback {
+				fmt.Fprintf(stdout, cliEnvHelp, name)
+				return 0
+			}
+		case "list", "info", "use", "exec", "read", "write", "edit", "ls", "grep", "find", "cp":
+			// Handled by control dispatcher (either via ACP loopback or standalone).
+		default:
+			if useLoopback {
+				// Forward to Core control so consistent error handling applies.
+				break
+			}
+			return fail(fmt.Errorf("unknown env command %q (run `%s --help`)", sub, name))
 		}
-		return fail(fmt.Errorf("unknown env command %q (run `%s --help`)", sub, name))
+		controlArgs = append([]string{"env"}, args...)
 	}
 
 	var stdinText string
@@ -158,8 +171,6 @@ parsedRoot:
 		}
 		stdinText = string(raw)
 	}
-
-	controlArgs := append([]string{"env"}, args...)
 	var (
 		writeMu  sync.Mutex
 		streamed bool

@@ -203,9 +203,9 @@ func TestEnvironmentCRUDTestAndWorkerPairingWithPasswordAuth(t *testing.T) {
 	if err := json.Unmarshal(saveData, &saveBody); err != nil {
 		t.Fatal(err)
 	}
-	if saveBody.Environment.ID != "ssh-box" || saveBody.Environment.Config.SSH == nil ||
+	if saveBody.Environment.ID != "ssh-box" || saveBody.Environment.Status != env.StatusReady || saveBody.Environment.Config.SSH == nil ||
 		saveBody.Environment.Config.SSH.Password != "" || !saveBody.Environment.Config.SSH.HasPassword {
-		t.Fatalf("saved ssh env was not redacted properly: %#v", saveBody.Environment)
+		t.Fatalf("saved ssh env was not ready/redacted properly: %#v", saveBody.Environment)
 	}
 
 	// 5. PUT /api/v1/environments/{id} sets cfg.ID from path when omitted, and rejects mismatch.
@@ -219,6 +219,7 @@ func TestEnvironmentCRUDTestAndWorkerPairingWithPasswordAuth(t *testing.T) {
 		t.Fatalf("PUT /api/v1/environments/ssh-box = %d %s", putResp.StatusCode, putData)
 	}
 	if err := json.Unmarshal(putData, &saveBody); err != nil || saveBody.Environment.ID != "ssh-box" ||
+		saveBody.Environment.Status != env.StatusReady ||
 		saveBody.Environment.Description != "Updated via PUT" || !saveBody.Environment.Config.SSH.HasPassword {
 		t.Fatalf("updated ssh env = %s", putData)
 	}
@@ -459,7 +460,7 @@ func TestEnvRoutedWorkspaceFilesGitWorktreesProjectsAndForkTo(t *testing.T) {
 		t.Fatalf("POST /api/v1/projects = %d %s", addProjResp.StatusCode, addProjData)
 	}
 
-	// 3. ProjectTrustInEnv & TrustProjectInEnv.
+	// 3. ProjectTrust & TrustProject in env, plus env-routed Skills list & toggle.
 	trustGetResp, trustGetData := doAuthedJSON(t, client, http.MethodGet,
 		httpServer.URL+"/api/v1/system/project-trust?env=worker-1&cwd="+url.QueryEscape(workerDir), "", nil)
 	if trustGetResp.StatusCode != http.StatusOK || !strings.Contains(string(trustGetData), `"requiresTrust":true`) || !strings.Contains(string(trustGetData), `"trusted":false`) {
@@ -472,6 +473,51 @@ func TestEnvRoutedWorkspaceFilesGitWorktreesProjectsAndForkTo(t *testing.T) {
 		})
 	if trustPostResp.StatusCode != http.StatusOK || !strings.Contains(string(trustPostData), `"trusted":true`) {
 		t.Fatalf("POST project-trust(worker-1) = %d %s", trustPostResp.StatusCode, trustPostData)
+	}
+
+	skillsResp, skillsData := doAuthedJSON(t, client, http.MethodGet,
+		httpServer.URL+"/api/v1/skills?env=worker-1&cwd="+url.QueryEscape(workerDir), "", nil)
+	if skillsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/skills(worker-1) = %d %s", skillsResp.StatusCode, skillsData)
+	}
+	var skillsBody struct {
+		Skills []struct {
+			Name                   string `json:"name"`
+			FilePath               string `json:"filePath"`
+			DisableModelInvocation bool   `json:"disableModelInvocation"`
+		} `json:"skills"`
+		ProjectResourcesLoaded bool `json:"projectResourcesLoaded"`
+	}
+	if err := json.Unmarshal(skillsData, &skillsBody); err != nil {
+		t.Fatal(err)
+	}
+	var remoteSkillPath string
+	for _, sk := range skillsBody.Skills {
+		if sk.Name == "remote-skill" {
+			remoteSkillPath = sk.FilePath
+			if sk.DisableModelInvocation {
+				t.Fatalf("expected remote-skill disableModelInvocation=false initially: %s", skillsData)
+			}
+			break
+		}
+	}
+	if !skillsBody.ProjectResourcesLoaded || remoteSkillPath == "" {
+		t.Fatalf("GET /api/v1/skills(worker-1) missing remote-skill: %s", skillsData)
+	}
+	toggleResp, toggleData := doAuthedJSON(t, client, http.MethodPatch,
+		httpServer.URL+"/api/v1/skills", "", map[string]any{
+			"cwd":                    workerDir,
+			"filePath":               remoteSkillPath,
+			"disableModelInvocation": true,
+			"environmentId":          "worker-1",
+		})
+	if toggleResp.StatusCode != http.StatusOK || !strings.Contains(string(toggleData), `"success":true`) {
+		t.Fatalf("PATCH /api/v1/skills(worker-1) = %d %s", toggleResp.StatusCode, toggleData)
+	}
+	skillsAfterResp, skillsAfterData := doAuthedJSON(t, client, http.MethodGet,
+		httpServer.URL+"/api/v1/skills?env=worker-1&cwd="+url.QueryEscape(workerDir), "", nil)
+	if skillsAfterResp.StatusCode != http.StatusOK || !strings.Contains(string(skillsAfterData), `"disableModelInvocation":true`) {
+		t.Fatalf("GET /api/v1/skills(worker-1) after toggle = %d %s", skillsAfterResp.StatusCode, skillsAfterData)
 	}
 
 	// 4. Env-routed files via BOTH ?path= and wildcard /{path...}.
@@ -749,37 +795,50 @@ func TestEnvRoutedWorkspaceFilesGitWorktreesProjectsAndForkTo(t *testing.T) {
 
 type windowsPathCaptureAPI struct {
 	application.API
-	browseEnv, browsePath  string
-	listEnv, listPath      string
-	openEnv, openPath      string
-	inspectEnv, inspectDir string
-	deleteEnv, deletePath  string
+	browseEnv, browsePath            string
+	listEnv, listPath                string
+	openEnv, openPath                string
+	inspectEnv, inspectDir           string
+	deleteEnv, deletePath            string
+	skillsEnv, skillsCWD             string
+	toggleEnv, toggleCWD, togglePath string
+	toggleDisabled                   bool
 }
 
-func (a *windowsPathCaptureAPI) BrowseDirectoriesInEnv(_ context.Context, envID, requested string) (application.DirectoryBrowseResult, error) {
+func (a *windowsPathCaptureAPI) BrowseDirectories(_ context.Context, envID, requested string) (application.DirectoryBrowseResult, error) {
 	a.browseEnv, a.browsePath = envID, requested
 	return application.DirectoryBrowseResult{Path: requested, Directories: []application.DirectoryEntry{}}, nil
 }
 
-func (a *windowsPathCaptureAPI) ListFilesInEnv(_ context.Context, envID, path string) (application.FileList, error) {
+func (a *windowsPathCaptureAPI) ListFiles(_ context.Context, envID, path string) (application.FileList, error) {
 	a.listEnv, a.listPath = envID, path
 	return application.FileList{Path: path, Entries: []application.FileEntry{{Name: "notes.txt"}}}, nil
 }
 
-func (a *windowsPathCaptureAPI) OpenFileInEnv(_ context.Context, envID, path string) (io.ReadCloser, application.FileResource, error) {
+func (a *windowsPathCaptureAPI) OpenFile(_ context.Context, envID, path string) (io.ReadCloser, application.FileResource, error) {
 	a.openEnv, a.openPath = envID, path
 	return io.NopCloser(strings.NewReader("windows content")), application.FileResource{
 		Path: path, Name: "notes.txt", Size: int64(len("windows content")), IsFile: true,
 	}, nil
 }
 
-func (a *windowsPathCaptureAPI) InspectUploadTargetsInEnv(_ context.Context, envID, dir string, _ []string) (application.UploadTargetInspection, error) {
+func (a *windowsPathCaptureAPI) InspectUploadTargets(_ context.Context, envID, dir string, _ []string) (application.UploadTargetInspection, error) {
 	a.inspectEnv, a.inspectDir = envID, dir
 	return application.UploadTargetInspection{Conflicts: []string{}, NonReplaceable: []string{}}, nil
 }
 
-func (a *windowsPathCaptureAPI) DeleteFileInEnv(_ context.Context, envID, path string) error {
+func (a *windowsPathCaptureAPI) DeleteFile(_ context.Context, envID, path string) error {
 	a.deleteEnv, a.deletePath = envID, path
+	return nil
+}
+
+func (a *windowsPathCaptureAPI) ListSkills(_ context.Context, envID, cwd string) (application.SkillsSnapshot, error) {
+	a.skillsEnv, a.skillsCWD = envID, cwd
+	return application.SkillsSnapshot{ProjectResourcesLoaded: true}, nil
+}
+
+func (a *windowsPathCaptureAPI) SetSkillModelInvocation(_ context.Context, envID, cwd, filePath string, disabled bool) error {
+	a.toggleEnv, a.toggleCWD, a.togglePath, a.toggleDisabled = envID, cwd, filePath, disabled
 	return nil
 }
 
@@ -792,6 +851,7 @@ func TestWindowsQueryPathPreservedAndNonLocalCWDValidateSkipsHostStat(t *testing
 
 	winDir := `C:\Users\dev\repo`
 	winFile := `C:\Users\dev\repo\notes.txt`
+	winSkill := `C:\Users\dev\repo\.pi-go\skills\demo\SKILL.md`
 
 	// Validate Windows CWD on remote env without ever calling host os.Stat.
 	valResp := serveWebAPIRequest(t, server, http.MethodPost, "/api/v1/system/cwd/validate",
@@ -827,5 +887,73 @@ func TestWindowsQueryPathPreservedAndNonLocalCWDValidateSkipsHostStat(t *testing
 		"/api/v1/files?env=win-worker&path="+url.QueryEscape(winFile), nil, "")
 	if delResp.Code != http.StatusOK || stub.deleteEnv != "win-worker" || stub.deletePath != winFile {
 		t.Fatalf("delete(win) = %d %s, captured=(%q, %q)", delResp.Code, delResp.Body.String(), stub.deleteEnv, stub.deletePath)
+	}
+
+	// GET /api/v1/skills?env=win-worker&cwd=C:\Users\dev\repo (must NOT apply host normalizeUserCWD)
+	skillsResp := serveWebAPIRequest(t, server, http.MethodGet,
+		"/api/v1/skills?env=win-worker&cwd="+url.QueryEscape(winDir), nil, "")
+	if skillsResp.Code != http.StatusOK || stub.skillsEnv != "win-worker" || stub.skillsCWD != winDir {
+		t.Fatalf("skills(win) = %d %s, captured=(%q, %q)", skillsResp.Code, skillsResp.Body.String(), stub.skillsEnv, stub.skillsCWD)
+	}
+
+	// PATCH /api/v1/skills with environmentId forwards remote envID and preserves remote Windows paths.
+	toggleResp := serveWebAPIRequest(t, server, http.MethodPatch, "/api/v1/skills",
+		[]byte(`{"cwd":"C:\\Users\\dev\\repo","filePath":"C:\\Users\\dev\\repo\\.pi-go\\skills\\demo\\SKILL.md","disableModelInvocation":true,"environmentId":"win-worker"}`),
+		"application/json")
+	if toggleResp.Code != http.StatusOK || stub.toggleEnv != "win-worker" || stub.toggleCWD != winDir || stub.togglePath != winSkill || !stub.toggleDisabled {
+		t.Fatalf("skills toggle(win) = %d %s, captured=(%q, %q, %q, %v)",
+			toggleResp.Code, toggleResp.Body.String(), stub.toggleEnv, stub.toggleCWD, stub.togglePath, stub.toggleDisabled)
+	}
+
+	// GET /api/v1/environments/worker-ws returns 503 when neither WorkerWebSocket nor EnvManager is configured.
+	wsResp := serveWebAPIRequest(t, server, http.MethodGet, "/api/v1/environments/worker-ws", nil, "")
+	if wsResp.Code != http.StatusServiceUnavailable || !strings.Contains(wsResp.Body.String(), "worker websocket endpoint unavailable") {
+		t.Fatalf("worker-ws without WorkerWebSocket/EnvManager = %d %s, want 503", wsResp.Code, wsResp.Body.String())
+	}
+
+	// Explicit Options.WorkerWebSocket is invoked when configured.
+	customCalled := false
+	customServer, err := New(Options{
+		Version:     "test",
+		Application: stub,
+		WorkerWebSocket: func(w http.ResponseWriter, _ *http.Request) {
+			customCalled = true
+			w.WriteHeader(http.StatusTeapot)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customWSResp := serveWebAPIRequest(t, customServer, http.MethodGet, "/api/v1/environments/worker-ws", nil, "")
+	if !customCalled || customWSResp.Code != http.StatusTeapot {
+		t.Fatalf("explicit WorkerWebSocket = called:%v status:%d, want true/418", customCalled, customWSResp.Code)
+	}
+
+	// POST /api/v1/skills/{install,check,update} reject non-local environmentId with HTTP 400.
+	for _, tc := range []struct {
+		path string
+		body string
+		want string
+	}{
+		{
+			path: "/api/v1/skills/install",
+			body: `{"package":"owner/repo","scope":"project","cwd":"C:\\Users\\dev\\repo","environmentId":"win-worker"}`,
+			want: "skill install operates on the Core host",
+		},
+		{
+			path: "/api/v1/skills/check",
+			body: `{"cwd":"C:\\Users\\dev\\repo","environmentId":"win-worker"}`,
+			want: "skill check operates on the Core host",
+		},
+		{
+			path: "/api/v1/skills/update",
+			body: `{"cwd":"C:\\Users\\dev\\repo","package":"owner/repo","scope":"project","environmentId":"win-worker"}`,
+			want: "skill update operates on the Core host",
+		},
+	} {
+		resp := serveWebAPIRequest(t, server, http.MethodPost, tc.path, []byte(tc.body), "application/json")
+		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), tc.want) {
+			t.Fatalf("POST %s (non-local) = %d %s, want 400 containing %q", tc.path, resp.Code, resp.Body.String(), tc.want)
+		}
 	}
 }

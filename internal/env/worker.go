@@ -1,6 +1,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -19,23 +20,25 @@ import (
 )
 
 const (
-	workerWSReadLimit      = 4 << 20
-	workerStreamChunkSize  = 32 * 1024
-	workerHandshakeTimeout = 10 * time.Second
-	workerPingTimeout      = 10 * time.Second
+	workerWSReadLimit          = 4 << 20
+	workerStreamChunkSize      = 32 * 1024
+	workerReadDirChunkMaxBytes = 256 * 1024
+	workerHandshakeTimeout     = 10 * time.Second
+	workerPingTimeout          = 10 * time.Second
 
-	frameHello    uint8 = 1
-	frameHelloAck uint8 = 2
-	framePing     uint8 = 3
-	framePong     uint8 = 4
-	frameReq      uint8 = 10
-	frameResp     uint8 = 11
-	frameData     uint8 = 12
-	frameEOF      uint8 = 13
-	frameCancel   uint8 = 14
-	frameResize   uint8 = 15
-	frameExit     uint8 = 16
-	frameErr      uint8 = 17
+	frameHello        uint8 = 1
+	frameHelloAck     uint8 = 2
+	framePing         uint8 = 3
+	framePong         uint8 = 4
+	frameConfigUpdate uint8 = 5
+	frameReq          uint8 = 10
+	frameResp         uint8 = 11
+	frameData         uint8 = 12
+	frameEOF          uint8 = 13
+	frameCancel       uint8 = 14
+	frameResize       uint8 = 15
+	frameExit         uint8 = 16
+	frameErr          uint8 = 17
 )
 
 type workerFrame struct {
@@ -90,12 +93,17 @@ type workerPong struct {
 	HomeDir    string    `json:"homeDir,omitempty"`
 }
 
+type workerConfigUpdate struct {
+	AllowedRoots []string `json:"allowedRoots"`
+}
+
 type workerRPCRequest struct {
 	Method        string      `json:"method"`
 	Command       string      `json:"command,omitempty"`
 	Args          []string    `json:"args,omitempty"`
 	WorkingDir    string      `json:"workingDir,omitempty"`
 	EnvOverlay    []string    `json:"envOverlay,omitempty"`
+	UnsetEnv      []string    `json:"unsetEnv,omitempty"`
 	ShellPath     string      `json:"shellPath,omitempty"`
 	CommandPrefix string      `json:"commandPrefix,omitempty"`
 	StdoutOnly    bool        `json:"stdoutOnly,omitempty"`
@@ -383,7 +391,7 @@ func (c *workerHubConn) drainStream(entry *workerHubStream) {
 	}
 }
 
-func (c *workerHubConn) serve(ctx context.Context) {
+func (c *workerHubConn) serve(ctx context.Context) error {
 	defer func() {
 		c.close()
 		c.streamsMu.Lock()
@@ -398,11 +406,11 @@ func (c *workerHubConn) serve(ctx context.Context) {
 	for {
 		_, data, err := c.ws.Read(ctx)
 		if err != nil {
-			return
+			return nil
 		}
 		frame, err := decodeWorkerFrame(data)
 		if err != nil {
-			return
+			return err
 		}
 		c.streamsMu.Lock()
 		entry := c.streams[frame.streamID]
@@ -417,6 +425,7 @@ func (c *workerHubConn) serve(ctx context.Context) {
 // WorkerDriver represents a reverse-connected remote execution worker on the Hub.
 type WorkerDriver struct {
 	mu             sync.Mutex
+	configPushMu   sync.Mutex
 	cfg            Config
 	info           Info
 	conn           *workerHubConn
@@ -502,8 +511,40 @@ func (d *WorkerDriver) updateConfig(cfg Config) {
 	d.info.Description = cloned.Description
 	if cloned.DefaultCWD != "" {
 		d.info.DefaultCWD = cloned.DefaultCWD
+	} else {
+		roots := d.configuredAllowedRootsLocked()
+		if len(roots) > 0 {
+			style := d.info.PathStyle
+			if style == "" {
+				style = PathStylePOSIX
+			}
+			if d.info.DefaultCWD == "" || !pathWithinAny(style, roots, CleanPath(style, d.info.DefaultCWD)) {
+				d.info.DefaultCWD = CleanPath(style, roots[0])
+			}
+		}
 	}
 	d.mu.Unlock()
+}
+
+func (d *WorkerDriver) pushCurrentConfig() {
+	d.configPushMu.Lock()
+	defer d.configPushMu.Unlock()
+
+	d.mu.Lock()
+	conn := d.conn
+	roots := d.configuredAllowedRootsLocked()
+	d.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := conn.writeJSON(ctx, 0, frameConfigUpdate, workerConfigUpdate{AllowedRoots: roots}); err != nil {
+		// Fail closed so tightening AllowedRoots forces a clean reconnect with
+		// fresh AllowedRoots in frameHelloAck rather than silently leaving stale
+		// roots active on the worker.
+		conn.close()
+	}
 }
 
 func (d *WorkerDriver) isOnline() bool {
@@ -524,6 +565,10 @@ func (d *WorkerDriver) currentConn() (*workerHubConn, error) {
 func (d *WorkerDriver) configuredAllowedRoots() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.configuredAllowedRootsLocked()
+}
+
+func (d *WorkerDriver) configuredAllowedRootsLocked() []string {
 	if d.cfg.Worker == nil || len(d.cfg.Worker.AllowedRoots) == 0 {
 		return nil
 	}
@@ -538,6 +583,18 @@ func (d *WorkerDriver) configuredAllowedRoots() []string {
 		return nil
 	}
 	return out
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *WorkerDriver) checkAllowedPath(target string) error {
@@ -585,66 +642,93 @@ func (d *WorkerDriver) checkAllowedPath(target string) error {
 	return fmt.Errorf("%w: path %q is outside configured allowed roots", ErrAccessDenied, target)
 }
 
-// attach attaches an authenticated WebSocket connection and blocks serving it
-// until the connection closes.
-func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello workerHello) {
-	wc := newWorkerHubConn(ws)
-
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		wc.close()
+func (d *WorkerDriver) applyReportedDefaultCWDLocked(reported string) {
+	if d.cfg.DefaultCWD != "" {
 		return
 	}
-	old := d.conn
-	d.conn = wc
-	if hello.OS != "" {
-		d.info.OS = hello.OS
+	hubRoots := d.configuredAllowedRootsLocked()
+	style := d.info.PathStyle
+	if style == "" {
+		style = PathStylePOSIX
 	}
-	if hello.Arch != "" {
-		d.info.Arch = hello.Arch
+	if len(hubRoots) > 0 {
+		if reported != "" && pathWithinAny(style, hubRoots, CleanPath(style, reported)) {
+			d.info.DefaultCWD = reported
+		} else if d.info.DefaultCWD == "" || !pathWithinAny(style, hubRoots, CleanPath(style, d.info.DefaultCWD)) {
+			d.info.DefaultCWD = CleanPath(style, hubRoots[0])
+		}
+	} else if reported != "" {
+		d.info.DefaultCWD = reported
 	}
-	if hello.PathStyle != "" {
-		d.info.PathStyle = hello.PathStyle
+}
+
+// attach attaches an authenticated WebSocket connection and blocks serving it
+// until the connection closes.
+func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello workerHello, sentRoots []string) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if hello.HomeDir != "" {
-		d.info.HomeDir = hello.HomeDir
-	}
-	if d.cfg.DefaultCWD == "" {
-		hubRoots := []string(nil)
-		if d.cfg.Worker != nil {
-			for _, r := range d.cfg.Worker.AllowedRoots {
-				if trimmed := strings.TrimSpace(r); trimmed != "" {
-					hubRoots = append(hubRoots, trimmed)
-				}
+	wc := newWorkerHubConn(ws)
+
+	var (
+		old        *workerHubConn
+		onlineInfo Info
+		cb         func(Info)
+	)
+	lastSentRoots := sentRoots
+	for {
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			wc.close()
+			return
+		}
+		hubRoots := d.configuredAllowedRootsLocked()
+		if !stringSlicesEqual(hubRoots, lastSentRoots) {
+			d.mu.Unlock()
+			// Push updated AllowedRoots BEFORE publishing d.conn = wc so the
+			// worker is guaranteed to receive frameConfigUpdate strictly ahead
+			// of any Hub frameReq on this connection.
+			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := wc.writeJSON(writeCtx, 0, frameConfigUpdate, workerConfigUpdate{AllowedRoots: hubRoots})
+			cancel()
+			if err != nil {
+				wc.close()
+				return
 			}
+			lastSentRoots = hubRoots
+			continue
 		}
-		style := d.info.PathStyle
-		if style == "" {
-			style = PathStylePOSIX
+
+		old = d.conn
+		d.conn = wc
+		if hello.OS != "" {
+			d.info.OS = hello.OS
 		}
-		if len(hubRoots) > 0 {
-			if hello.DefaultCWD != "" && pathWithinAny(style, hubRoots, CleanPath(style, hello.DefaultCWD)) {
-				d.info.DefaultCWD = hello.DefaultCWD
-			} else {
-				d.info.DefaultCWD = CleanPath(style, hubRoots[0])
-			}
-		} else if hello.DefaultCWD != "" {
-			d.info.DefaultCWD = hello.DefaultCWD
+		if hello.Arch != "" {
+			d.info.Arch = hello.Arch
 		}
+		if hello.PathStyle != "" {
+			d.info.PathStyle = hello.PathStyle
+		}
+		if hello.HomeDir != "" {
+			d.info.HomeDir = hello.HomeDir
+		}
+		d.applyReportedDefaultCWDLocked(hello.DefaultCWD)
+		if d.cfg.Name == d.cfg.ID && hello.Name != "" {
+			d.info.Name = hello.Name
+		}
+		if d.cfg.Description == "" && hello.Description != "" {
+			d.info.Description = hello.Description
+		}
+		d.info.Status = StatusOnline
+		d.info.LastError = ""
+		onlineInfo = d.info
+		onlineInfo.Config = d.cfg.Redacted()
+		cb = d.onStatusChange
+		d.mu.Unlock()
+		break
 	}
-	if d.cfg.Name == d.cfg.ID && hello.Name != "" {
-		d.info.Name = hello.Name
-	}
-	if d.cfg.Description == "" && hello.Description != "" {
-		d.info.Description = hello.Description
-	}
-	d.info.Status = StatusOnline
-	d.info.LastError = ""
-	onlineInfo := d.info
-	onlineInfo.Config = d.cfg.Redacted()
-	cb := d.onStatusChange
-	d.mu.Unlock()
 
 	if old != nil {
 		old.close()
@@ -653,13 +737,19 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 		cb(onlineInfo)
 	}
 
-	wc.serve(ctx)
+	serveErr := wc.serve(ctx)
 
 	d.mu.Lock()
 	replaced := d.conn != wc
 	if !replaced {
 		d.conn = nil
-		d.info.Status = StatusOffline
+		if serveErr != nil {
+			d.info.Status = StatusError
+			d.info.LastError = serveErr.Error()
+		} else {
+			d.info.Status = StatusOffline
+			d.info.LastError = ""
+		}
 	}
 	offlineInfo := d.info
 	offlineInfo.Config = d.cfg.Redacted()
@@ -738,9 +828,7 @@ func (d *WorkerDriver) Ping(ctx context.Context) (Info, error) {
 		if pong.HomeDir != "" {
 			d.info.HomeDir = pong.HomeDir
 		}
-		if d.cfg.DefaultCWD == "" && pong.DefaultCWD != "" {
-			d.info.DefaultCWD = pong.DefaultCWD
-		}
+		d.applyReportedDefaultCWDLocked(pong.DefaultCWD)
 		out := d.info
 		out.Config = d.cfg.Redacted()
 		d.mu.Unlock()
@@ -769,7 +857,7 @@ func (d *WorkerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	d.mu.Unlock()
 
 	// CRITICAL SECURITY INVARIANT: Ignore req.InheritHostEnv and req.BaseEnv!
-	overlay := mergeEnvOverlays(cfgEnv, req.EnvOverlay, foldCase)
+	overlay := mergeEnvOverlaysWithUnset(cfgEnv, req.UnsetEnv, req.EnvOverlay, foldCase)
 
 	workDir := req.WorkingDir
 	if workDir == "" {
@@ -804,6 +892,7 @@ func (d *WorkerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 		Args:          append([]string(nil), req.Args...),
 		WorkingDir:    workDir,
 		EnvOverlay:    overlay,
+		UnsetEnv:      append([]string(nil), req.UnsetEnv...),
 		ShellPath:     shellPath,
 		CommandPrefix: prefix,
 		StdoutOnly:    req.StdoutOnly,
@@ -882,7 +971,7 @@ func (d *WorkerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 	d.mu.Unlock()
 
 	// CRITICAL SECURITY INVARIANT: Ignore opts.InheritHostEnv and opts.BaseEnv!
-	overlay := mergeEnvOverlays(cfgEnv, opts.EnvOverlay, foldCase)
+	overlay := mergeEnvOverlaysWithUnset(cfgEnv, opts.UnsetEnv, opts.EnvOverlay, foldCase)
 
 	workDir := opts.WorkingDir
 	if workDir == "" {
@@ -908,6 +997,7 @@ func (d *WorkerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 		WorkingDir: workDir,
 		ShellPath:  shellPath,
 		EnvOverlay: overlay,
+		UnsetEnv:   append([]string(nil), opts.UnsetEnv...),
 		Cols:       opts.Cols,
 		Rows:       opts.Rows,
 	}
@@ -1158,11 +1248,71 @@ func (f *workerFileIO) Realpath(ctx context.Context, path string) (string, error
 }
 
 func (f *workerFileIO) ReadDir(ctx context.Context, path string) ([]DirEntry, error) {
-	resp, err := f.unaryRPC(ctx, workerRPCRequest{Method: "readdir", Path: path})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, interruptedErr(ctx)
+	}
+	if err := f.driver.checkAllowedPath(path); err != nil {
+		return nil, err
+	}
+	wc, err := f.driver.currentConn()
 	if err != nil {
 		return nil, err
 	}
-	return resp.Entries, nil
+	streamID, st, err := wc.registerStream()
+	if err != nil {
+		return nil, err
+	}
+	defer wc.unregisterStream(streamID)
+
+	if err := wc.writeJSON(ctx, streamID, frameReq, workerRPCRequest{Method: "readdir", Path: path}); err != nil {
+		if ctx.Err() != nil {
+			return nil, interruptedErr(ctx)
+		}
+		return nil, ErrOffline
+	}
+
+	out := make([]DirEntry, 0)
+	for {
+		select {
+		case <-ctx.Done():
+			cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = wc.writeFrame(cctx, streamID, frameCancel, nil)
+			cancel()
+			return nil, interruptedErr(ctx)
+		case <-wc.done:
+			return nil, ErrOffline
+		case <-st.stop:
+			return nil, st.err()
+		case frame := <-st.ch:
+			switch frame.typ {
+			case frameData:
+				if len(frame.payload) > 0 {
+					var chunk []DirEntry
+					if err := json.Unmarshal(frame.payload, &chunk); err != nil {
+						return nil, fmt.Errorf("worker readdir: decode chunk: %w", err)
+					}
+					out = append(out, chunk...)
+				}
+			case frameEOF:
+				return out, nil
+			case frameResp:
+				var resp workerRPCResponse
+				if err := json.Unmarshal(frame.payload, &resp); err != nil {
+					return nil, err
+				}
+				return resp.Entries, nil
+			case frameErr:
+				var ep workerErrorPayload
+				_ = json.Unmarshal(frame.payload, &ep)
+				return nil, reconstructWorkerError(ep)
+			default:
+				return nil, fmt.Errorf("worker readdir: unexpected frame %d", frame.typ)
+			}
+		}
+	}
 }
 
 func (f *workerFileIO) OpenRead(ctx context.Context, path string) (io.ReadCloser, FileInfo, error) {
@@ -1573,28 +1723,160 @@ func runWorkerSessionOnce(ctx context.Context, opts WorkerClientOptions, local *
 }
 
 type workerClientStream struct {
-	cancel     context.CancelFunc
-	stop       chan struct{}
-	stopOnce   sync.Once
-	dataCh     chan []byte
-	dataClosed bool
-	resizeCh   chan workerResize
-	closeOnce  sync.Once
-}
+	id       uint32
+	cancel   context.CancelFunc
+	stop     chan struct{}
+	stopOnce sync.Once
+	resizeCh chan workerResize
 
-func (s *workerClientStream) closeData() {
-	s.closeOnce.Do(func() {
-		s.dataClosed = true
-		if s.dataCh != nil {
-			close(s.dataCh)
-		}
-	})
+	mu            sync.Mutex
+	dataCh        chan []byte
+	stopped       bool
+	eofQueued     bool
+	dataChClosed  bool
+	overflow      [][]byte
+	overflowBytes int
+	draining      bool
+	stalledErr    error
 }
 
 func (s *workerClientStream) markStopped() {
 	s.stopOnce.Do(func() {
 		close(s.stop)
 	})
+}
+
+func (s *workerClientStream) abort() {
+	s.mu.Lock()
+	s.stopped = true
+	s.overflow = nil
+	s.overflowBytes = 0
+	s.mu.Unlock()
+	s.markStopped()
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *workerClientStream) stalledError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stalledErr
+}
+
+// deliverData queues payload for this stream WITHOUT ever blocking readLoop.
+// If the bounded per-stream overflow limit is exceeded, only this stream is
+// aborted so other multiplexed streams and control frames remain responsive.
+func (s *workerClientStream) deliverData(connCtx context.Context, payload []byte, wg *sync.WaitGroup) bool {
+	s.mu.Lock()
+	if s.dataCh == nil || s.stopped || s.eofQueued {
+		s.mu.Unlock()
+		return false
+	}
+	payloadCopy := append([]byte(nil), payload...)
+	if !s.draining {
+		select {
+		case s.dataCh <- payloadCopy:
+			s.mu.Unlock()
+			return false
+		case <-s.stop:
+			s.mu.Unlock()
+			return false
+		default:
+		}
+	}
+	frameCost := len(payloadCopy) + 64
+	if s.overflowBytes+frameCost > workerStreamMaxOverflowBytes {
+		s.stopped = true
+		s.overflow = nil
+		s.overflowBytes = 0
+		s.stalledErr = fmt.Errorf("worker client stream %d stalled: buffer limit exceeded", s.id)
+		s.mu.Unlock()
+		s.markStopped()
+		if s.cancel != nil {
+			s.cancel()
+		}
+		return true
+	}
+	s.overflow = append(s.overflow, payloadCopy)
+	s.overflowBytes += frameCost
+	startDrain := !s.draining
+	if startDrain {
+		s.draining = true
+	}
+	s.mu.Unlock()
+
+	if startDrain {
+		wg.Add(1)
+		go s.drainData(connCtx, wg)
+	}
+	return false
+}
+
+// deliverEOF marks EOF in strict FIFO order after any queued overflow chunks.
+func (s *workerClientStream) deliverEOF() {
+	s.mu.Lock()
+	if s.dataCh == nil || s.stopped || s.eofQueued {
+		s.mu.Unlock()
+		return
+	}
+	s.eofQueued = true
+	if !s.draining && !s.dataChClosed {
+		s.dataChClosed = true
+		close(s.dataCh)
+	}
+	s.mu.Unlock()
+}
+
+func (s *workerClientStream) drainData(connCtx context.Context, wg *sync.WaitGroup) {
+	defer wg.Done()
+	for {
+		s.mu.Lock()
+		if s.stopped {
+			s.draining = false
+			s.overflow = nil
+			s.overflowBytes = 0
+			s.mu.Unlock()
+			return
+		}
+		if len(s.overflow) == 0 {
+			s.draining = false
+			if s.eofQueued && !s.dataChClosed && s.dataCh != nil {
+				s.dataChClosed = true
+				close(s.dataCh)
+			}
+			s.mu.Unlock()
+			return
+		}
+		chunk := s.overflow[0]
+		s.overflow[0] = nil
+		s.overflow = s.overflow[1:]
+		s.overflowBytes -= len(chunk) + 64
+		if len(s.overflow) == 0 {
+			s.overflow = nil
+			s.overflowBytes = 0
+		}
+		ch := s.dataCh
+		s.mu.Unlock()
+
+		select {
+		case ch <- chunk:
+		case <-s.stop:
+			s.mu.Lock()
+			s.draining = false
+			s.overflow = nil
+			s.overflowBytes = 0
+			s.mu.Unlock()
+			return
+		case <-connCtx.Done():
+			s.mu.Lock()
+			s.draining = false
+			s.overflow = nil
+			s.overflowBytes = 0
+			s.mu.Unlock()
+			return
+		}
+	}
 }
 
 func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local *LocalDriver) error {
@@ -1629,8 +1911,7 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 		delete(streams, id)
 		streamsMu.Unlock()
 		if st != nil {
-			st.markStopped()
-			st.cancel()
+			st.abort()
 		}
 	}
 
@@ -1639,8 +1920,7 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 		connCancel()
 		streamsMu.Lock()
 		for id, st := range streams {
-			st.cancel()
-			st.closeData()
+			st.abort()
 			delete(streams, id)
 		}
 		streamsMu.Unlock()
@@ -1659,35 +1939,42 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 
 		switch frame.typ {
 		case framePing:
-			info := local.SnapshotInfo()
-			_ = writeJSON(frame.streamID, framePong, workerPong{
-				OS:         info.OS,
-				Arch:       info.Arch,
-				PathStyle:  info.PathStyle,
-				DefaultCWD: info.DefaultCWD,
-				HomeDir:    info.HomeDir,
-			})
+			sid := frame.streamID
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				info := local.SnapshotInfo()
+				_ = writeJSON(sid, framePong, workerPong{
+					OS:         info.OS,
+					Arch:       info.Arch,
+					PathStyle:  info.PathStyle,
+					DefaultCWD: info.DefaultCWD,
+					HomeDir:    info.HomeDir,
+				})
+			}()
+
+		case frameConfigUpdate:
+			// Apply synchronously in readLoop so every subsequent frameReq on this
+			// WebSocket deterministically observes the updated Hub AllowedRoots.
+			var upd workerConfigUpdate
+			if json.Unmarshal(frame.payload, &upd) == nil {
+				local.setHubAllowedRoots(upd.AllowedRoots)
+			}
 
 		case frameCancel:
 			streamsMu.Lock()
 			st := streams[frame.streamID]
 			streamsMu.Unlock()
 			if st != nil {
-				st.cancel()
-				st.closeData()
+				st.abort()
 			}
 
 		case frameData:
 			streamsMu.Lock()
 			st := streams[frame.streamID]
 			streamsMu.Unlock()
-			if st != nil && st.dataCh != nil && !st.dataClosed {
-				payloadCopy := append([]byte(nil), frame.payload...)
-				select {
-				case st.dataCh <- payloadCopy:
-				case <-st.stop:
-				case <-connCtx.Done():
-				}
+			if st != nil {
+				st.deliverData(connCtx, frame.payload, &wg)
 			}
 
 		case frameEOF:
@@ -1695,7 +1982,7 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 			st := streams[frame.streamID]
 			streamsMu.Unlock()
 			if st != nil {
-				st.closeData()
+				st.deliverEOF()
 			}
 
 		case frameResize:
@@ -1708,6 +1995,14 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 					select {
 					case st.resizeCh <- r:
 					default:
+						select {
+						case <-st.resizeCh:
+						default:
+						}
+						select {
+						case st.resizeCh <- r:
+						default:
+						}
 					}
 				}
 			}
@@ -1715,11 +2010,21 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 		case frameReq:
 			var req workerRPCRequest
 			if err := json.Unmarshal(frame.payload, &req); err != nil {
-				writeErr(frame.streamID, fmt.Errorf("%w: decode request: %v", ErrInvalidConfig, err))
+				sid := frame.streamID
+				decodeErr := fmt.Errorf("%w: decode request: %v", ErrInvalidConfig, err)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					writeErr(sid, decodeErr)
+				}()
 				continue
 			}
 			sctx, scancel := context.WithCancel(connCtx)
-			st := &workerClientStream{cancel: scancel, stop: make(chan struct{})}
+			st := &workerClientStream{
+				id:     frame.streamID,
+				cancel: scancel,
+				stop:   make(chan struct{}),
+			}
 			if req.Method == "pty" || req.Method == "write_atomic" {
 				st.dataCh = make(chan []byte, 64)
 			}
@@ -1757,6 +2062,7 @@ func handleWorkerRPC(
 			Args:          req.Args,
 			WorkingDir:    req.WorkingDir,
 			EnvOverlay:    req.EnvOverlay,
+			UnsetEnv:      req.UnsetEnv,
 			ShellPath:     req.ShellPath,
 			CommandPrefix: req.CommandPrefix,
 			StdoutOnly:    req.StdoutOnly,
@@ -1776,6 +2082,7 @@ func handleWorkerRPC(
 			WorkingDir: req.WorkingDir,
 			ShellPath:  req.ShellPath,
 			EnvOverlay: req.EnvOverlay,
+			UnsetEnv:   req.UnsetEnv,
 			Cols:       req.Cols,
 			Rows:       req.Rows,
 		})
@@ -1887,7 +2194,10 @@ func handleWorkerRPC(
 			writeErr(streamID, err)
 			return
 		}
-		_ = writeJSON(streamID, frameResp, workerRPCResponse{OK: true, Entries: entries})
+		if err := sendReadDirChunks(ctx, streamID, entries, writeFrame); err != nil {
+			return
+		}
+		_ = writeFrame(streamID, frameEOF, nil)
 
 	case "open_read":
 		rc, info, err := local.FileIO().OpenRead(ctx, req.Path)
@@ -1922,11 +2232,19 @@ func handleWorkerRPC(
 
 	case "write_atomic":
 		pr, pw := io.Pipe()
+		writeDone := make(chan struct{})
 		go func() {
 			for {
 				select {
 				case <-ctx.Done():
-					_ = pw.CloseWithError(interruptedErr(ctx))
+					if se := stream.stalledError(); se != nil {
+						_ = pw.CloseWithError(se)
+					} else {
+						_ = pw.CloseWithError(interruptedErr(ctx))
+					}
+					return
+				case <-writeDone:
+					_ = pw.Close()
 					return
 				case chunk, ok := <-stream.dataCh:
 					if !ok {
@@ -1940,7 +2258,11 @@ func handleWorkerRPC(
 			}
 		}()
 		err := local.FileIO().WriteAtomic(ctx, req.Path, pr, req.Perm)
+		close(writeDone)
 		_ = pr.Close()
+		if se := stream.stalledError(); se != nil {
+			err = se
+		}
 		if err != nil {
 			writeErr(streamID, err)
 			return
@@ -1971,4 +2293,56 @@ func handleWorkerRPC(
 	default:
 		writeErr(streamID, fmt.Errorf("%w: unknown worker method %q", ErrUnsupported, req.Method))
 	}
+}
+
+func sendReadDirChunks(
+	ctx context.Context,
+	streamID uint32,
+	entries []DirEntry,
+	writeFrame func(uint32, uint8, []byte) error,
+) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(workerReadDirChunkMaxBytes)
+	countInChunk := 0
+
+	flush := func() error {
+		if countInChunk == 0 {
+			return nil
+		}
+		buf.WriteByte(']')
+		payload := append([]byte(nil), buf.Bytes()...)
+		buf.Reset()
+		countInChunk = 0
+		return writeFrame(streamID, frameData, payload)
+	}
+
+	for i := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		encoded, err := json.Marshal(&entries[i])
+		if err != nil {
+			return err
+		}
+		extra := len(encoded) + 1 // closing ']'
+		if countInChunk > 0 {
+			extra++ // separating ','
+		}
+		if countInChunk > 0 && buf.Len()+extra > workerReadDirChunkMaxBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		if countInChunk == 0 {
+			buf.WriteByte('[')
+		} else {
+			buf.WriteByte(',')
+		}
+		buf.Write(encoded)
+		countInChunk++
+	}
+	return flush()
 }

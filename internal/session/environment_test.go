@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/llm"
 )
 
 func TestSessionEnvironmentBucketsAndCrossOSLexicalCWD(t *testing.T) {
@@ -492,5 +493,618 @@ func TestForkFileToOfflineCrossEnvironment(t *testing.T) {
 	}
 	if string(sourceAfter) != string(sourceBefore) {
 		t.Fatal("ForkFileTo mutated source session file")
+	}
+}
+
+func TestEnvironmentChangeSourceValidationAndForkAnchor(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 19, 13, 0, 0, 0, time.UTC)
+	step := 0
+	clock := func() time.Time {
+		step++
+		return t0.Add(time.Duration(step) * time.Second)
+	}
+
+	m, err := CreateSessionManagerWithOptions("/repo/a", dir, ManagerOptions{
+		NewSession:    NewSessionOptions{ID: "env-source"},
+		EnvironmentID: "env-a",
+		PathStyle:     env.PathStylePOSIX,
+		Now:           clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Legacy AppendEnvironmentChangeContext omits "source" on wire JSON.
+	legacyEntry, err := m.AppendEnvironmentChangeContext(ctx, "env-b", "/srv/b", env.PathStylePOSIX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(legacyEntry.RawJSON()), `"source"`) {
+		t.Fatalf("empty source unexpectedly encoded on wire: %s", legacyEntry.RawJSON())
+	}
+	if change, ok := legacyEntry.EnvironmentChange(); !ok || change.Source != "" {
+		t.Fatalf("legacy EnvironmentChange() = (%#v, %v), want empty source", change, ok)
+	}
+
+	// AppendEnvironmentChangeWithSource preserves source ("user", "agent").
+	userEntry, err := m.AppendEnvironmentChangeWithSource(ctx, "env-c", "/srv/c", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change, ok := userEntry.EnvironmentChange(); !ok || change.Source != "user" || change.EnvironmentID != "env-c" || change.CWD != "/srv/c" {
+		t.Fatalf("user EnvironmentChange() = (%#v, %v)", change, ok)
+	}
+	agentEntry, err := m.AppendEnvironmentChangeWithSource(ctx, "env-d", "/srv/d", env.PathStylePOSIX, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change, ok := agentEntry.EnvironmentChange(); !ok || change.Source != "agent" {
+		t.Fatalf("agent EnvironmentChange() = (%#v, %v)", change, ok)
+	}
+
+	// Control characters and invalid UTF-8 in source must be rejected.
+	for _, bad := range []string{"user\n", "agent\x00", "tab\t", "del\x7f", string([]byte{0xff})} {
+		if _, err := m.AppendEnvironmentChangeWithSource(ctx, "env-b", "/srv/b", env.PathStylePOSIX, bad); !errors.Is(err, ErrInvalidEntry) {
+			t.Fatalf("bad source %q error = %v, want ErrInvalidEntry", bad, err)
+		}
+	}
+
+	// Flush to disk by appending user + assistant, then test ForkFileTo anchor Source == "fork".
+	if _, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "hi", clock())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendLLMMessage(ctx, managerAssistant(t, "ok", clock())); err != nil {
+		t.Fatal(err)
+	}
+	srcFile, ok := m.SessionFile()
+	if !ok {
+		t.Fatal("missing source session file")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	forked, err := ForkFileTo(
+		srcFile, "",
+		"env-target", "/target/work", env.PathStylePOSIX,
+		filepath.Join(dir, "forked"),
+		ManagerOptions{NewSession: NewSessionOptions{ID: "forked-source"}, Now: clock},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forked.Close()
+	leaf, hasLeaf := forked.LeafEntry()
+	if !hasLeaf {
+		t.Fatal("forked session missing leaf")
+	}
+	anchor, ok := leaf.EnvironmentChange()
+	if !ok || anchor.EnvironmentID != "env-target" || anchor.CWD != "/target/work" || anchor.Source != "fork" {
+		t.Fatalf("fork anchor = (%#v, %v), want source=fork", anchor, ok)
+	}
+}
+
+func TestSessionManagerSetSessionFilePreservesExistingCrossEnvIdentity(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	localA := filepath.Join(root, "local-a")
+	localB := filepath.Join(root, "local-b")
+	if err := os.MkdirAll(localA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+
+	// Create three persisted sessions: remote POSIX, remote Windows, and another local cwd.
+	makeSession := func(id, envID, cwd string, style env.PathStyle) string {
+		t.Helper()
+		sDir := filepath.Join(root, "sessions-"+id)
+		mgr, err := CreateSessionManagerWithOptions(cwd, sDir, ManagerOptions{
+			NewSession:    NewSessionOptions{ID: id},
+			EnvironmentID: envID,
+			PathStyle:     style,
+			Now:           func() time.Time { return t0 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AppendLLMMessage(ctx, mustUserMessage(t, "hello "+id, t0.Add(time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AppendLLMMessage(ctx, managerAssistant(t, "reply "+id, t0.Add(2*time.Second))); err != nil {
+			t.Fatal(err)
+		}
+		path, ok := mgr.SessionFile()
+		if !ok {
+			t.Fatalf("%s missing session file", id)
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	remotePosixPath := makeSession("rem-posix", "ssh-alpha", "/remote/app", env.PathStylePOSIX)
+	remoteWinPath := makeSession("rem-win", "win-worker", `C:\Work\App`, env.PathStyleWindows)
+	localBPath := makeSession("loc-b", env.LocalID, localB, env.LocalPathStyle())
+
+	// Persistent local manager anchored at localA switches to each existing session.
+	mgr, err := CreateSessionManager(localA, filepath.Join(root, "mgr-sessions"), NewSessionOptions{ID: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	if err := mgr.SetSessionFile(remotePosixPath); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.EnvironmentID() != "ssh-alpha" || mgr.Cwd() != "/remote/app" || mgr.Location().Cwd != "/remote/app" || mgr.Summary().Cwd != "/remote/app" {
+		t.Fatalf("after SetSessionFile(remotePosix): env=%q cwd=%q loc=%#v sum=%#v", mgr.EnvironmentID(), mgr.Cwd(), mgr.Location(), mgr.Summary())
+	}
+	if envID, cwd, style := mgr.ActiveEnvironment(); envID != "ssh-alpha" || cwd != "/remote/app" || style != env.PathStylePOSIX {
+		t.Fatalf("remotePosix ActiveEnvironment() = (%q, %q, %q)", envID, cwd, style)
+	}
+
+	if err := mgr.SetSessionFile(remoteWinPath); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.EnvironmentID() != "win-worker" || mgr.Cwd() != `C:\Work\App` {
+		t.Fatalf("after SetSessionFile(remoteWin): env=%q cwd=%q", mgr.EnvironmentID(), mgr.Cwd())
+	}
+	if envID, cwd, style := mgr.ActiveEnvironment(); envID != "win-worker" || cwd != `C:\Work\App` || style != env.PathStyleWindows {
+		t.Fatalf("remoteWin ActiveEnvironment() = (%q, %q, %q)", envID, cwd, style)
+	}
+
+	if err := mgr.SetSessionFile(localBPath); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.EnvironmentID() != env.LocalID || mgr.Cwd() != localB {
+		t.Fatalf("after SetSessionFile(localB): env=%q cwd=%q want %q", mgr.EnvironmentID(), mgr.Cwd(), localB)
+	}
+
+	// In-memory manager opening an existing remote Windows session also preserves header cwd/env/pathStyle.
+	inMem, err := InMemorySessionManager(localA, NewSessionOptions{ID: "inmem"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inMem.Close()
+	if err := inMem.SetSessionFile(remoteWinPath); err != nil {
+		t.Fatal(err)
+	}
+	if inMem.IsPersisted() || inMem.EnvironmentID() != "win-worker" || inMem.Cwd() != `C:\Work\App` {
+		t.Fatalf("in-memory SetSessionFile(remoteWin): persisted=%v env=%q cwd=%q", inMem.IsPersisted(), inMem.EnvironmentID(), inMem.Cwd())
+	}
+	if envID, cwd, style := inMem.ActiveEnvironment(); envID != "win-worker" || cwd != `C:\Work\App` || style != env.PathStyleWindows {
+		t.Fatalf("in-memory ActiveEnvironment() = (%q, %q, %q)", envID, cwd, style)
+	}
+}
+
+func TestEnvironmentChangeVisibleInReadRunsAndReadIndex(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) time.Time {
+		now = now.Add(d)
+		return now
+	}
+	clock := func() time.Time {
+		return advance(time.Second)
+	}
+
+	m, err := CreateSessionManagerWithOptions("/repo/a", dir, ManagerOptions{
+		NewSession:    NewSessionOptions{ID: "env-runs"},
+		EnvironmentID: "env-a",
+		PathStyle:     env.PathStylePOSIX,
+		Now:           clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Leading EnvironmentChange entries before first user message each start
+	// their own standalone visible run without merging into one another.
+	leadEnv1, err := m.AppendEnvironmentChangeWithSource(ctx, "env-init", "/srv/init", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leadEnv2, err := m.AppendEnvironmentChangeWithSource(ctx, "env-init-2", "/srv/init2", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: mid-turn agent-triggered switch BEFORE the assistant final answer
+	// stays inside the active turn's process fold.
+	u1, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "first turn", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callBlock, err := llm.NewToolCallBlock("tc-env-use", "pi-go", []byte(`{"args":["env","use","env-b","/srv/b"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1Tool, err := newAssistantToolUseMessage([]llm.AssistantBlock{callBlock}, llm.Usage{}, clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendLLMMessage(ctx, a1Tool); err != nil {
+		t.Fatal(err)
+	}
+	resBlock, err := llm.NewTextBlock("Switched active environment to env-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1Res, err := llm.NewToolResultMessage("tc-env-use", "pi-go", []llm.TextBlock{resBlock}, false, clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AppendLLMMessage(ctx, t1Res); err != nil {
+		t.Fatal(err)
+	}
+	midTurnEnv, err := m.AppendEnvironmentChangeWithSource(ctx, "env-b", "/srv/b", env.PathStylePOSIX, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1Final, err := m.AppendLLMMessage(ctx, managerAssistant(t, "first answer", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 10 minutes of idle time AFTER Turn 1 completed, followed by
+	// two user-triggered idle environment switches. Neither may merge into
+	// Turn 1, bury inside Turn 1's process fold, or inflate Turn 1's LastActivity.
+	advance(10 * time.Minute)
+	idleEnv1, err := m.AppendEnvironmentChangeWithSource(ctx, "env-c", "/srv/c", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idleEnv2, err := m.AppendEnvironmentChangeWithSource(ctx, "env-d", "/srv/d", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: ordinary completed turn after the idle switches.
+	u2, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "second turn", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := m.AppendLLMMessage(ctx, managerAssistant(t, "second answer", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	filePath, ok := m.SessionFile()
+	if !ok {
+		t.Fatal("missing session file")
+	}
+
+	liveRuns, err := m.ReadRuns(RunsQuery{Direction: PageNewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveRuns.Items) != 6 {
+		t.Fatalf("live runs len = %d, want 6 (2 leading env + turn 1 + 2 idle env + turn 2): %#v", len(liveRuns.Items), liveRuns.Items)
+	}
+
+	// Run 0 & Run 1: consecutive leading env switches remain distinct standalone runs.
+	for i, wantEnv := range []Entry{leadEnv1, leadEnv2} {
+		run := liveRuns.Items[i].Run
+		if run.ID != wantEnv.ID() || run.ProcessCount != 0 || run.Result != nil || run.LastEntryID != wantEnv.ID() || len(run.Anchors) != 0 {
+			t.Fatalf("leading run %d = %#v, want standalone run for %s", i, run, wantEnv.ID())
+		}
+		if liveRuns.Items[i].Header == nil || liveRuns.Items[i].Header.ID() != wantEnv.ID() {
+			t.Fatalf("leading run %d header = %#v, want %s", i, liveRuns.Items[i].Header, wantEnv.ID())
+		}
+	}
+
+	// Run 2 (Turn 1): mid-turn agent switch stays in process count (a1Tool + t1Res + midTurnEnv = 3),
+	// and LastEntryID / LastActivity remain anchored on a1Final (NOT inflated by idleEnv1).
+	turn1 := liveRuns.Items[2].Run
+	if turn1.ID != u1.ID() || turn1.Result == nil || turn1.Result.ID != a1Final.ID() {
+		t.Fatalf("turn 1 = %#v, want header=%s result=%s", turn1, u1.ID(), a1Final.ID())
+	}
+	if turn1.ProcessCount != 3 {
+		t.Fatalf("turn 1 ProcessCount = %d, want 3 (tool call + tool result + mid-turn env switch)", turn1.ProcessCount)
+	}
+	if turn1.LastEntryID != a1Final.ID() {
+		t.Fatalf("turn 1 LastEntryID = %q, want %q (idle env switch leaked into turn 1)", turn1.LastEntryID, a1Final.ID())
+	}
+	if !turn1.LastActivity.Equal(a1Final.Timestamp()) {
+		t.Fatalf("turn 1 LastActivity = %v, want %v (idle gap inflated turn duration)", turn1.LastActivity, a1Final.Timestamp())
+	}
+
+	// Run 3 & Run 4: post-result idle env switches each start their own standalone run.
+	for idx, wantEnv := range []struct {
+		pos   int
+		entry Entry
+	}{{3, idleEnv1}, {4, idleEnv2}} {
+		run := liveRuns.Items[wantEnv.pos].Run
+		if run.ID != wantEnv.entry.ID() || run.ProcessCount != 0 || run.Result != nil || run.LastEntryID != wantEnv.entry.ID() || !run.LastActivity.Equal(wantEnv.entry.Timestamp()) || len(run.Anchors) != 0 {
+			t.Fatalf("idle env run[%d] (pos %d) = %#v, want standalone run for %s", idx, wantEnv.pos, run, wantEnv.entry.ID())
+		}
+		if liveRuns.Items[wantEnv.pos].Header == nil || liveRuns.Items[wantEnv.pos].Header.ID() != wantEnv.entry.ID() {
+			t.Fatalf("idle env run[%d] header missing: %#v", idx, liveRuns.Items[wantEnv.pos].Header)
+		}
+	}
+
+	// Run 5 (Turn 2): normal completed turn.
+	turn2 := liveRuns.Items[5].Run
+	if turn2.ID != u2.ID() || turn2.Result == nil || turn2.Result.ID != a2.ID() || turn2.ProcessCount != 0 || turn2.LastEntryID != a2.ID() {
+		t.Fatalf("turn 2 = %#v, want header=%s result=%s process=0", turn2, u2.ID(), a2.ID())
+	}
+
+	// Verify ReadHistory scoped by RunID keeps midTurnEnv inside Turn 1 and idleEnv1 isolated.
+	turn1History, err := m.ReadHistory(HistoryQuery{RunID: u1.ID(), Direction: PageNewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn1IDs := pageEntryIDs(turn1History.Items)
+	foundMid, foundIdle := false, false
+	for _, id := range turn1IDs {
+		if id == midTurnEnv.ID() {
+			foundMid = true
+		}
+		if id == idleEnv1.ID() {
+			foundIdle = true
+		}
+	}
+	if !foundMid || foundIdle {
+		t.Fatalf("turn 1 ReadHistory IDs = %v, want midTurnEnv(%s)=true idleEnv1(%s)=false", turn1IDs, midTurnEnv.ID(), idleEnv1.ID())
+	}
+	idleHistory, err := m.ReadHistory(HistoryQuery{RunID: idleEnv1.ID(), Direction: PageNewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pageEntryIDs(idleHistory.Items); len(got) != 1 || got[0] != idleEnv1.ID() {
+		t.Fatalf("idleEnv1 ReadHistory IDs = %v, want [%s]", got, idleEnv1.ID())
+	}
+
+	// Verify incremental tail ReadRuns after a1Final delivers idleEnv1, idleEnv2, and u2 without re-sending Turn 1.
+	tailAfterTurn1, err := m.ReadRuns(RunsQuery{AfterID: a1Final.ID(), Direction: PageNewer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tailAfterTurn1.Connected || len(tailAfterTurn1.Items) != 3 ||
+		tailAfterTurn1.Items[0].Run.ID != idleEnv1.ID() ||
+		tailAfterTurn1.Items[1].Run.ID != idleEnv2.ID() ||
+		tailAfterTurn1.Items[2].Run.ID != u2.ID() {
+		t.Fatalf("ReadRuns(AfterID: a1Final) = %#v", tailAfterTurn1.Items)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenReadIndex(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify ReadIndex marks all EnvironmentChange entries visible & envChange in readRecord.
+	envIDs := map[string]bool{
+		leadEnv1.ID():   true,
+		leadEnv2.ID():   true,
+		midTurnEnv.ID(): true,
+		idleEnv1.ID():   true,
+		idleEnv2.ID():   true,
+	}
+	visibleEnvChanges := 0
+	for _, entry := range index.manager.store.entries {
+		if envIDs[entry.ID()] {
+			if entry.readRecord == nil || !entry.readRecord.visible || !entry.readRecord.envChange {
+				t.Fatalf("ReadIndex readRecord for EnvironmentChange %s = %+v, want visible=true envChange=true", entry.ID(), entry.readRecord)
+			}
+			visibleEnvChanges++
+		}
+	}
+	if visibleEnvChanges != len(envIDs) {
+		t.Fatalf("checked %d visible env changes, want %d", visibleEnvChanges, len(envIDs))
+	}
+
+	// Verify ReadIndex ReadRuns matches full unprojected session reads identically.
+	full, err := openReadIndex(filePath, index.Identity(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []RunsQuery{
+		{},
+		{Direction: PageNewer},
+		{MetadataOnly: true},
+		{AroundID: midTurnEnv.ID(), Limit: 1},
+		{AroundID: idleEnv1.ID(), Limit: 1},
+		{AfterID: a1Final.ID(), Direction: PageNewer},
+	} {
+		got, gErr := index.ReadRuns(q)
+		want, wErr := full.manager.ReadRuns(q)
+		if gErr != nil || wErr != nil {
+			t.Fatalf("ReadRuns(%+v) errs = %v / %v", q, gErr, wErr)
+		}
+		if len(got.Items) != len(want.Items) || got.Total != want.Total {
+			t.Fatalf("ReadRuns(%+v) mismatch: got %+v, want %+v", q, got, want)
+		}
+		for i := range got.Items {
+			gRun, wRun := got.Items[i].Run, want.Items[i].Run
+			if gRun.ID != wRun.ID ||
+				gRun.ProcessCount != wRun.ProcessCount ||
+				gRun.LastEntryID != wRun.LastEntryID ||
+				!gRun.LastActivity.Equal(wRun.LastActivity) ||
+				(gRun.Result == nil) != (wRun.Result == nil) ||
+				(gRun.Result != nil && gRun.Result.ID != wRun.Result.ID) {
+				t.Fatalf("ReadRuns(%+v) item[%d] mismatch:\n got=%+v\nwant=%+v", q, i, gRun, wRun)
+			}
+		}
+	}
+}
+
+func TestHistoryViewEnvironmentContextAndDialogueTransitions(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	t0 := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	step := 0
+	clock := func() time.Time {
+		step++
+		return t0.Add(time.Duration(step) * time.Second)
+	}
+
+	m, err := CreateSessionManagerWithOptions("/srv/a", dir, ManagerOptions{
+		NewSession:    NewSessionOptions{ID: "hist-multi-env"},
+		EnvironmentID: "ssh-a",
+		PathStyle:     env.PathStylePOSIX,
+		Now:           clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	u1, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "work on a", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, err := m.AppendLLMMessage(ctx, managerAssistant(t, "done on a", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw1, err := m.AppendEnvironmentChangeWithSource(ctx, "ssh-b", "/srv/b", env.PathStylePOSIX, "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1, err := m.CommitContextHandoff(ctx, "req-1", "continue on b", 50000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "work on b", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := m.AppendLLMMessage(ctx, managerAssistant(t, "done on b", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw2, err := m.AppendEnvironmentChangeWithSource(ctx, "win-c", `C:\Work\C`, env.PathStyleWindows, "agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := m.AppendCompaction(ctx, "summary on c", u2.ID(), 70000, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u3, err := m.AppendLLMMessage(ctx, mustUserMessage(t, "work on c", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a3, err := m.AppendLLMMessage(ctx, managerAssistant(t, "done on c", clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = u1
+	_ = a2
+	_ = u3
+	_ = a3
+
+	verifyView := func(label string, read func(HistoryViewQuery) (HistoryView, error)) {
+		t.Helper()
+		view, err := read(HistoryViewQuery{})
+		if err != nil {
+			t.Fatalf("%s dialogue err: %v", label, err)
+		}
+		if view.EnvironmentID != "ssh-a" || view.ActiveEnvironmentID != "win-c" || view.ActiveCWD != `C:\Work\C` {
+			t.Fatalf("%s top-level env = (%q, %q, %q)", label, view.EnvironmentID, view.ActiveEnvironmentID, view.ActiveCWD)
+		}
+		if len(view.Windows) != 3 {
+			t.Fatalf("%s windows len = %d, want 3: %#v", label, len(view.Windows), view.Windows)
+		}
+		if view.Windows[0].ID != InitialContextWindow || view.Windows[0].EnvironmentID != "ssh-a" || view.Windows[0].CWD != "/srv/a" {
+			t.Fatalf("%s window[0] = %#v", label, view.Windows[0])
+		}
+		if view.Windows[1].ID != h1.ID() || view.Windows[1].EnvironmentID != "ssh-b" || view.Windows[1].CWD != "/srv/b" {
+			t.Fatalf("%s window[1] = %#v", label, view.Windows[1])
+		}
+		if view.Windows[2].ID != c1.ID() || view.Windows[2].EnvironmentID != "win-c" || view.Windows[2].CWD != `C:\Work\C` {
+			t.Fatalf("%s window[2] = %#v", label, view.Windows[2])
+		}
+
+		// Dialogue records: u1, a1, sw1, u2, a2, sw2, u3, a3 (8 records).
+		if len(view.Records) != 8 {
+			t.Fatalf("%s dialogue records len = %d, want 8: %#v", label, len(view.Records), view.Records)
+		}
+		recSw1 := view.Records[2]
+		if recSw1.EntryID != sw1.ID() || recSw1.Type != "environment_change" || len(recSw1.Blocks) != 1 ||
+			recSw1.Blocks[0].Index != 0 || recSw1.Blocks[0].Type != "text" ||
+			recSw1.Blocks[0].Text != "Switched active environment to ssh-b (cwd: /srv/b)" {
+			t.Fatalf("%s sw1 record = %#v", label, recSw1)
+		}
+		recSw2 := view.Records[5]
+		if recSw2.EntryID != sw2.ID() || recSw2.Type != "environment_change" || len(recSw2.Blocks) != 1 ||
+			recSw2.Blocks[0].Text != `Switched active environment to win-c (cwd: C:\Work\C)` {
+			t.Fatalf("%s sw2 record = %#v", label, recSw2)
+		}
+
+		// Search matches environment switch record in dialogue view.
+		found, err := read(HistoryViewQuery{Search: "win-c"})
+		if err != nil || len(found.Records) != 1 || found.Records[0].EntryID != sw2.ID() || len(found.Records[0].Matches) != 1 {
+			t.Fatalf("%s search win-c = (%#v, %v)", label, found, err)
+		}
+
+		// Windows-only view still includes active environment and per-window environments.
+		winOnly, err := read(HistoryViewQuery{View: "windows"})
+		if err != nil || winOnly.ActiveEnvironmentID != "win-c" || len(winOnly.Records) != 0 || len(winOnly.Windows) != 3 {
+			t.Fatalf("%s windows view = (%#v, %v)", label, winOnly, err)
+		}
+
+		// Earlier LeafID before any switch resolves to initial environment.
+		earlyLeaf := a1.ID()
+		early, err := read(HistoryViewQuery{LeafID: &earlyLeaf})
+		if err != nil || early.EnvironmentID != "ssh-a" || early.ActiveEnvironmentID != "ssh-a" || early.ActiveCWD != "/srv/a" || len(early.Records) != 2 {
+			t.Fatalf("%s early leaf view = (%#v, %v)", label, early, err)
+		}
+
+		// Raw view preserves original custom entry type & raw bytes.
+		rawView, err := read(HistoryViewQuery{View: "raw", EntryIDs: []string{sw1.ID()}})
+		if err != nil || len(rawView.Records) != 1 || rawView.Records[0].Type != "custom" || !strings.Contains(string(rawView.Records[0].Raw), EnvironmentChangeType) {
+			t.Fatalf("%s raw sw1 = (%#v, %v)", label, rawView, err)
+		}
+	}
+
+	verifyView("live", m.ReadHistoryView)
+
+	filePath, ok := m.SessionFile()
+	if !ok {
+		t.Fatal("missing session file")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err := OpenReadIndex(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyView("readIndex", index.ReadHistoryView)
+
+	// Single-env session without EnvironmentChange entries keeps dialogue records unchanged.
+	singleDir := t.TempDir()
+	single, err := InMemorySessionManager(singleDir, NewSessionOptions{ID: "single-env"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+	if _, err := single.AppendLLMMessage(ctx, mustUserMessage(t, "solo q", clock())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := single.AppendLLMMessage(ctx, managerAssistant(t, "solo a", clock())); err != nil {
+		t.Fatal(err)
+	}
+	singleView, err := single.ReadHistoryView(HistoryViewQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if singleView.EnvironmentID != env.LocalID || singleView.ActiveEnvironmentID != env.LocalID || singleView.ActiveCWD != singleDir {
+		t.Fatalf("single env view = (%q, %q, %q)", singleView.EnvironmentID, singleView.ActiveEnvironmentID, singleView.ActiveCWD)
+	}
+	if len(singleView.Records) != 2 || singleView.Records[0].Type != "message" || singleView.Records[1].Type != "message" {
+		t.Fatalf("single env dialogue records altered: %#v", singleView.Records)
 	}
 }

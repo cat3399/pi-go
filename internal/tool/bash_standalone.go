@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 // StandaloneBashResult is the user-initiated shell result used by
@@ -40,12 +42,19 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 	if cause := context.Cause(ctx); cause != nil {
 		return StandaloneBashResult{Cancelled: true}, nil
 	}
-	workingDir, environment, err := b.resolveExecutionContext(BashExecutionContext{})
+	driver, err := b.resolveDriver(ctx)
+	if err != nil {
+		if context.Cause(ctx) != nil || isInterruption(err) || errors.Is(err, env.ErrInterrupted) {
+			return StandaloneBashResult{Cancelled: true}, nil
+		}
+		return StandaloneBashResult{}, err
+	}
+	resolved, err := b.resolveExecutionForDriver(driver, BashExecutionContext{})
 	if err != nil {
 		return StandaloneBashResult{}, err
 	}
-	if !isRemoteEnv(b.env) {
-		if err := validateWorkingDirectory(workingDir); err != nil {
+	if !resolved.remote {
+		if err := validateWorkingDirectory(resolved.workingDir); err != nil {
 			return StandaloneBashResult{}, err
 		}
 	}
@@ -58,15 +67,29 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 	state := &standaloneBashOutputState{
 		accepting: true, accumulator: accumulator, artifactThreshold: b.maxBytes, cancel: cancelRun, onChunk: onChunk,
 	}
-	runReq := newRunRequest(input.Command(), workingDir, environment)
 	var (
 		status ExitStatus
 		runErr error
 	)
-	if er, ok := b.runner.(*EnvRunner); ok && b.runnerOwnsPrefix {
-		status, runErr = er.runWithoutPrefix(runContext, runReq, state.append)
+	if b.runner != nil {
+		runReq := newRunRequest(input.Command(), resolved.workingDir, resolved.mergedEnv)
+		if er, ok := b.runner.(*EnvRunner); ok {
+			status, runErr = er.runWithoutPrefix(runContext, runReq, state.append)
+		} else {
+			status, runErr = b.runner.Run(runContext, runReq, state.append)
+		}
 	} else {
-		status, runErr = b.runner.Run(runContext, runReq, state.append)
+		execReq := env.ExecRequest{
+			Command:        input.Command(),
+			WorkingDir:     resolved.workingDir,
+			ShellPath:      resolved.shellPath,
+			CommandPrefix:  "",
+			InheritHostEnv: false,
+			BaseEnv:        resolved.baseEnv,
+			UnsetEnv:       strippedSessionEnvKeys(),
+			EnvOverlay:     resolved.envOverlay,
+		}
+		status, runErr = execOnEnvDriver(runContext, driver, execReq, state.append)
 	}
 	snapshot, outputErr := state.settle()
 	cancelRun(context.Canceled)

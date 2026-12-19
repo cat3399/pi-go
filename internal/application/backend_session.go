@@ -523,7 +523,7 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 		_ = history.manager.Close()
 		return err
 	}
-	appendExtra, err := resource.LoadAppendSystemPrompt(ctx, processCWD, x.service.paths.AgentDir)
+	appendExtra, err := x.service.loadExternalAppendSystemPrompt(ctx, b.Info.EnvironmentID, b.Info.CWD, processCWD)
 	if err != nil {
 		_ = history.manager.Close()
 		return err
@@ -548,6 +548,7 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 		DocsPath:           docs.DocsPath,
 		AppendSystemPrompt: appendExtra,
 		HasLiveEndpoint:    control != nil,
+		IsRemoteWorkspace:  isRemote,
 	})
 	if isRemote {
 		appendPrompt = appendACPRemoteWorkspacePrompt(appendPrompt, b.Info.EnvironmentID, b.Info.CWD, processCWD, x.service.envs)
@@ -974,10 +975,15 @@ func (x *externalSession) stateLocked() State {
 		followUp = append(followUp, item.message)
 	}
 	envID := env.NormalizeID(b.Info.EnvironmentID)
+	var envs *env.Manager
+	if x.service != nil {
+		envs = x.service.envs
+	}
 	state := State{
 		SessionID: x.id, EnvironmentID: envID, CWD: b.Info.CWD,
 		ActiveEnvironmentID: envID, ActiveCWD: b.Info.CWD,
-		Backend: backend, Phase: agent.PhaseIdle,
+		ActiveEnvOffline: isActiveEnvOffline(envs, envID, false),
+		Backend:          backend, Phase: agent.PhaseIdle,
 		ThinkingLevel: provider.ThinkingLevel(thought.Current()), MessageCount: v.history.manager.Summary().MessageCount,
 		PendingMessageCount: len(steering) + len(followUp), QueuedMessages: agent.QueueState{Steering: steering, FollowUp: followUp}, ContextUsage: v.usage,
 	}
@@ -2322,9 +2328,74 @@ func appendACPRemoteWorkspacePrompt(base, envID, remoteCWD, scratchDir string, e
 	fmt.Fprintf(&out, "- To inspect and modify files or run commands on %q (or any other configured environment), use `\"$PI_EXECUTABLE\" env ...` in your shell:\n", envID)
 	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env list` — list configured execution environments and status\n")
 	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env info %s` — inspect environment metadata and capabilities\n", envID)
-	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env exec %s --cwd %s -- <command>` — execute commands in the remote workspace\n", envID, remoteCWD)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env test %s` — test connectivity and refresh platform metadata\n", envID)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env exec %s --cwd %s -- <command>` — execute commands in the remote workspace\n", envID, shellSingleQuote(remoteCWD))
 	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env read|write|edit|ls|grep|find %s ...` — inspect, search, and edit remote files\n", envID)
 	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>` — copy files or directories across environments (use `local:...` for the Core host)\n")
 	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env --help` (and `\"$PI_EXECUTABLE\" env <subcommand> --help`) — view full options before invoking unfamiliar subcommands.")
 	return out.String()
 }
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func (s *Service) loadExternalAppendSystemPrompt(ctx context.Context, envID, remoteCWD, processCWD string) (string, error) {
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		return resource.LoadAppendSystemPrompt(ctx, processCWD, s.paths.AgentDir)
+	}
+	trustStore, trustErr := resource.NewTrustStore(s.paths.AgentDir)
+	if trustErr != nil {
+		trustStore = nil
+	}
+	if driver, err := s.acquireEnvDriver(ctx, normID); err == nil && driver != nil {
+		extra, loadErr := resource.LoadAppendSystemPromptForEnv(ctx, driver, normID, remoteCWD, s.paths.AgentDir, trustStore)
+		if loadErr == nil {
+			return extra, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	} else if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	// Remote environment is temporarily unreachable: degrade gracefully by
+	// reading only Core-global AgentDir/APPEND_SYSTEM.md (never the empty
+	// Core scratch directory).
+	fallbackDriver := offlineAppendSystemDriver{
+		id:    normID,
+		style: s.envPathStyleNoIO(normID, remoteCWD),
+	}
+	extra, err := resource.LoadAppendSystemPromptForEnv(ctx, fallbackDriver, normID, remoteCWD, s.paths.AgentDir, trustStore)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", nil
+	}
+	return extra, nil
+}
+
+type offlineAppendSystemDriver struct {
+	id    string
+	style env.PathStyle
+}
+
+func (d offlineAppendSystemDriver) ID() string               { return d.id }
+func (d offlineAppendSystemDriver) Kind() env.DriverKind     { return env.DriverWorker }
+func (d offlineAppendSystemDriver) PathStyle() env.PathStyle { return d.style }
+func (d offlineAppendSystemDriver) SnapshotInfo() env.Info {
+	return env.Info{ID: d.id, Driver: env.DriverWorker, PathStyle: d.style, Status: env.StatusOffline}
+}
+func (d offlineAppendSystemDriver) Exec(context.Context, env.ExecRequest, env.OutputSink) (env.ExitStatus, error) {
+	return env.ExitStatus{}, env.ErrOffline
+}
+func (d offlineAppendSystemDriver) OpenPTY(context.Context, env.PTYOptions) (env.PTYSession, error) {
+	return nil, env.ErrOffline
+}
+func (d offlineAppendSystemDriver) FileIO() env.FileIO { return nil }
+func (d offlineAppendSystemDriver) Ping(context.Context) (env.Info, error) {
+	return d.SnapshotInfo(), env.ErrOffline
+}
+func (d offlineAppendSystemDriver) Close() error { return nil }

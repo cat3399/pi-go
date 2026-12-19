@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -18,24 +19,18 @@ func handleProjectTrust(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var (
-			status application.ProjectTrustStatus
-		)
+		cwd := strings.TrimSpace(request.URL.Query().Get("cwd"))
 		if envID == env.LocalID {
-			cwd, normErr := normalizeUserCWD(request.URL.Query().Get("cwd"))
-			if normErr != nil {
-				writeAPIError(writer, http.StatusBadRequest, normErr)
+			cwd, err = normalizeUserCWD(cwd)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
 				return
 			}
-			status, err = api.ProjectTrust(request.Context(), cwd)
-		} else {
-			cwd := strings.TrimSpace(request.URL.Query().Get("cwd"))
-			if cwd == "" {
-				writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
-				return
-			}
-			status, err = api.ProjectTrustInEnv(request.Context(), envID, cwd)
+		} else if cwd == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
 		}
+		status, err := api.ProjectTrust(request.Context(), envID, cwd)
 		if err != nil {
 			if writeEnvironmentErrorIfMatched(writer, err) {
 				return
@@ -71,22 +66,18 @@ func handleTrustProject(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		var status application.ProjectTrustStatus
+		cwd := strings.TrimSpace(input.CWD)
 		if envID == env.LocalID {
-			cwd, normErr := normalizeUserCWD(input.CWD)
-			if normErr != nil {
-				writeAPIError(writer, http.StatusBadRequest, normErr)
+			cwd, err = normalizeUserCWD(cwd)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
 				return
 			}
-			status, err = api.TrustProject(request.Context(), cwd)
-		} else {
-			cwd := strings.TrimSpace(input.CWD)
-			if cwd == "" {
-				writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
-				return
-			}
-			status, err = api.TrustProjectInEnv(request.Context(), envID, cwd)
+		} else if cwd == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
 		}
+		status, err := api.TrustProject(request.Context(), envID, cwd)
 		if err != nil {
 			if errors.Is(err, application.ErrProjectTrustNotRequired) || errors.Is(err, application.ErrProjectBusy) {
 				writeAPIError(writer, http.StatusConflict, err)
@@ -110,13 +101,27 @@ func writeProjectTrust(writer http.ResponseWriter, status application.ProjectTru
 
 func handleSkills(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		cwd, err := normalizeUserCWD(request.URL.Query().Get("cwd"))
+		envID, err := resolveEnvID(queryEnvID(request))
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		snapshot, err := api.ListSkills(request.Context(), cwd)
+		cwd := strings.TrimSpace(request.URL.Query().Get("cwd"))
+		if envID == env.LocalID {
+			cwd, err = normalizeUserCWD(cwd)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
+				return
+			}
+		} else if cwd == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
+		}
+		snapshot, err := api.ListSkills(request.Context(), envID, cwd)
 		if err != nil {
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
 			writeAPIError(writer, http.StatusInternalServerError, err)
 			return
 		}
@@ -146,17 +151,33 @@ func handleSkillToggle(api application.API) http.HandlerFunc {
 			CWD                    string `json:"cwd"`
 			FilePath               string `json:"filePath"`
 			DisableModelInvocation *bool  `json:"disableModelInvocation"`
+			EnvironmentID          string `json:"environmentId"`
 		}
 		if json.Unmarshal(body, &input) != nil || strings.TrimSpace(input.CWD) == "" || strings.TrimSpace(input.FilePath) == "" || input.DisableModelInvocation == nil {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd, filePath, and disableModelInvocation are required"))
 			return
 		}
-		cwd, err := normalizeUserCWD(input.CWD)
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		if err := api.SetSkillModelInvocation(request.Context(), cwd, input.FilePath, *input.DisableModelInvocation); err != nil {
+		cwd := strings.TrimSpace(input.CWD)
+		if envID == env.LocalID {
+			cwd, err = normalizeUserCWD(cwd)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
+				return
+			}
+		}
+		if err := api.SetSkillModelInvocation(request.Context(), envID, cwd, input.FilePath, *input.DisableModelInvocation); err != nil {
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
 			switch {
 			case errors.Is(err, os.ErrPermission):
 				writeAPIError(writer, http.StatusForbidden, errors.New("access denied"))
@@ -199,6 +220,23 @@ func handleSkillSearch(api application.API) http.HandlerFunc {
 	}
 }
 
+func validateLocalOnlySkillEnv(writer http.ResponseWriter, request *http.Request, bodyEnvID, operation string) bool {
+	rawEnv := strings.TrimSpace(bodyEnvID)
+	if rawEnv == "" {
+		rawEnv = queryEnvID(request)
+	}
+	envID, err := resolveEnvID(rawEnv)
+	if err != nil {
+		writeAPIError(writer, http.StatusBadRequest, err)
+		return false
+	}
+	if envID != env.LocalID {
+		writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("%s operates on the Core host (%s) environment only", operation, env.LocalID))
+		return false
+	}
+	return true
+}
+
 func handleSkillInstall(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		body, err := readRequestBody(writer, request)
@@ -207,11 +245,19 @@ func handleSkillInstall(api application.API) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			Package string                        `json:"package"`
-			Scope   application.SkillInstallScope `json:"scope"`
-			CWD     string                        `json:"cwd"`
+			Package       string                        `json:"package"`
+			Scope         application.SkillInstallScope `json:"scope"`
+			CWD           string                        `json:"cwd"`
+			EnvironmentID string                        `json:"environmentId,omitempty"`
 		}
-		if json.Unmarshal(body, &input) != nil || strings.TrimSpace(input.Package) == "" {
+		if json.Unmarshal(body, &input) != nil {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("package is required"))
+			return
+		}
+		if !validateLocalOnlySkillEnv(writer, request, input.EnvironmentID, "skill install") {
+			return
+		}
+		if strings.TrimSpace(input.Package) == "" {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("package is required"))
 			return
 		}
@@ -239,7 +285,7 @@ func handleSkillInstall(api application.API) http.HandlerFunc {
 
 func handleSkillCheck(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		input, ok := readSkillUpdateRequest(writer, request)
+		input, ok := readSkillUpdateRequest(writer, request, "skill check")
 		if !ok {
 			return
 		}
@@ -262,7 +308,7 @@ func handleSkillCheck(api application.API) http.HandlerFunc {
 
 func handleSkillUpdate(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		input, ok := readSkillUpdateRequest(writer, request)
+		input, ok := readSkillUpdateRequest(writer, request, "skill update")
 		if !ok {
 			return
 		}
@@ -279,18 +325,26 @@ func handleSkillUpdate(api application.API) http.HandlerFunc {
 	}
 }
 
-func readSkillUpdateRequest(writer http.ResponseWriter, request *http.Request) (application.SkillUpdateRequest, bool) {
+func readSkillUpdateRequest(writer http.ResponseWriter, request *http.Request, operation string) (application.SkillUpdateRequest, bool) {
 	body, err := readRequestBody(writer, request)
 	if err != nil {
 		writeRequestBodyError(writer, err)
 		return application.SkillUpdateRequest{}, false
 	}
 	var input struct {
-		CWD     string                        `json:"cwd"`
-		Package string                        `json:"package"`
-		Scope   application.SkillInstallScope `json:"scope"`
+		CWD           string                        `json:"cwd"`
+		Package       string                        `json:"package"`
+		Scope         application.SkillInstallScope `json:"scope"`
+		EnvironmentID string                        `json:"environmentId,omitempty"`
 	}
-	if json.Unmarshal(body, &input) != nil || strings.TrimSpace(input.CWD) == "" {
+	if json.Unmarshal(body, &input) != nil {
+		writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+		return application.SkillUpdateRequest{}, false
+	}
+	if !validateLocalOnlySkillEnv(writer, request, input.EnvironmentID, operation) {
+		return application.SkillUpdateRequest{}, false
+	}
+	if strings.TrimSpace(input.CWD) == "" {
 		writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
 		return application.SkillUpdateRequest{}, false
 	}

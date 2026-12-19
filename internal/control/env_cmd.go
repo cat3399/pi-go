@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -14,24 +15,27 @@ import (
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
-const envHelp = `Usage: pi-go env <command> [args...]
-
-Commands:
-  list [--json]                                         List configured environments (no network I/O)
-  info <id> [--json]                                    Show metadata for one environment
-  use <id> [cwd] [--json]                               Switch the session's active environment and cwd
-  exec <id> [--cwd <dir>] [--] <cmd...>                 Run a stateless one-shot command in an environment
-  read <id> <path> [--offset N] [--limit N]             Read a file in an environment
-  write <id> <path> [--content TEXT]                    Write a file in an environment (or read stdin)
-  edit <id> <path> --old TEXT --new TEXT                Replace exact text in a file in an environment
-  ls <id> [path] [--limit N]                            List directory entries in an environment
-  grep <id> <pattern> [path] [--glob G] [-i] [--literal] [--limit N]
-                                                        Search file contents in an environment
-  find <id> <pattern> [path] [--limit N]                Find files by glob pattern in an environment
-  cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>              Copy a file or directory across environments
-
-Run any subcommand with --help for details.
-`
+func formatEnvHelp(disableSwitch bool) string {
+	var out strings.Builder
+	out.WriteString("Usage: pi-go env <command> [args...]\n\nCommands:\n")
+	out.WriteString("  list [--json]                                         List configured environments (no network I/O)\n")
+	out.WriteString("  info <id> [--json]                                    Show metadata for one environment\n")
+	out.WriteString("  test <id> [--json]                                    Probe connectivity to an environment\n")
+	if !disableSwitch {
+		out.WriteString("  use <id> [cwd] [--json]                               Switch the session's active environment and cwd\n")
+	}
+	out.WriteString("  exec <id> [--cwd <dir>] [--] <cmd...>                 Run a stateless one-shot command in an environment\n")
+	out.WriteString("  read <id> <path> [--offset N] [--limit N]             Read a file in an environment\n")
+	out.WriteString("  write <id> <path> [--content TEXT]                    Write a file in an environment (or read stdin)\n")
+	out.WriteString("  edit <id> <path> --old TEXT --new TEXT                Replace exact text in a file in an environment\n")
+	out.WriteString("  ls <id> [path] [--limit N]                            List directory entries in an environment\n")
+	out.WriteString("  grep <id> <pattern> [path] [--glob G] [-i] [--literal] [--limit N]\n")
+	out.WriteString("                                                        Search file contents in an environment\n")
+	out.WriteString("  find <id> <pattern> [path] [--limit N]                Find files by glob pattern in an environment\n")
+	out.WriteString("  cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>              Copy a file or directory across environments\n\n")
+	out.WriteString("Run any subcommand with --help for details.\n")
+	return out.String()
+}
 
 const envUseHelp = `Usage: pi-go env use <id> [cwd] [--cwd <dir>] [--json]
 
@@ -48,9 +52,22 @@ the session's active environment. Core host environment variables are never
 forwarded to non-local environments.
 `
 
-func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, report func(string)) (string, error) {
+var strippedSessionEnvKeys = []string{
+	"PI_ENVIRONMENT_ID",
+	"PI_EXECUTABLE",
+	"PI_MODEL",
+	"PI_PROVIDER",
+	"PI_REASONING_LEVEL",
+	"PI_SESSION_AGENT_DIR",
+	"PI_SESSION_ENDPOINT",
+	"PI_SESSION_FILE",
+	"PI_SESSION_ID",
+	"PI_SESSION_TOKEN",
+}
+
+func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, report func(string), allowSpillWithReport bool) (string, error) {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		return envHelp, nil
+		return formatEnvHelp(deps.DisableEnvSwitch), nil
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -59,10 +76,12 @@ func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, rep
 		return executeEnvList(deps, rest)
 	case "info":
 		return executeEnvInfo(deps, rest)
+	case "test":
+		return executeEnvTest(ctx, deps, rest)
 	case "use":
 		return executeEnvUse(ctx, deps, rest)
 	case "exec":
-		return executeEnvExec(ctx, deps, rest, report)
+		return executeEnvExec(ctx, deps, rest, report, allowSpillWithReport)
 	case "read":
 		return executeEnvRead(ctx, deps, rest)
 	case "write":
@@ -78,7 +97,7 @@ func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, rep
 	case "cp":
 		return executeEnvCopy(ctx, deps, rest)
 	default:
-		return "", fmt.Errorf("unknown env command %q (run `pi env --help`)", sub)
+		return "", fmt.Errorf("unknown env command %q (run `pi-go env --help`)", sub)
 	}
 }
 
@@ -110,8 +129,10 @@ func executeEnvList(deps Deps, args []string) (string, error) {
 		return formatJSON(infos)
 	}
 	activeID := ""
-	if deps.Session != nil {
-		activeID, _ = deps.Session.ActiveEnvironment()
+	if deps.Session != nil && !deps.DisableEnvSwitch {
+		if id, _ := deps.Session.ActiveEnvironment(); strings.TrimSpace(id) != "" {
+			activeID = env.NormalizeID(id)
+		}
 	}
 	if len(infos) == 0 {
 		return "(no environments configured)", nil
@@ -196,7 +217,71 @@ func executeEnvInfo(deps Deps, args []string) (string, error) {
 	return out.String(), nil
 }
 
+func executeEnvTest(ctx context.Context, deps Deps, args []string) (string, error) {
+	fs := newSilentFlagSet("env test")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := parseInterleavedFlags(fs, args); err != nil {
+		if isHelpErr(err) {
+			return "Usage: pi-go env test <id> [--json]\n", nil
+		}
+		return "", err
+	}
+	if fs.NArg() != 1 {
+		return "", fmt.Errorf("env test requires <id>")
+	}
+	id := strings.TrimSpace(fs.Arg(0))
+	if id == "" {
+		return "", fmt.Errorf("env test requires <id>")
+	}
+	var (
+		info env.Info
+		err  error
+	)
+	switch {
+	case deps.TestEnvironment != nil:
+		info, err = deps.TestEnvironment(ctx, id)
+	case deps.Envs != nil:
+		type envTester interface {
+			Test(ctx context.Context, id string) (env.Info, error)
+		}
+		if tester, ok := deps.Envs.(envTester); ok {
+			info, err = tester.Test(ctx, id)
+		} else {
+			drv, acqErr := deps.Envs.Acquire(ctx, id)
+			if acqErr != nil {
+				return "", acqErr
+			}
+			info, err = drv.Ping(ctx)
+		}
+	default:
+		return "", fmt.Errorf("environment manager is not available")
+	}
+	if err != nil {
+		return "", err
+	}
+	if *jsonOut {
+		return formatJSON(info)
+	}
+	return formatEnvTestResult(info), nil
+}
+
+func formatEnvTestResult(info env.Info) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "OK %s (driver=%s, status=%s", info.ID, info.Driver, info.Status)
+	if osArch := formatOSArch(info.OS, info.Arch); osArch != "-" {
+		fmt.Fprintf(&out, ", platform=%s", osArch)
+	}
+	if info.DefaultCWD != "" {
+		fmt.Fprintf(&out, ", defaultCwd=%s", info.DefaultCWD)
+	}
+	out.WriteByte(')')
+	return out.String()
+}
+
 func executeEnvUse(ctx context.Context, deps Deps, args []string) (string, error) {
+	if deps.DisableEnvSwitch {
+		return "", fmt.Errorf("this session does not support switching the active execution environment")
+	}
 	fs := newSilentFlagSet("env use")
 	cwdFlag := fs.String("cwd", "", "target working directory")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -248,7 +333,7 @@ func executeEnvUse(ctx context.Context, deps Deps, args []string) (string, error
 	}
 }
 
-func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(string)) (string, error) {
+func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(string), allowSpillWithReport bool) (string, error) {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		return envExecHelp, nil
 	}
@@ -318,12 +403,19 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 		}
 	}
 
-	command := buildExecCommand(cmdArgs, drv.PathStyle())
 	execReq := env.ExecRequest{
-		Command:       command,
-		WorkingDir:    resolvedCWD,
-		ShellPath:     info.Config.ShellPath,
-		CommandPrefix: info.Config.CommandPrefix,
+		WorkingDir: resolvedCWD,
+		UnsetEnv:   append([]string(nil), strippedSessionEnvKeys...),
+	}
+	// Multi-argument invocations run shell-free via ExecRequest.Args (preventing
+	// Windows cmd.exe quoting/injection bugs); reserve ExecRequest.Command for a
+	// single shell-command string.
+	if len(cmdArgs) == 1 {
+		execReq.Command = cmdArgs[0]
+		execReq.ShellPath = info.Config.ShellPath
+		execReq.CommandPrefix = info.Config.CommandPrefix
+	} else {
+		execReq.Args = append([]string(nil), cmdArgs...)
 	}
 	// CRITICAL SECURITY INVARIANT: Never pass Core os.Environ() to non-local
 	// environments. Non-local drivers merge only their own Config.Env.
@@ -335,12 +427,18 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 		execReq.EnvOverlay = nil
 	}
 
-	var (
-		mu        sync.Mutex
-		buf       bytes.Buffer
-		truncated bool
+	artifactDir := ""
+	if deps.Assets != nil {
+		artifactDir = strings.TrimSpace(deps.Assets.ArtifactDir())
+	}
+	enableSpill := artifactDir != "" && !deps.SkipExecSpill && (report == nil || allowSpillWithReport)
+	var mu sync.Mutex
+	capture := newEnvExecOutputBuffer(
+		tool.DefaultMaxOutputLines,
+		tool.DefaultMaxOutputBytes,
+		maxEnvExecSpillBytes,
+		enableSpill,
 	)
-	const maxCapturedBytes = tool.DefaultMaxOutputBytes
 	sink := func(chunk []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -348,19 +446,10 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 		if len(chunk) == 0 {
 			return nil
 		}
-		text := strings.ToValidUTF8(string(chunk), "\ufffd")
 		mu.Lock()
-		if buf.Len()+len(text) <= maxCapturedBytes {
-			buf.WriteString(text)
-		} else {
-			remaining := maxCapturedBytes - buf.Len()
-			if remaining > 0 {
-				buf.WriteString(truncateUTF8Bytes(text, remaining))
-			}
-			truncated = true
-		}
+		text := capture.append(chunk)
 		mu.Unlock()
-		if report != nil {
+		if report != nil && text != "" {
 			report(text)
 		}
 		return nil
@@ -368,12 +457,11 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 
 	status, execErr := drv.Exec(ctx, execReq, sink)
 	mu.Lock()
-	output := buf.String()
-	wasTruncated := truncated
+	trailing := capture.finish()
+	output := capture.finalize(artifactDir)
 	mu.Unlock()
-
-	if wasTruncated {
-		output += fmt.Sprintf("\n[output truncated to %d bytes]", maxCapturedBytes)
+	if report != nil && trailing != "" {
+		report(trailing)
 	}
 	if execErr != nil {
 		return output, execErr
@@ -718,50 +806,6 @@ func formatOSArch(osName, arch string) string {
 	}
 }
 
-func buildExecCommand(cmdArgs []string, style env.PathStyle) string {
-	if len(cmdArgs) == 1 {
-		return cmdArgs[0]
-	}
-	quoted := make([]string, len(cmdArgs))
-	for i, arg := range cmdArgs {
-		if style == env.PathStyleWindows {
-			quoted[i] = quoteWindowsArg(arg)
-		} else {
-			quoted[i] = quotePOSIXArg(arg)
-		}
-	}
-	return strings.Join(quoted, " ")
-}
-
-func quotePOSIXArg(arg string) string {
-	if arg == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(arg); i++ {
-		c := arg[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '+' || c == '-' || c == '@') {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return arg
-	}
-	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
-}
-
-func quoteWindowsArg(arg string) string {
-	if arg == "" {
-		return `""`
-	}
-	if !strings.ContainsAny(arg, " \t\n\v\"") {
-		return arg
-	}
-	return `"` + strings.ReplaceAll(arg, `"`, `\"`) + `"`
-}
-
 func toolResultToText(res tool.ToolResult) string {
 	if res.Text != "" {
 		return res.Text
@@ -790,4 +834,288 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 		end--
 	}
 	return s[:end]
+}
+
+func truncateUTF8TailBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+const maxEnvExecSpillBytes = 32 * 1024 * 1024 // 32 MiB hard disk spill cap
+
+type envExecOutputBuffer struct {
+	maxLines        int
+	maxBytes        int
+	maxRollingBytes int
+	maxSpillBytes   int
+	enableSpill     bool
+
+	pendingUTF8        []byte
+	tail               []byte
+	tailAtLineBoundary bool
+
+	spillBuf    bytes.Buffer
+	spillCapped bool
+
+	totalBytes     uint64
+	completedLines uint64
+	hasOpenLine    bool
+}
+
+func newEnvExecOutputBuffer(maxLines, maxBytes, maxSpillBytes int, enableSpill bool) *envExecOutputBuffer {
+	if maxLines <= 0 {
+		maxLines = tool.DefaultMaxOutputLines
+	}
+	if maxBytes <= 0 {
+		maxBytes = tool.DefaultMaxOutputBytes
+	}
+	if maxSpillBytes <= 0 {
+		maxSpillBytes = maxEnvExecSpillBytes
+	}
+	return &envExecOutputBuffer{
+		maxLines:           maxLines,
+		maxBytes:           maxBytes,
+		maxRollingBytes:    maxBytes * 2,
+		maxSpillBytes:      maxSpillBytes,
+		enableSpill:        enableSpill,
+		tailAtLineBoundary: true,
+	}
+}
+
+func (b *envExecOutputBuffer) append(chunk []byte) string {
+	if len(chunk) == 0 {
+		return ""
+	}
+	if b.enableSpill {
+		if b.spillBuf.Len() < b.maxSpillBytes {
+			remaining := b.maxSpillBytes - b.spillBuf.Len()
+			if len(chunk) <= remaining {
+				_, _ = b.spillBuf.Write(chunk)
+			} else {
+				_, _ = b.spillBuf.Write(chunk[:remaining])
+				b.spillCapped = true
+			}
+		} else {
+			b.spillCapped = true
+		}
+	}
+	decoded := b.decodeUTF8(chunk, false)
+	b.appendDecoded(decoded)
+	return decoded
+}
+
+func (b *envExecOutputBuffer) finish() string {
+	decoded := b.decodeUTF8(nil, true)
+	b.appendDecoded(decoded)
+	return decoded
+}
+
+func (b *envExecOutputBuffer) decodeUTF8(chunk []byte, final bool) string {
+	if len(b.pendingUTF8) == 0 && len(chunk) == 0 {
+		return ""
+	}
+	combined := chunk
+	if len(b.pendingUTF8) > 0 {
+		combined = make([]byte, 0, len(b.pendingUTF8)+len(chunk))
+		combined = append(combined, b.pendingUTF8...)
+		combined = append(combined, chunk...)
+		b.pendingUTF8 = nil
+	}
+	var out strings.Builder
+	out.Grow(len(combined))
+	for len(combined) > 0 {
+		if !utf8.FullRune(combined) {
+			if final {
+				for len(combined) > 0 {
+					r, w := utf8.DecodeRune(combined)
+					out.WriteRune(r)
+					combined = combined[w:]
+				}
+			} else {
+				b.pendingUTF8 = append([]byte(nil), combined...)
+			}
+			break
+		}
+		r, w := utf8.DecodeRune(combined)
+		out.WriteRune(r)
+		combined = combined[w:]
+	}
+	return out.String()
+}
+
+func (b *envExecOutputBuffer) appendDecoded(text string) {
+	if text == "" {
+		return
+	}
+	b.totalBytes += uint64(len(text))
+	b.tail = append(b.tail, text...)
+	if len(b.tail) > b.maxRollingBytes*2 {
+		b.trimTail()
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\n' {
+			b.completedLines++
+			b.hasOpenLine = false
+		} else {
+			b.hasOpenLine = true
+		}
+	}
+}
+
+func (b *envExecOutputBuffer) trimTail() {
+	if len(b.tail) <= b.maxRollingBytes {
+		return
+	}
+	start := len(b.tail) - b.maxRollingBytes
+	for start < len(b.tail) && !utf8.RuneStart(b.tail[start]) {
+		start++
+	}
+	if start > 0 {
+		b.tailAtLineBoundary = b.tail[start-1] == '\n'
+	}
+	b.tail = append([]byte(nil), b.tail[start:]...)
+}
+
+func (b *envExecOutputBuffer) totalLines() uint64 {
+	if b.hasOpenLine {
+		return b.completedLines + 1
+	}
+	return b.completedLines
+}
+
+func (b *envExecOutputBuffer) tailText() (text string, singleLinePartial bool) {
+	if b.tailAtLineBoundary {
+		return string(b.tail), false
+	}
+	if firstNL := bytes.IndexByte(b.tail, '\n'); firstNL >= 0 && firstNL+1 < len(b.tail) {
+		return string(b.tail[firstNL+1:]), false
+	}
+	raw := b.tail
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	return string(raw), true
+}
+
+func (b *envExecOutputBuffer) finalize(artifactDir string) string {
+	totalLines := b.totalLines()
+	if totalLines <= uint64(b.maxLines) && b.totalBytes <= uint64(b.maxBytes) {
+		return string(b.tail)
+	}
+
+	var artifactRef string
+	if b.enableSpill && artifactDir != "" {
+		if fullPath, err := tool.WriteCoreArtifact(artifactDir, "pi-control-", b.spillBuf.Bytes()); err == nil {
+			artifactRef = filepath.Base(fullPath)
+		}
+	}
+
+	formatFooter := func(startLine, endLine uint64, partialBytes int, lastLinePartial bool) string {
+		var suffix string
+		switch {
+		case artifactRef != "" && b.spillCapped:
+			capLabel := formatSpillCap(b.maxSpillBytes)
+			suffix = fmt.Sprintf("Output exceeded %s spill cap (first %s archived). %s", capLabel, capLabel, formatCoreArtifactHint(artifactRef))
+		case artifactRef != "":
+			suffix = formatCoreArtifactHint(artifactRef)
+		default:
+			suffix = "Output truncated."
+		}
+		if lastLinePartial {
+			return fmt.Sprintf("[Showing last %d bytes of line %d (%d bytes total). %s]", partialBytes, totalLines, b.totalBytes, suffix)
+		}
+		return fmt.Sprintf("[Showing lines %d-%d of %d (%d bytes total). %s]", startLine, endLine, totalLines, b.totalBytes, suffix)
+	}
+
+	estFooterA := formatFooter(totalLines, totalLines, b.maxBytes, false)
+	estFooterB := formatFooter(totalLines, totalLines, b.maxBytes, true)
+	footerReserve := len(estFooterA)
+	if len(estFooterB) > footerReserve {
+		footerReserve = len(estFooterB)
+	}
+	availBytes := b.maxBytes - footerReserve - 2
+	if availBytes < 0 {
+		availBytes = 0
+	}
+	availLines := b.maxLines - 2
+	if availLines < 1 {
+		availLines = 1
+	}
+
+	content, singleLinePartial := b.tailText()
+	var (
+		shown           string
+		shownLines      int
+		lastLinePartial bool
+	)
+	if singleLinePartial {
+		shown = truncateUTF8TailBytes(content, availBytes)
+		shownLines = 1
+		lastLinePartial = true
+	} else {
+		shown, shownLines, lastLinePartial = extractTailLines(content, availLines, availBytes)
+	}
+
+	var startLine uint64 = 1
+	if uint64(shownLines) <= totalLines && shownLines > 0 {
+		startLine = totalLines - uint64(shownLines) + 1
+	} else if totalLines > 0 {
+		startLine = totalLines
+	}
+	footer := formatFooter(startLine, totalLines, len(shown), lastLinePartial)
+	if shown == "" {
+		return footer
+	}
+	return shown + "\n\n" + footer
+}
+
+func extractTailLines(content string, maxLines, maxBytes int) (string, int, bool) {
+	if content == "" {
+		return "", 0, false
+	}
+	trimmed := strings.TrimSuffix(content, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if maxLines <= 0 {
+		maxLines = 1
+	}
+	kept := make([]string, 0, min(len(lines), maxLines))
+	keptBytes := 0
+	lastLinePartial := false
+	for i := len(lines) - 1; i >= 0 && len(kept) < maxLines; i-- {
+		line := lines[i]
+		add := len(line)
+		if len(kept) > 0 {
+			add++ // '\n'
+		}
+		if keptBytes+add > maxBytes {
+			if len(kept) == 0 {
+				kept = append(kept, truncateUTF8TailBytes(line, maxBytes))
+				lastLinePartial = true
+			}
+			break
+		}
+		kept = append(kept, line)
+		keptBytes += add
+	}
+	for l, r := 0, len(kept)-1; l < r; l, r = l+1, r-1 {
+		kept[l], kept[r] = kept[r], kept[l]
+	}
+	return strings.Join(kept, "\n"), len(kept), lastLinePartial
+}
+
+func formatSpillCap(bytes int) string {
+	const mib = 1024 * 1024
+	if bytes >= mib && bytes%mib == 0 {
+		return fmt.Sprintf("%d MiB", bytes/mib)
+	}
+	return fmt.Sprintf("%d bytes", bytes)
 }

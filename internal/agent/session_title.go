@@ -104,7 +104,7 @@ func (s *AgentSession) GenerateSessionTitle(ctx context.Context) (GeneratedSessi
 					Tool: titleTools, Tools: state.Tools(), Stream: policy.stream,
 				}, nil
 			}
-			snapshot, prepareErr := prepareTurn(turnCtx, turn)
+			snapshot, prepareErr := prepareTurn(withSkipExecutionEnvNotice(turnCtx), turn)
 			if prepareErr != nil {
 				return TurnSnapshot{}, prepareErr
 			}

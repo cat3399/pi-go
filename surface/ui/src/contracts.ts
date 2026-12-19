@@ -1,7 +1,7 @@
 export type ClientKind = "local" | "remote";
 
 export type EnvironmentDriverKind = "local" | "ssh" | "docker" | "worker";
-export type EnvironmentStatus = "online" | "offline" | "connecting" | "error";
+export type EnvironmentStatus = "online" | "ready" | "offline" | "connecting" | "error";
 
 export interface EnvironmentSSHConfig {
   host: string;
@@ -91,6 +91,67 @@ export interface SwitchEnvironmentResult {
 export interface ProjectTrustStatus {
   requiresTrust: boolean;
   trusted: boolean;
+}
+
+export interface SkillSourceInfo {
+  source: string;
+  scope: string;
+}
+
+export interface SkillInstallInfo {
+  package: string;
+  scope: "global" | "project";
+  source: string;
+  sourceType?: string;
+  skillsShUrl?: string;
+  skillPath?: string;
+  ref?: string;
+  versionHash?: string;
+  canCheckForUpdates: boolean;
+}
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  filePath: string;
+  baseDir: string;
+  disableModelInvocation: boolean;
+  sourceInfo: SkillSourceInfo;
+  install?: SkillInstallInfo;
+}
+
+export interface ResourceCollision {
+  resourceType: string;
+  name: string;
+  winnerPath: string;
+  loserPath: string;
+  winnerSource: string;
+  loserSource: string;
+}
+
+export interface ResourceDiagnostic {
+  type: string;
+  message: string;
+  path?: string;
+  collision?: ResourceCollision;
+}
+
+export interface SkillsView {
+  skills: SkillInfo[];
+  diagnostics: ResourceDiagnostic[];
+  projectResourcesLoaded: boolean;
+}
+
+export interface TerminalInfo {
+  id: string;
+  environmentId?: string;
+  title: string;
+  cwd: string;
+  shell?: string;
+  state: "running" | "exited";
+  exitCode?: number;
+  error?: string;
+  logPath: string;
 }
 
 export interface WorktreeInfo {
@@ -819,6 +880,8 @@ export interface ApplicationClient {
   forkSessionTo?(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult>;
   projectTrust?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
   trustProject?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
+  skills?(cwd: string, environmentId?: string): Promise<SkillsView>;
+  setSkillModelInvocation?(cwd: string, filePath: string, disabled: boolean, environmentId?: string): Promise<void>;
   listWorktrees?(cwd: string, environmentId?: string): Promise<WorktreeList>;
   addWorktree?(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated>;
   removeWorktree?(cwd: string, path: string, force?: boolean, environmentId?: string): Promise<void>;

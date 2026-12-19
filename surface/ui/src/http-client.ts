@@ -29,6 +29,7 @@ import type {
   ProjectTrustStatus,
   SessionView,
   SessionResources,
+  SkillsView,
   ResourceResponse,
   ReadResourceRequest,
   AgentMessage,
@@ -355,6 +356,36 @@ export class RemoteApplicationClient implements ApplicationClient {
       : { cwd };
     return this.request("/api/v1/system/project-trust", {
       method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  skills(cwd: string, environmentId?: string): Promise<SkillsView> {
+    const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/skills?${query.toString()}`);
+  }
+
+  async setSkillModelInvocation(
+    cwd: string,
+    filePath: string,
+    disabled: boolean,
+    environmentId?: string,
+  ): Promise<void> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? {
+          cwd,
+          filePath,
+          disableModelInvocation: disabled,
+          environmentId: normalizeEnvironmentId(environmentId),
+        }
+      : {
+          cwd,
+          filePath,
+          disableModelInvocation: disabled,
+        };
+    await this.request("/api/v1/skills", {
+      method: "PATCH",
       body: JSON.stringify(payload),
     });
   }

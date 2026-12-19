@@ -4,6 +4,7 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -109,6 +110,10 @@ type Options struct {
 	// Resolve is evaluated only when creating a terminal. Live settings changes
 	// apply to new shells; existing shells keep their environment and state.
 	Resolve func() (Defaults, error)
+	// ResolveDriver, when non-nil, acquires the live env.Driver for envID when
+	// opening a terminal so config reloads never leave Service holding a closed
+	// driver pointer.
+	ResolveDriver func(ctx context.Context, envID string) (env.Driver, error)
 }
 
 type Defaults struct {

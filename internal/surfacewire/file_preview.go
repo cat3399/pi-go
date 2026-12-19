@@ -168,14 +168,14 @@ func PreviewFile(ctx context.Context, api application.API, requested string) (Fi
 	return PreviewFileInEnv(ctx, api, env.LocalID, requested)
 }
 
-// PreviewFileInEnv previews a file on envID by streaming via api.OpenFileInEnv
+// PreviewFileInEnv previews a file on envID by streaming via api.OpenFile
 // without ever opening host paths directly.
 func PreviewFileInEnv(ctx context.Context, api application.API, envID, requested string) (FilePreview, error) {
 	if api == nil {
 		return FilePreview{}, errors.New("application API is required")
 	}
 	normEnv := env.NormalizeID(envID)
-	reader, resource, err := api.OpenFileInEnv(ctx, normEnv, requested)
+	reader, resource, err := api.OpenFile(ctx, normEnv, requested)
 	if err != nil {
 		return FilePreview{}, err
 	}

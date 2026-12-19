@@ -28,7 +28,7 @@ func TestBrowseDirectoriesResolvesRealPathAndListsOnlyDirectories(t *testing.T) 
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
-	result, err := service.BrowseDirectories(context.Background(), root)
+	result, err := service.BrowseDirectories(context.Background(), "", root)
 	if err != nil {
 		t.Fatal(err)
 	}

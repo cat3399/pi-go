@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func TestCollectEntriesForBranchSummaryUsesDeepestCommonAncestor(t *testing.T) {
@@ -97,6 +100,63 @@ func TestBuildAndFinalizeBranchSummaryPromptParity(t *testing.T) {
 	var details BranchSummaryDetails
 	if err := json.Unmarshal(raw, &details); err != nil || details.ReadFiles == nil || details.ModifiedFiles == nil || len(details.ReadFiles) != 0 || len(details.ModifiedFiles) != 0 {
 		t.Fatalf("details=%#v raw=%s err=%v", details, raw, err)
+	}
+}
+
+func TestBranchSummaryPreservesEnvironmentTransitionsAndPromptGuidance(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	manager, err := CreateSessionManagerWithOptions("/srv/a", dir, ManagerOptions{
+		NewSession:    NewSessionOptions{ID: "branch-env"},
+		EnvironmentID: "ssh-a",
+		PathStyle:     env.PathStylePOSIX,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	if _, err := manager.AppendLLMMessage(ctx, mustUserMessage(t, "inspect /srv/a/main.go", time.UnixMilli(1))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.AppendLLMMessage(ctx, managerAssistant(t, "checked main.go on ssh-a", time.UnixMilli(2))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.AppendEnvironmentChangeWithSource(ctx, "ssh-b", "/srv/b", env.PathStylePOSIX, "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.AppendLLMMessage(ctx, mustUserMessage(t, "edit /srv/b/app.go", time.UnixMilli(3))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.AppendLLMMessage(ctx, managerAssistant(t, "updated app.go on ssh-b", time.UnixMilli(4))); err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, err := PrepareBranchEntries(manager.Entries(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared.Messages) != 5 {
+		t.Fatalf("prepared messages len = %d, want 5: %#v", len(prepared.Messages), prepared.Messages)
+	}
+	envMsg, ok := prepared.Messages[2].(agentmsg.Custom)
+	if !ok {
+		t.Fatalf("prepared.Messages[2] type = %T, want agentmsg.Custom", prepared.Messages[2])
+	}
+	if text, hasStr := envMsg.StringContent(); !hasStr || envMsg.CustomType() != EnvironmentChangeType || text != "[Execution environment switched to ssh-b (cwd: /srv/b)]" {
+		t.Fatalf("env transition message = (%q, %q, %v)", envMsg.CustomType(), text, hasStr)
+	}
+
+	input, err := BuildBranchSummaryInput(manager.Entries(), 128_000, 16_384, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(input.Prompt, "[Execution environment switched to ssh-b (cwd: /srv/b)]") {
+		t.Fatalf("branch summary prompt missing environment switch marker:\n%s", input.Prompt)
+	}
+	wantNote := "If the branch switched or operated across multiple execution environments, preserve which environment each file path belongs to."
+	if !strings.Contains(input.Prompt, wantNote) {
+		t.Fatalf("branch summary prompt missing multi-env guidance:\n%s", input.Prompt)
 	}
 }
 

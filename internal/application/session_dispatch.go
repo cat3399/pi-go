@@ -315,6 +315,14 @@ func (s *ApplicationSession) busy() (bool, error) {
 	return false, ErrSessionChanged
 }
 
+func (s *ApplicationSession) envManager() *env.Manager {
+	if s == nil || s.runtime == nil || s.runtime.Services() == nil {
+		return nil
+	}
+	mgr, _ := s.runtime.Services().Envs.(*env.Manager)
+	return mgr
+}
+
 // State samples the current AgentSession directly and retries once if Runtime
 // replaces/rebinds it during the read. It never derives product state by
 // replaying the ApplicationSession event stream.
@@ -324,7 +332,7 @@ func (s *ApplicationSession) State() (State, error) {
 		if err != nil {
 			return State{}, err
 		}
-		state, err := snapshotSession(session, s.promptRunning())
+		state, err := snapshotSession(session, s.envManager(), s.promptRunning())
 		if err != nil {
 			if s.sameBinding(session, generation) {
 				return State{}, err
@@ -338,7 +346,7 @@ func (s *ApplicationSession) State() (State, error) {
 	return State{}, ErrSessionChanged
 }
 
-func snapshotSession(session *agent.AgentSession, promptRunning bool) (State, error) {
+func snapshotSession(session *agent.AgentSession, envs *env.Manager, promptRunning bool) (State, error) {
 	manager := session.SessionManager()
 	configuration := session.State()
 	activity := session.Activity()
@@ -353,10 +361,12 @@ func snapshotSession(session *agent.AgentSession, promptRunning bool) (State, er
 	if activeCWD == "" {
 		activeCWD = manager.Cwd()
 	}
+	sessionOffline, _ := session.ActiveEnvironmentOffline()
 	state := State{
 		SessionID: manager.SessionID(), EnvironmentID: headerEnvID, CWD: manager.Cwd(),
 		ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD,
-		Model: configuration.Model, HasModel: configuration.HasModel,
+		ActiveEnvOffline: isActiveEnvOffline(envs, activeEnvID, sessionOffline),
+		Model:            configuration.Model, HasModel: configuration.HasModel,
 		ThinkingLevel: configuration.ThinkingLevel, SystemPrompt: configuration.SystemPrompt,
 		Phase: activity.Phase, IsStreaming: activity.IsStreaming,
 		IsPromptRunning: promptRunning, IsBashRunning: session.IsBashRunning(),

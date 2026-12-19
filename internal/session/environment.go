@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
@@ -22,6 +23,7 @@ type EnvironmentChange struct {
 	EnvironmentID string `json:"environmentId"`
 	CWD           string `json:"cwd"`
 	PathStyle     string `json:"pathStyle,omitempty"`
+	Source        string `json:"source,omitempty"`
 }
 
 // ValidateEnvironmentChange checks structural validity of an environment
@@ -40,6 +42,16 @@ func ValidateEnvironmentChange(change EnvironmentChange) error {
 		change.PathStyle != string(env.PathStylePOSIX) &&
 		change.PathStyle != string(env.PathStyleWindows) {
 		return fmt.Errorf("%w: unsupported environment change pathStyle %q", ErrInvalidEntry, change.PathStyle)
+	}
+	if change.Source != "" {
+		if !utf8.ValidString(change.Source) {
+			return fmt.Errorf("%w: environment change source must be valid UTF-8", ErrInvalidEntry)
+		}
+		for _, r := range change.Source {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("%w: environment change source must not contain control characters", ErrInvalidEntry)
+			}
+		}
 	}
 	return nil
 }
@@ -116,6 +128,12 @@ func (m *SessionManager) AppendEnvironmentChange(envID, cwd string, pathStyle en
 // AppendEnvironmentChangeContext validates and appends an EnvironmentChangeType
 // custom entry with context cancellation support.
 func (m *SessionManager) AppendEnvironmentChangeContext(ctx context.Context, envID, cwd string, pathStyle env.PathStyle) (Entry, error) {
+	return m.AppendEnvironmentChangeWithSource(ctx, envID, cwd, pathStyle, "")
+}
+
+// AppendEnvironmentChangeWithSource validates and appends an EnvironmentChangeType
+// custom entry recording an optional origin source (e.g. "user", "agent", "fork").
+func (m *SessionManager) AppendEnvironmentChangeWithSource(ctx context.Context, envID, cwd string, pathStyle env.PathStyle, source string) (Entry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -134,6 +152,7 @@ func (m *SessionManager) AppendEnvironmentChangeContext(ctx context.Context, env
 		EnvironmentID: normalizedID,
 		CWD:           resolvedCwd,
 		PathStyle:     string(pathStyle),
+		Source:        source,
 	}
 	if err := ValidateEnvironmentChange(change); err != nil {
 		return Entry{}, err
@@ -290,6 +309,7 @@ func ForkFileTo(
 			EnvironmentID: normEnvID,
 			CWD:           resolvedCwd,
 			PathStyle:     string(targetPathStyle),
+			Source:        "fork",
 		}
 		data, marshalErr := json.Marshal(anchor)
 		if marshalErr != nil {

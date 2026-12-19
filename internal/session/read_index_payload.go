@@ -20,6 +20,7 @@ type readEntryRecord struct {
 	token      string
 	visible    bool
 	compaction bool
+	envChange  bool
 	finished   bool
 	finish     llm.FinishReason
 	process    bool
@@ -29,11 +30,14 @@ type readEntryRecord struct {
 func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
 	// Prime a bounded recent-body working set during the one required decode.
 	r.bodies.put(offset, entry)
+	_, handoff := entry.ContextHandoff()
+	_, envChange := entry.EnvironmentChange()
 	record := &readEntryRecord{
 		source: r, offset: offset, length: len(entry.raw),
 		preview: entryPreview(entry), token: entryContentToken(entry),
 		visible: visibleRunEntry(entry), compaction: isCompactionResultEntry(entry),
-		process: assistantProcessPrefix(entry), usage: entryAssistantUsage(entry),
+		envChange: envChange,
+		process:   assistantProcessPrefix(entry), usage: entryAssistantUsage(entry),
 	}
 	if message, ok := entry.message.(interface{ FinishReason() llm.FinishReason }); ok {
 		record.finished, record.finish = true, message.FinishReason()
@@ -42,8 +46,6 @@ func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
 	if entry.compaction != nil {
 		entry.compaction = &CompactionRecord{FirstKeptEntryID: entry.compaction.FirstKeptEntryID}
 	}
-	_, handoff := entry.ContextHandoff()
-	_, envChange := entry.EnvironmentChange()
 	if _, label := entry.payload.(LabelPayload); !label && !handoff && !envChange {
 		entry.payload = nil
 	}

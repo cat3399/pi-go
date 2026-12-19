@@ -18,11 +18,11 @@ import (
 // ToolName is the provider-visible built-in name of the in-process pi-go control tool.
 const ToolName = "pi-go"
 
-const controlToolDescription = `In-process pi-go control tool for environments, sessions, Core docs/skills, and overflow artifacts.
+const controlToolDescription = `In-process pi-go control tool for environments, sessions, Core docs, and overflow artifacts.
 Examples: ["--help"], ["env", "list"], ["env", "use", "<id>", "<cwd>"], ["session", "context", "new", "--handoff-stdin"], ["artifact", "read", "<ref>"].
 Run ["<subcommand>", "--help"] to inspect available options before invoking unfamiliar commands.`
 
-const controlToolSnippet = "Control pi-go environments, session context/history, Core docs/skills, and overflow artifacts"
+const controlToolSnippet = "Control pi-go environments, session context/history, Core docs, and overflow artifacts"
 
 const controlToolSchema = `{"type":"object","properties":{"args":{"type":"array","items":{"type":"string"},"description":"Control subcommand arguments (e.g. [\"--help\"], [\"env\", \"list\"], [\"session\", \"context\", \"status\"])"},"stdin":{"type":"string","description":"Optional stdin content for commands such as session context new --handoff-stdin or env write"}},"required":["args"],"additionalProperties":false}`
 
@@ -80,7 +80,7 @@ func (e *controlToolExecutor) Execute(
 			report(agent.ToolUpdate{Text: chunk})
 		}
 	}
-	output, execErr := Execute(ctx, e.deps, input.Args, input.Stdin, reportFn)
+	output, execErr := executeControl(ctx, e.deps, input.Args, input.Stdin, reportFn, true)
 	output = e.truncateControlOutput(output)
 	if execErr != nil {
 		text := execErr.Error()
@@ -107,7 +107,7 @@ func (e *controlToolExecutor) truncateControlOutput(output string) string {
 	if err != nil {
 		// Fall back to bounded truncation without spill path if artifact store fails.
 		if len(output) > maxBytes {
-			return output[len(output)-maxBytes:] + "\n\n[Output truncated]"
+			return truncateUTF8TailBytes(output, maxBytes) + "\n\n[Output truncated]"
 		}
 		return strings.Join(lines[len(lines)-maxLines:], "\n") + "\n\n[Output truncated]"
 	}
@@ -130,16 +130,20 @@ func (e *controlToolExecutor) truncateControlOutput(output string) string {
 	if start < len(lines) {
 		shown = strings.Join(lines[start:], "\n")
 	} else {
-		tail := output
-		if len(tail) > maxBytes {
-			tail = tail[len(tail)-maxBytes:]
-		}
-		shown = tail
+		shown = truncateUTF8TailBytes(output, maxBytes)
 	}
 	ref := filepath.Base(fullPath)
 	return fmt.Sprintf(
-		"%s\n\n[Showing lines %d-%d of %d (%d bytes total). Full output: %s — read via pi-go tool args [\"artifact\", \"read\", %q, \"--offset\", \"1\", \"--limit\", \"100\"]]",
-		shown, start+1, len(lines), len(lines), len(output), fullPath, ref,
+		"%s\n\n[Showing lines %d-%d of %d (%d bytes total). %s]",
+		shown, start+1, len(lines), len(lines), len(output), formatCoreArtifactHint(ref),
+	)
+}
+
+func formatCoreArtifactHint(ref string) string {
+	return fmt.Sprintf(
+		`Full output archived on Core as %s (read via pi-go tool args ["artifact", "read", %q, "--offset", "1", "--limit", "100"]).`,
+		ref,
+		ref,
 	)
 }
 

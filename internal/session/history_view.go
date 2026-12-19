@@ -60,15 +60,20 @@ type ContextWindowInfo struct {
 	Method        string    `json:"method"`
 	Timestamp     time.Time `json:"timestamp"`
 	Handoff       string    `json:"handoff,omitempty"`
+	EnvironmentID string    `json:"environmentId,omitempty"`
+	CWD           string    `json:"cwd,omitempty"`
 }
 
 type HistoryView struct {
-	SessionID string              `json:"sessionId"`
-	LeafID    string              `json:"leafId"`
-	Version   ReadVersion         `json:"version"`
-	View      string              `json:"view"`
-	Records   []HistoryRecord     `json:"records"`
-	Windows   []ContextWindowInfo `json:"windows"`
+	SessionID           string              `json:"sessionId"`
+	LeafID              string              `json:"leafId"`
+	Version             ReadVersion         `json:"version"`
+	View                string              `json:"view"`
+	EnvironmentID       string              `json:"environmentId,omitempty"`
+	ActiveEnvironmentID string              `json:"activeEnvironmentId,omitempty"`
+	ActiveCWD           string              `json:"activeCwd,omitempty"`
+	Records             []HistoryRecord     `json:"records"`
+	Windows             []ContextWindowInfo `json:"windows"`
 	// NextEntryID identifies the first matching record beyond Limit. It is a
 	// query range, not a cursor into a partially returned message.
 	NextEntryID string `json:"nextEntryId,omitempty"`
@@ -94,15 +99,46 @@ func (m *SessionManager) ReadHistoryView(query HistoryViewQuery) (HistoryView, e
 		if err != nil {
 			return err
 		}
-		result = HistoryView{SessionID: source.Info.ID, LeafID: anchor, Version: source.Version, View: query.View, Records: []HistoryRecord{}, Windows: []ContextWindowInfo{{ID: InitialContextWindow, Method: "initial", Timestamp: store.header.Timestamp()}}}
+		headerEnvID := store.header.EnvironmentID()
+		activeEnvID := headerEnvID
+		activeCWD := store.header.WorkingDir()
+		result = HistoryView{
+			SessionID:           source.Info.ID,
+			LeafID:              anchor,
+			Version:             source.Version,
+			View:                query.View,
+			EnvironmentID:       headerEnvID,
+			ActiveEnvironmentID: activeEnvID,
+			ActiveCWD:           activeCWD,
+			Records:             []HistoryRecord{},
+			Windows: []ContextWindowInfo{{
+				ID:            InitialContextWindow,
+				Method:        "initial",
+				Timestamp:     store.header.Timestamp(),
+				EnvironmentID: activeEnvID,
+				CWD:           activeCWD,
+			}},
+		}
 		windows := make([]string, len(path))
 		positions := make(map[string]int, len(path))
 		window := InitialContextWindow
 		for i, index := range path {
 			entry := store.entries[index]
 			positions[entry.ID()] = i
+			if change, ok := entry.EnvironmentChange(); ok {
+				activeEnvID = change.EnvironmentID
+				activeCWD = change.CWD
+			}
 			if isContextBoundary(entry) {
-				info := ContextWindowInfo{ID: entry.ID(), Previous: window, BoundaryID: entry.ID(), Method: "summary", Timestamp: entry.Timestamp()}
+				info := ContextWindowInfo{
+					ID:            entry.ID(),
+					Previous:      window,
+					BoundaryID:    entry.ID(),
+					Method:        "summary",
+					Timestamp:     entry.Timestamp(),
+					EnvironmentID: activeEnvID,
+					CWD:           activeCWD,
+				}
 				info.BeforeEntryID, _ = entry.ParentID()
 				if handoff, ok := entry.ContextHandoff(); ok {
 					info.Method, info.Handoff = "handoff", handoff.Text
@@ -112,6 +148,8 @@ func (m *SessionManager) ReadHistoryView(query HistoryViewQuery) (HistoryView, e
 			}
 			windows[i] = window
 		}
+		result.ActiveEnvironmentID = activeEnvID
+		result.ActiveCWD = activeCWD
 		if query.WindowID == "current" {
 			query.WindowID = window
 		}
@@ -158,7 +196,8 @@ func (m *SessionManager) ReadHistoryView(query HistoryViewQuery) (HistoryView, e
 			if query.WindowID != "" && windows[i] != query.WindowID || len(selected) != 0 && !selected[entry.ID()] {
 				continue
 			}
-			if query.View == "dialogue" && (entry.typeName != "message" || entry.messageRole != "user" && entry.messageRole != "assistant") {
+			_, isEnvChange := entry.EnvironmentChange()
+			if query.View == "dialogue" && !isEnvChange && (entry.typeName != "message" || entry.messageRole != "user" && entry.messageRole != "assistant") {
 				continue
 			}
 			entry, err = materializeReadEntry(entry)
@@ -191,6 +230,23 @@ func (m *SessionManager) ReadHistoryView(query HistoryViewQuery) (HistoryView, e
 }
 
 func projectHistoryRecord(entry Entry, window string, position int, view string) (HistoryRecord, []HistoryTextBlock) {
+	if view == "dialogue" {
+		if change, ok := entry.EnvironmentChange(); ok {
+			record := HistoryRecord{
+				EntryID:   entry.ID(),
+				WindowID:  window,
+				Position:  position,
+				Timestamp: entry.Timestamp(),
+				Type:      "environment_change",
+				Blocks: []HistoryTextBlock{{
+					Index: 0,
+					Type:  "text",
+					Text:  fmt.Sprintf("Switched active environment to %s (cwd: %s)", change.EnvironmentID, change.CWD),
+				}},
+			}
+			return record, record.Blocks
+		}
+	}
 	record := HistoryRecord{EntryID: entry.ID(), WindowID: window, Position: position, Timestamp: entry.Timestamp(), Type: entry.Type()}
 	record.Role, _ = entry.MessageRole()
 	var envelope struct {

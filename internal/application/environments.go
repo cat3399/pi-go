@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +16,31 @@ import (
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
+
+// EnvManager returns the service's shared execution-environment manager.
+func (s *Service) EnvManager() *env.Manager {
+	if s == nil {
+		return nil
+	}
+	return s.envs
+}
+
+func validateOptionalEnvID(envID string) (string, error) {
+	trimmed := strings.TrimSpace(envID)
+	if trimmed != "" {
+		if err := env.ValidateID(trimmed); err != nil {
+			return "", err
+		}
+	}
+	return env.NormalizeID(trimmed), nil
+}
+
+func (s *Service) acquireEnvDriver(ctx context.Context, normID string) (env.Driver, error) {
+	if s == nil || s.envs == nil {
+		return nil, errors.New("environment manager is unavailable")
+	}
+	return s.envs.Acquire(normalizeContext(ctx), normID)
+}
 
 // ListEnvironments returns redacted Info snapshots for all configured execution
 // environments with strictly zero remote network I/O.
@@ -45,6 +69,8 @@ func (s *Service) SaveEnvironment(ctx context.Context, cfg env.Config) (env.Info
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return env.Info{}, err
 	}
+	s.envConfigMu.Lock()
+	defer s.envConfigMu.Unlock()
 	return s.envs.SaveConfig(cfg)
 }
 
@@ -57,6 +83,8 @@ func (s *Service) DeleteEnvironment(ctx context.Context, id string) error {
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return err
 	}
+	s.envConfigMu.Lock()
+	defer s.envConfigMu.Unlock()
 	return s.envs.DeleteConfig(id)
 }
 
@@ -87,91 +115,28 @@ func (s *Service) CreateWorkerPairingToken(ctx context.Context, cfg env.Config) 
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return "", env.Info{}, err
 	}
-	id := strings.TrimSpace(cfg.ID)
-	if err := env.ValidateID(id); err != nil {
-		return "", env.Info{}, err
-	}
-	if id == env.LocalID {
-		return "", env.Info{}, fmt.Errorf("%w: cannot create worker pairing token for %q", env.ErrInvalidConfig, env.LocalID)
-	}
-	if cfg.Driver != "" && cfg.Driver != env.DriverWorker {
-		return "", env.Info{}, fmt.Errorf("%w: worker pairing token requires %q driver, got %q", env.ErrInvalidConfig, env.DriverWorker, cfg.Driver)
-	}
-
-	token, err := env.GenerateToken()
-	if err != nil {
-		return "", env.Info{}, err
-	}
-	tokenHash := env.HashToken(token)
-
-	var next env.Config
-	if existing, ok := s.envs.GetInfo(id); ok {
-		if existing.Driver != env.DriverWorker {
-			return "", env.Info{}, fmt.Errorf("%w: environment %q uses driver %q, not worker", env.ErrInvalidConfig, id, existing.Driver)
-		}
-		next = existing.Config.Clone()
-		if cfg.Name != "" {
-			next.Name = cfg.Name
-		}
-		if cfg.Description != "" {
-			next.Description = cfg.Description
-		}
-		if cfg.DefaultCWD != "" {
-			next.DefaultCWD = cfg.DefaultCWD
-		}
-		if cfg.ShellPath != "" {
-			next.ShellPath = cfg.ShellPath
-		}
-		if cfg.CommandPrefix != "" {
-			next.CommandPrefix = cfg.CommandPrefix
-		}
-		if cfg.Env != nil {
-			next.Env = make(map[string]string, len(cfg.Env))
-			for k, v := range cfg.Env {
-				next.Env[k] = v
-			}
-		}
-		if next.Worker == nil {
-			next.Worker = &env.WorkerConfig{}
-		}
-		if cfg.Worker != nil && cfg.Worker.AllowedRoots != nil {
-			next.Worker.AllowedRoots = append([]string(nil), cfg.Worker.AllowedRoots...)
-		}
-		next.Worker.TokenHash = tokenHash
-		next.Worker.HasToken = false
-	} else {
-		next = cfg.Clone()
-		next.ID = id
-		if strings.TrimSpace(next.Name) == "" {
-			next.Name = id
-		}
-		next.Driver = env.DriverWorker
-		if next.Worker == nil {
-			next.Worker = &env.WorkerConfig{}
-		}
-		next.Worker.TokenHash = tokenHash
-		next.Worker.HasToken = false
-	}
-
-	info, err := s.envs.SaveConfig(next)
-	if err != nil {
-		return "", env.Info{}, err
-	}
-	return token, info, nil
+	s.envConfigMu.Lock()
+	defer s.envConfigMu.Unlock()
+	return s.envs.SaveAndCreatePairingToken(cfg)
 }
 
-// AcceptWorkerWebSocket authenticates and serves a reverse-connecting Worker
-// WebSocket against Service's shared env.Manager.
-func (s *Service) AcceptWorkerWebSocket(w http.ResponseWriter, r *http.Request) {
-	if s == nil || s.envs == nil {
-		http.Error(w, "environment manager unavailable", http.StatusServiceUnavailable)
-		return
+func isActiveEnvOffline(envs *env.Manager, activeEnvID string, sessionOffline bool) bool {
+	if sessionOffline {
+		return true
 	}
-	s.envs.AcceptWorkerWebSocket(w, r)
+	normID := env.NormalizeID(activeEnvID)
+	if envs == nil || normID == env.LocalID {
+		return false
+	}
+	info, ok := envs.GetInfo(normID)
+	if !ok {
+		return true
+	}
+	return info.Status == env.StatusOffline
 }
 
 // ExecuteControl runs an in-process internal/control command (env, session,
-// docs, skill, artifact) against Service's pooled env.Manager, live sessions,
+// docs, artifact) against Service's pooled env.Manager, live sessions,
 // and Core assets.
 func (s *Service) ExecuteControl(ctx context.Context, sessionID string, args []string, stdin string, report func(string)) (string, error) {
 	if s == nil {
@@ -182,8 +147,9 @@ func (s *Service) ExecuteControl(ctx context.Context, sessionID string, args []s
 		return "", err
 	}
 	deps := control.Deps{
-		Envs:   s.envs,
-		Assets: s.coreAssets(ctx),
+		Envs:            s.envs,
+		Assets:          s.coreAssets(ctx),
+		TestEnvironment: s.TestEnvironment,
 		ListSessions: func() ([]session.SessionInfo, error) {
 			values, err := s.ListSessions()
 			if err != nil {
@@ -212,7 +178,9 @@ func (s *Service) ExecuteControl(ctx context.Context, sessionID string, args []s
 		},
 	}
 	if trimmedID := strings.TrimSpace(sessionID); trimmedID != "" {
-		deps.Session = s.controlSessionAccess(trimmedID)
+		access, disableEnvSwitch := s.controlSessionDeps(trimmedID)
+		deps.Session = access
+		deps.DisableEnvSwitch = disableEnvSwitch
 	}
 	return control.Execute(ctx, deps, args, stdin, report)
 }
@@ -259,87 +227,30 @@ func (s *Service) coreAssets(ctx context.Context) control.CoreAssetAccess {
 	return assets
 }
 
-func (s *Service) controlSessionAccess(sessionID string) control.SessionAccess {
+func (s *Service) controlSessionDeps(sessionID string) (control.SessionAccess, bool) {
 	if managed, ok := s.active(sessionID); ok {
 		if managed.external != nil {
-			return &serviceExternalControlSession{ext: managed.external}
+			return &serviceExternalControlSession{ext: managed.external}, true
 		}
 		if managed.session != nil && managed.session.Runtime() != nil {
-			if current := managed.session.Runtime().Session(); current != nil {
-				return &serviceNativeControlSession{current: current}
+			rt := managed.session.Runtime()
+			if current := rt.Session(); current != nil {
+				access := control.NewAgentSessionAccess(func() *agent.AgentSession {
+					return rt.Session()
+				}, current.SessionManager())
+				return access, false
 			}
 		}
 	}
 	if !s.nativeOnly && backendID(sessionID) {
 		if b, err := s.binding(sessionID); err == nil {
-			return &serviceReadonlyControlSession{service: s, info: b.Info}
+			return &serviceReadonlyControlSession{service: s, info: b.Info}, true
 		}
 	}
 	if info, found, err := s.findSession(sessionID); err == nil && found {
-		return &serviceReadonlyControlSession{service: s, info: discoveredSessionInfo(info, nil)}
+		return &serviceReadonlyControlSession{service: s, info: discoveredSessionInfo(info, nil)}, true
 	}
-	return nil
-}
-
-type serviceNativeControlSession struct {
-	current *agent.AgentSession
-}
-
-func (a *serviceNativeControlSession) SessionID() string {
-	return a.current.SessionManager().SessionID()
-}
-
-func (a *serviceNativeControlSession) EnvironmentID() string {
-	return env.NormalizeID(a.current.EnvironmentID())
-}
-
-func (a *serviceNativeControlSession) ActiveEnvironment() (string, string) {
-	envID, cwd := a.current.ActiveEnvironment()
-	if cwd == "" {
-		cwd = a.current.SessionManager().Cwd()
-	}
-	return env.NormalizeID(envID), cwd
-}
-
-func (a *serviceNativeControlSession) SwitchEnvironment(ctx context.Context, envID, cwd string) (agent.EnvironmentChangeResult, error) {
-	return a.current.SwitchEnvironment(ctx, envID, cwd)
-}
-
-func (a *serviceNativeControlSession) ContextStatus() (agent.ContextStatus, error) {
-	return a.current.ContextStatus()
-}
-
-func (a *serviceNativeControlSession) RequestContextChange(ctx context.Context, req agent.ContextChangeRequest) (agent.ContextChangeResult, error) {
-	return a.current.RequestContextChange(ctx, req)
-}
-
-func (a *serviceNativeControlSession) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {
-	return a.current.SessionManager().ReadHistoryView(query)
-}
-
-func (a *serviceNativeControlSession) LiveInfo() control.SessionLiveInfo {
-	state := a.current.State()
-	activeEnvID, activeCWD := a.ActiveEnvironment()
-	name, _ := a.current.SessionManager().SessionName()
-	info := control.SessionLiveInfo{
-		SessionID:           a.SessionID(),
-		EnvironmentID:       a.EnvironmentID(),
-		ActiveEnvironmentID: activeEnvID,
-		ActiveCWD:           activeCWD,
-		ThinkingLevel:       string(state.ThinkingLevel),
-		SessionName:         name,
-		Phase:               string(a.current.Activity().Phase),
-		MessageCount:        len(state.Active.Messages()),
-	}
-	if state.HasModel {
-		info.Provider = state.Model.Provider()
-		info.Model = state.Model.ID()
-	}
-	if usage, ok, err := a.current.GetContextUsage(); err == nil && ok {
-		copyUsage := usage
-		info.ContextUsage = &copyUsage
-	}
-	return info
+	return nil, false
 }
 
 type serviceExternalControlSession struct {
@@ -371,11 +282,11 @@ func (a *serviceExternalControlSession) SwitchEnvironment(context.Context, strin
 }
 
 func (a *serviceExternalControlSession) ContextStatus() (agent.ContextStatus, error) {
-	return agent.ContextStatus{}, errors.New("外部 Agent 会话不支持 pi-go 原生上下文换窗或状态命令")
+	return agent.ContextStatus{}, errors.New("external ACP sessions do not support native context status or window handoff commands")
 }
 
 func (a *serviceExternalControlSession) RequestContextChange(context.Context, agent.ContextChangeRequest) (agent.ContextChangeResult, error) {
-	return agent.ContextChangeResult{}, errors.New("外部 Agent 会话不支持 pi-go 原生上下文换窗或状态命令")
+	return agent.ContextChangeResult{}, errors.New("external ACP sessions do not support native context status or window handoff commands")
 }
 
 func (a *serviceExternalControlSession) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {

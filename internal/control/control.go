@@ -17,15 +17,18 @@ Commands:
   env --help       Inspect, switch, and operate across execution environments
   session --help   Inspect sessions, manage context windows, and read history
   docs --help      List and read Core pi-go documentation
-  skill --help     List and read Core global skills
   artifact --help  Read Core-stored bash/terminal overflow artifacts
 
 Run any subcommand with --help for detailed usage and options.
 `
 
-// Execute dispatches one in-process pi control invocation against a strict
-// capability whitelist (help, env, session, docs, skill, artifact).
+// Execute dispatches one in-process pi-go control invocation against a strict
+// capability whitelist (help, env, session, docs, artifact).
 func Execute(ctx context.Context, deps Deps, args []string, stdin string, report func(string)) (string, error) {
+	return executeControl(ctx, deps, args, stdin, report, false)
+}
+
+func executeControl(ctx context.Context, deps Deps, args []string, stdin string, report func(string), allowSpillWithReport bool) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -37,17 +40,15 @@ func Execute(ctx context.Context, deps Deps, args []string, stdin string, report
 	}
 	switch args[0] {
 	case "env":
-		return executeEnv(ctx, deps, args[1:], stdin, report)
+		return executeEnv(ctx, deps, args[1:], stdin, report, allowSpillWithReport)
 	case "session":
 		return executeSession(ctx, deps, args[1:], stdin)
 	case "docs":
 		return executeDocs(ctx, deps, args[1:])
-	case "skill":
-		return executeSkill(ctx, deps, args[1:])
 	case "artifact":
 		return executeArtifact(ctx, deps, args[1:])
 	default:
-		return "", fmt.Errorf("unknown or disallowed pi control command %q (allowed: env, session, docs, skill, artifact; run --help)", args[0])
+		return "", fmt.Errorf("unknown or disallowed pi-go control command %q (allowed: env, session, docs, artifact; run --help)", args[0])
 	}
 }
 
@@ -98,15 +99,20 @@ func parseInterleavedFlags(fs *flag.FlagSet, args []string) error {
 			continue
 		}
 		boolean, ok := f.Value.(interface{ IsBoolFlag() bool })
-		if !hasValue && !(ok && boolean.IsBoolFlag()) && i+1 < len(args) {
+		if !hasValue && !(ok && boolean.IsBoolFlag()) {
+			if i+1 >= len(args) {
+				return fmt.Errorf("flag needs an argument: %s", arg)
+			}
 			i++
 			options = append(options, args[i])
 		}
 	}
 	reordered := make([]string, 0, len(options)+1+len(positionals))
 	reordered = append(reordered, options...)
-	reordered = append(reordered, "--")
-	reordered = append(reordered, positionals...)
+	if len(positionals) > 0 {
+		reordered = append(reordered, "--")
+		reordered = append(reordered, positionals...)
+	}
 	return fs.Parse(reordered)
 }
 

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"io"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -312,6 +314,61 @@ func TestDecodePromptPreservesRichImage(t *testing.T) {
 	prompt := decoded.command.(application.PromptCommand)
 	if prompt.StreamingBehavior != agent.StreamingFollowUp || len(prompt.Images) != 1 || !reflect.DeepEqual(prompt.Images[0].Data(), []byte{1, 2, 3}) {
 		t.Fatalf("decoded prompt = %#v", prompt)
+	}
+}
+
+func TestParseLaunchOptionsEnvFlag(t *testing.T) {
+	opts, err := parseLaunchOptions([]string{"--env", "worker-1", "--cwd", "/srv/app"})
+	if err != nil {
+		t.Fatalf("parseLaunchOptions(--env): %v", err)
+	}
+	if opts.envID != "worker-1" || opts.cwd != "/srv/app" {
+		t.Fatalf("parsed options = %#v", opts)
+	}
+
+	if _, err := parseLaunchOptions([]string{"--env"}); err == nil {
+		t.Fatal("expected error for missing --env value")
+	}
+	if _, err := parseLaunchOptions([]string{"--env", "   "}); err == nil {
+		t.Fatal("expected error for blank --env value")
+	}
+	if _, err := parseLaunchOptions([]string{"--env", "a", "--env", "b"}); err == nil {
+		t.Fatal("expected error for duplicate --env flag")
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := RunProduction(
+		context.Background(),
+		app.ProductionConfig{WorkingDir: t.TempDir(), AgentDir: t.TempDir(), Environment: []string{}},
+		[]string{"--env", "bad/env"},
+		bytes.NewBuffer(nil),
+		&stdout,
+		&stderr,
+	)
+	if code != app.ExitFailure || !strings.Contains(stderr.String(), "environment ID") {
+		t.Fatalf("RunProduction(--env bad/env) = (code=%d, stderr=%q)", code, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = RunProduction(
+		context.Background(),
+		app.ProductionConfig{AgentDir: t.TempDir(), Environment: []string{}},
+		[]string{"--env", "missing-worker", "--cwd", "/srv/remote"},
+		bytes.NewBufferString("{\"id\":\"s1\",\"type\":\"get_state\"}\n"),
+		&stdout,
+		&stderr,
+	)
+	if code != app.ExitSuccess || !strings.Contains(stderr.String(), "missing-worker") {
+		t.Fatalf("RunProduction(--env missing-worker) = (code=%d, stderr=%q, stdout=%q)", code, stderr.String(), stdout.String())
+	}
+	records := decodeOutputRecords(t, stdout.Bytes())
+	if len(records) != 1 || records[0]["command"] != "get_state" || records[0]["success"] != true {
+		t.Fatalf("get_state records = %#v", records)
+	}
+	data, _ := records[0]["data"].(map[string]any)
+	if data["environmentId"] != "missing-worker" || data["cwd"] != "/srv/remote" {
+		t.Fatalf("get_state env = %#v", data)
 	}
 }
 

@@ -18,7 +18,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	pty "github.com/aymanbagabas/go-pty"
 	"github.com/cat3399/pi-go/internal/env"
 )
 
@@ -29,6 +28,7 @@ var strippedSessionEnvironment = map[string]struct{}{
 	"PI_SESSION_ENDPOINT":  {},
 	"PI_SESSION_TOKEN":     {},
 	"PI_SESSION_AGENT_DIR": {},
+	"PI_ENVIRONMENT_ID":    {},
 	"PI_PROVIDER":          {},
 	"PI_MODEL":             {},
 	"PI_REASONING_LEVEL":   {},
@@ -44,6 +44,15 @@ var remoteStrippedSessionEnvironment = map[string]struct{}{
 	"PI_SESSION_AGENT_DIR": {},
 }
 
+func strippedSessionEnvKeys() []string {
+	keys := make([]string, 0, len(strippedSessionEnvironment))
+	for k := range strippedSessionEnvironment {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 type Service struct {
 	mu        sync.Mutex
 	options   Options
@@ -55,7 +64,9 @@ type Service struct {
 
 // New is lazy: it allocates neither a shell nor an artifact until Open.
 func New(options Options) *Service {
-	options.Environment = append([]string(nil), options.Environment...)
+	if options.Environment != nil {
+		options.Environment = append([]string{}, options.Environment...)
+	}
 	return &Service{options: options, terminals: make(map[string]*terminal)}
 }
 
@@ -67,9 +78,8 @@ type span struct {
 type terminal struct {
 	mu          sync.Mutex
 	info        Info
-	pty         pty.Pty
-	cmd         *pty.Cmd
-	envPTY      env.PTYSession
+	pty         env.PTYSession
+	isLocal     bool
 	log         *os.File
 	buffer      []byte
 	base, end   int64
@@ -84,6 +94,38 @@ type terminal struct {
 	stopOnce    sync.Once
 	closeOnce   sync.Once
 	closeDone   chan struct{}
+}
+
+// ActiveEnvironmentID returns the normalized environment ID currently resolved
+// for newly opened terminals, without performing network I/O.
+func (s *Service) ActiveEnvironmentID() string {
+	if s == nil {
+		return env.LocalID
+	}
+	defaults := Defaults{
+		Env:           s.options.Env,
+		EnvironmentID: s.options.EnvironmentID,
+	}
+	if s.options.Resolve != nil {
+		if resolved, err := s.options.Resolve(); err == nil {
+			defaults = resolved
+		}
+	}
+	if defaults.EnvironmentID != "" {
+		return env.NormalizeID(defaults.EnvironmentID)
+	}
+	if defaults.Env != nil {
+		if id := strings.TrimSpace(defaults.Env.ID()); id != "" {
+			return env.NormalizeID(id)
+		}
+		if defaults.Env.Kind() != env.DriverLocal {
+			return string(defaults.Env.Kind())
+		}
+	}
+	if s.options.EnvironmentID != "" {
+		return env.NormalizeID(s.options.EnvironmentID)
+	}
+	return env.LocalID
 }
 
 // Do projects the stream for a model. View projects the same stream as raw
@@ -165,14 +207,8 @@ func (s *Service) execute(ctx context.Context, req Request, actor Actor, raw boo
 		return Result{Terminal: &info}, nil
 	}
 	if req.Action == Resize {
-		var resizeErr error
-		if t.envPTY != nil {
-			resizeErr = t.envPTY.Resize(req.Cols, req.Rows)
-		} else {
-			resizeErr = t.pty.Resize(req.Cols, req.Rows)
-		}
-		if resizeErr != nil {
-			return Result{}, resizeErr
+		if err := t.pty.Resize(req.Cols, req.Rows); err != nil {
+			return Result{}, err
 		}
 		t.mu.Lock()
 		t.info.Cols, t.info.Rows = req.Cols, req.Rows
@@ -347,9 +383,17 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 		return nil, err
 	}
 	id := "term_" + hex.EncodeToString(token[:])
-	t := &terminal{info: Info{ID: id, Title: req.Title, CreatedAt: time.Now(), State: "running"}, actor: actor,
-		changed: make(chan struct{}), done: make(chan struct{}), readDone: make(chan struct{}), closeDone: make(chan struct{}),
-		inputGate: make(chan struct{}, 1), agentGate: make(chan struct{}, 1)}
+	t := &terminal{
+		info:      Info{ID: id, Title: req.Title, CreatedAt: time.Now(), State: "running"},
+		actor:     actor,
+		changed:   make(chan struct{}),
+		done:      make(chan struct{}),
+		readDone:  make(chan struct{}),
+		closeDone: make(chan struct{}),
+		inputGate: make(chan struct{}, 1),
+		agentGate: make(chan struct{}, 1),
+	}
+
 	defaults := Defaults{
 		CWD:           s.options.CWD,
 		Shell:         s.options.Shell,
@@ -364,99 +408,76 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 			return nil, err
 		}
 	}
-	if defaults.Env != nil && defaults.Env.Kind() != env.DriverLocal {
-		return s.startRemote(ctx, t, req, defaults)
-	}
-	if req.CWD != "" {
-		if filepath.IsAbs(req.CWD) {
-			defaults.CWD = req.CWD
-		} else {
-			defaults.CWD = filepath.Join(defaults.CWD, req.CWD)
-		}
-	}
-	shell, args, err := shellCommand(defaults.Shell)
-	if err != nil {
-		return nil, err
-	}
-	termPTY, err := pty.New()
-	if err != nil {
-		return nil, fmt.Errorf("open PTY: %w", err)
-	}
-	prepared, err := preparePTY(termPTY)
-	if err != nil {
-		_ = termPTY.Close()
-		return nil, err
-	}
-	termPTY = prepared
-	cols, rows := req.Cols, req.Rows
-	if cols == 0 {
-		cols = 100
-	}
-	if rows == 0 {
-		rows = 30
-	}
-	if err = termPTY.Resize(cols, rows); err != nil {
-		_ = termPTY.Close()
-		return nil, err
-	}
-	log, err := s.createLogFile(id)
-	if err != nil {
-		_ = termPTY.Close()
-		return nil, err
-	}
-	cmd := termPTY.Command(shell, args...)
-	cmd.Dir = defaults.CWD
-	cmd.Env = buildEnvironment(defaults.Environment, req.Environment)
-	if err = cmd.Start(); err != nil {
-		_ = termPTY.Close()
-		logPath := log.Name()
-		_ = log.Close()
-		_ = os.Remove(logPath)
-		return nil, fmt.Errorf("start terminal: %w", err)
-	}
-	if unixPTY, ok := termPTY.(pty.UnixPty); ok {
-		_ = unixPTY.Slave().Close()
-	}
-	t.pty, t.cmd, t.log = termPTY, cmd, log
-	t.info.CWD, t.info.Shell, t.info.Cols, t.info.Rows, t.info.LogPath = defaults.CWD, shell, cols, rows, log.Name()
-	if defaults.EnvironmentID != "" {
-		t.info.EnvironmentID = defaults.EnvironmentID
-	} else if defaults.Env != nil {
-		t.info.EnvironmentID = defaults.Env.ID()
-	}
-	if t.info.Title == "" {
-		t.info.Title = filepath.Base(shell)
-	}
-	go t.pump()
-	go t.wait()
-	return t, nil
-}
 
-func (s *Service) startRemote(ctx context.Context, t *terminal, req Request, defaults Defaults) (*terminal, error) {
-	driver := defaults.Env
+	targetEnvID := defaults.EnvironmentID
+	if targetEnvID == "" && defaults.Env != nil {
+		targetEnvID = defaults.Env.ID()
+	}
+	if targetEnvID == "" {
+		targetEnvID = s.options.EnvironmentID
+	}
+	targetEnvID = env.NormalizeID(targetEnvID)
+
+	var driver env.Driver
+	if s.options.ResolveDriver != nil {
+		var err error
+		driver, err = s.options.ResolveDriver(ctx, targetEnvID)
+		if err != nil {
+			return nil, err
+		}
+		if driver == nil {
+			return nil, fmt.Errorf("%w: resolved environment driver is nil", env.ErrInvalidConfig)
+		}
+	} else if defaults.Env != nil {
+		driver = defaults.Env
+	} else {
+		driver = env.NewLocalDriver(env.Config{
+			ID:         targetEnvID,
+			Driver:     env.DriverLocal,
+			DefaultCWD: defaults.CWD,
+			ShellPath:  defaults.Shell,
+		})
+	}
+
+	remote := driver.Kind() != env.DriverLocal
 	style := driver.PathStyle()
 	info := driver.SnapshotInfo()
+	foldCase := (remote && style == env.PathStyleWindows) || (!remote && runtime.GOOS == "windows")
 
-	cwd := defaults.CWD
-	if cwd == "" {
-		cwd = info.DefaultCWD
+	baseCWD := defaults.CWD
+	if baseCWD == "" {
+		baseCWD = info.DefaultCWD
 	}
+	cwd := baseCWD
 	if req.CWD != "" {
-		if env.IsAbsPath(style, req.CWD) {
-			cwd = env.CleanPath(style, req.CWD)
-		} else if cwd != "" {
-			cwd = env.JoinPath(style, cwd, req.CWD)
-		} else {
-			cwd = env.CleanPath(style, req.CWD)
+		resolvedCWD, err := env.ResolveEnvPath(ctx, driver, baseCWD, req.CWD)
+		if err != nil {
+			return nil, fmt.Errorf("resolve terminal working directory: %w", err)
 		}
+		cwd = resolvedCWD
 	} else if cwd != "" {
-		cwd = env.CleanPath(style, cwd)
+		if cwd == "~" || strings.HasPrefix(cwd, "~/") || (style == env.PathStyleWindows && strings.HasPrefix(cwd, `~\`)) {
+			resolvedCWD, err := env.ResolveEnvPath(ctx, driver, "", cwd)
+			if err != nil {
+				return nil, fmt.Errorf("resolve terminal working directory: %w", err)
+			}
+			cwd = resolvedCWD
+		} else {
+			cwd = env.CleanPath(style, cwd)
+		}
 	}
 
 	shell := defaults.Shell
 	if shell == "" {
 		shell = info.Config.ShellPath
 	}
+	if !remote {
+		resolvedShell, err := resolveLocalTerminalShell(shell, defaults.Environment)
+		if err != nil {
+			return nil, err
+		}
+		shell = resolvedShell
+	}
 
 	cols, rows := req.Cols, req.Rows
 	if cols == 0 {
@@ -466,23 +487,36 @@ func (s *Service) startRemote(ctx context.Context, t *terminal, req Request, def
 		rows = 30
 	}
 
-	log, err := s.createLogFile(t.info.ID)
+	log, err := s.createLogFile(id)
 	if err != nil {
 		return nil, err
 	}
 
-	// CRITICAL SECURITY INVARIANT: Never forward Core's os.Environ() or
-	// defaults.Environment to a remote environment PTY.
-	overlay := buildRemoteEnvironment(info.Config.Env, req.Environment, style == env.PathStyleWindows)
-	session, err := driver.OpenPTY(ctx, env.PTYOptions{
-		WorkingDir:     cwd,
-		ShellPath:      shell,
-		EnvOverlay:     overlay,
-		InheritHostEnv: false,
-		BaseEnv:        nil,
-		Cols:           cols,
-		Rows:           rows,
-	})
+	ptyOpts := env.PTYOptions{
+		WorkingDir: cwd,
+		ShellPath:  shell,
+		UnsetEnv:   strippedSessionEnvKeys(),
+		Cols:       cols,
+		Rows:       rows,
+	}
+	if remote {
+		// CRITICAL SECURITY INVARIANT: Never forward Core's os.Environ() or
+		// defaults.Environment to a remote environment PTY.
+		ptyOpts.InheritHostEnv = false
+		ptyOpts.BaseEnv = nil
+		ptyOpts.EnvOverlay = buildRemoteEnvironment(info.Config.Env, req.Environment, foldCase)
+	} else {
+		if defaults.Environment != nil {
+			ptyOpts.InheritHostEnv = false
+			ptyOpts.BaseEnv = append([]string{}, defaults.Environment...)
+		} else {
+			ptyOpts.InheritHostEnv = true
+			ptyOpts.BaseEnv = nil
+		}
+		ptyOpts.EnvOverlay = buildLocalTerminalOverlay(req.Environment, foldCase)
+	}
+
+	session, err := driver.OpenPTY(ctx, ptyOpts)
 	if err != nil {
 		logPath := log.Name()
 		_ = log.Close()
@@ -492,16 +526,18 @@ func (s *Service) startRemote(ctx context.Context, t *terminal, req Request, def
 
 	envID := driver.ID()
 	if envID == "" {
-		envID = defaults.EnvironmentID
+		envID = targetEnvID
 	}
-	t.envPTY, t.log = session, log
-	t.info.EnvironmentID = envID
+	t.pty = session
+	t.isLocal = !remote
+	t.log = log
+	t.info.EnvironmentID = env.NormalizeID(envID)
 	t.info.CWD, t.info.Shell, t.info.Cols, t.info.Rows, t.info.LogPath = cwd, shell, cols, rows, log.Name()
 	if t.info.Title == "" {
 		if shell != "" {
 			t.info.Title = env.BasePath(style, shell)
-		} else if envID != "" {
-			t.info.Title = envID
+		} else if t.info.EnvironmentID != "" {
+			t.info.Title = t.info.EnvironmentID
 		} else {
 			t.info.Title = "terminal"
 		}
@@ -509,6 +545,106 @@ func (s *Service) startRemote(ctx context.Context, t *terminal, req Request, def
 	go t.pump()
 	go t.wait()
 	return t, nil
+}
+
+func resolveLocalTerminalShell(configured string, baseEnv []string) (string, error) {
+	if configured != "" {
+		if filepath.IsAbs(configured) {
+			return configured, nil
+		}
+		path, err := exec.LookPath(configured)
+		if err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	if runtime.GOOS == "windows" {
+		if comspec := lookupEnv(baseEnv, "COMSPEC", true); comspec != "" {
+			if path, err := exec.LookPath(comspec); err == nil {
+				return path, nil
+			}
+		}
+		for _, candidate := range []string{"pwsh.exe", "powershell.exe", "cmd.exe"} {
+			if path, err := exec.LookPath(candidate); err == nil {
+				return path, nil
+			}
+		}
+		return "", nil
+	}
+	shell := lookupEnv(baseEnv, "SHELL", false)
+	if shell == "" && baseEnv == nil {
+		shell = os.Getenv("SHELL")
+	}
+	if shell != "" {
+		if path, err := exec.LookPath(shell); err == nil {
+			return path, nil
+		}
+	}
+	for _, candidate := range []string{"/bin/bash", "bash", "/bin/sh", "sh"} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path, nil
+		}
+	}
+	return "", errors.New("no interactive shell found")
+}
+
+func lookupEnv(entries []string, name string, foldCase bool) string {
+	val := ""
+	for _, entry := range entries {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if (foldCase && strings.EqualFold(k, name)) || (!foldCase && k == name) {
+			val = v
+		}
+	}
+	return val
+}
+
+func buildLocalTerminalOverlay(reqOverlay map[string]string, foldCase bool) []string {
+	merged := make(map[string]string, len(reqOverlay)+2)
+	canonicalKey := make(map[string]string, len(reqOverlay)+2)
+	put := func(key, value string) {
+		lookup := key
+		if foldCase {
+			lookup = strings.ToLower(key)
+		}
+		canonicalKey[lookup] = key
+		merged[lookup] = value
+	}
+	if len(reqOverlay) > 0 {
+		keys := make([]string, 0, len(reqOverlay))
+		for k := range reqOverlay {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			put(k, reqOverlay[k])
+		}
+	}
+	termKey := "TERM"
+	colorTermKey := "COLORTERM"
+	if foldCase {
+		termKey = "term"
+		colorTermKey = "colorterm"
+	}
+	if _, ok := merged[termKey]; !ok {
+		put("TERM", "xterm-256color")
+	}
+	if _, ok := merged[colorTermKey]; !ok {
+		put("COLORTERM", "truecolor")
+	}
+	lookups := make([]string, 0, len(merged))
+	for lookup := range merged {
+		lookups = append(lookups, lookup)
+	}
+	sort.Strings(lookups)
+	result := make([]string, 0, len(lookups))
+	for _, lookup := range lookups {
+		result = append(result, canonicalKey[lookup]+"="+merged[lookup])
+	}
+	return result
 }
 
 func (s *Service) createLogFile(id string) (*os.File, error) {
@@ -551,7 +687,7 @@ func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]stri
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if isRemoteStrippedSessionEnv(k, foldCase) {
+			if isStrippedSessionEnvFold(k, foldCase) || isRemoteStrippedSessionEnv(k, foldCase) {
 				continue
 			}
 			put(k, cfgEnv[k])
@@ -634,10 +770,14 @@ func buildEnvironment(base []string, overlay map[string]string) []string {
 }
 
 func isStrippedSessionEnv(key string) bool {
+	return isStrippedSessionEnvFold(key, runtime.GOOS == "windows")
+}
+
+func isStrippedSessionEnvFold(key string, foldCase bool) bool {
 	if _, ok := strippedSessionEnvironment[key]; ok {
 		return true
 	}
-	if runtime.GOOS == "windows" {
+	if foldCase {
 		for name := range strippedSessionEnvironment {
 			if strings.EqualFold(key, name) {
 				return true
@@ -664,35 +804,6 @@ func hasEnvKey(values map[string]string, key string) bool {
 	return false
 }
 
-func shellCommand(configured string) (string, []string, error) {
-	shell := configured
-	if shell == "" {
-		if runtime.GOOS == "windows" {
-			shell = os.Getenv("COMSPEC")
-			if shell == "" {
-				shell = "cmd.exe"
-			}
-		} else {
-			shell = os.Getenv("SHELL")
-			if shell == "" {
-				shell = "/bin/sh"
-			}
-		}
-	}
-	path, err := exec.LookPath(shell)
-	if err != nil {
-		return "", nil, err
-	}
-	name := strings.ToLower(strings.TrimSuffix(filepath.Base(path), ".exe"))
-	args := []string{"-i"}
-	if name == "cmd" {
-		args = []string{"/Q"}
-	} else if name == "pwsh" || name == "powershell" {
-		args = []string{"-NoLogo"}
-	}
-	return path, args, nil
-}
-
 func (t *terminal) snapshot() Info {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -711,13 +822,7 @@ func (t *terminal) pump() {
 	defer t.log.Close()
 	buf := make([]byte, 16*1024)
 	for {
-		var n int
-		var err error
-		if t.envPTY != nil {
-			n, err = t.envPTY.Read(buf)
-		} else {
-			n, err = t.pty.Read(buf)
-		}
+		n, err := t.pty.Read(buf)
 		if n > 0 {
 			t.mu.Lock()
 			remaining := int64(logBytes) - t.end
@@ -773,33 +878,10 @@ func (t *terminal) pump() {
 }
 
 func (t *terminal) wait() {
-	if t.envPTY != nil {
-		status, err := t.envPTY.Wait()
-		select {
-		case <-t.readDone:
-		case <-time.After(settleTimeout):
-			t.stop("terminal output drain exceeded its deadline")
-			<-t.readDone
-		}
-		t.closePTY()
-		t.mu.Lock()
-		t.info.State = "exited"
-		if status.HasCode {
-			code := status.Code
-			t.info.ExitCode = &code
-		}
-		if err != nil && t.info.ExitCode == nil && t.info.Error == "" {
-			t.info.Error = err.Error()
-		}
-		t.notifyLocked()
-		t.mu.Unlock()
-		close(t.done)
-		return
-	}
-	err := t.cmd.Wait()
+	status, err := t.pty.Wait()
 	// Unix drains to EOF after closing our slave handle. ConPTY may need Close
 	// to flush; run it concurrently with the reader, as required by Windows.
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && t.isLocal {
 		t.closePTY()
 	}
 	select {
@@ -811,8 +893,8 @@ func (t *terminal) wait() {
 	t.closePTY()
 	t.mu.Lock()
 	t.info.State = "exited"
-	if t.cmd.ProcessState != nil {
-		code := t.cmd.ProcessState.ExitCode()
+	if status.HasCode {
+		code := status.Code
 		t.info.ExitCode = &code
 	}
 	if err != nil && t.info.ExitCode == nil && t.info.Error == "" {
@@ -826,9 +908,7 @@ func (t *terminal) wait() {
 func (t *terminal) closePTY() {
 	t.closeOnce.Do(func() {
 		go func() {
-			if t.envPTY != nil {
-				_ = t.envPTY.Close()
-			} else if t.pty != nil {
+			if t.pty != nil {
 				_ = t.pty.Close()
 			}
 			close(t.closeDone)
@@ -843,9 +923,6 @@ func (t *terminal) stop(reason string) {
 			t.info.Error = reason
 			t.notifyLocked()
 			t.mu.Unlock()
-		}
-		if t.envPTY == nil && t.cmd != nil {
-			terminate(t.pty, t.cmd.Process)
 		}
 		t.closePTY()
 	})
@@ -869,12 +946,7 @@ func (t *terminal) write(ctx context.Context, input string, actor Actor) error {
 	t.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		var err error
-		if t.envPTY != nil {
-			_, err = io.WriteString(t.envPTY, input)
-		} else {
-			_, err = io.WriteString(t.pty, input)
-		}
+		_, err := io.WriteString(t.pty, input)
 		<-t.inputGate
 		done <- err
 	}()

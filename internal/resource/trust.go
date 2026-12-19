@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
-	"github.com/cat3399/pi-go/internal/product"
 )
 
 // TrustStore persists explicit trust decisions. Missing is intentionally not
@@ -436,29 +435,7 @@ func (s *TrustStore) OptionsForEnv(envID string, pathStyle env.PathStyle, cwd st
 // probe. Context files are intentionally excluded: AGENTS.md/CLAUDE.md are
 // loaded independently of project trust.
 func HasTrustRequiringProjectResources(cwd string) bool {
-	current, err := normalize(cwd)
-	if err != nil {
-		return false
-	}
-	for _, name := range []string{"settings.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"} {
-		if _, err := os.Stat(filepath.Join(current, product.DirectoryName, name)); err == nil {
-			return true
-		}
-	}
-	home, _ := os.UserHomeDir()
-	userSkills := filepath.Join(canonicalTrustPath(home), ".agents", "skills")
-	for directory := current; ; directory = filepath.Dir(directory) {
-		candidate := filepath.Join(directory, ".agents", "skills")
-		if candidate != userSkills {
-			if _, err := os.Stat(candidate); err == nil {
-				return true
-			}
-		}
-		if parent := filepath.Dir(directory); parent == directory {
-			break
-		}
-	}
-	return false
+	return HasTrustRequiringProjectResourcesForEnv(context.Background(), nil, cwd)
 }
 
 func canonicalTrustPath(path string) string {

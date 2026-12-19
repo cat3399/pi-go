@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ type recordedRemotePTYDriver struct {
 	info        env.Info
 	openCalls   []env.PTYOptions
 	openPTYFunc func(ctx context.Context, opts env.PTYOptions) (env.PTYSession, error)
+	pingFunc    func(ctx context.Context) (env.Info, error)
 }
 
 func (d *recordedRemotePTYDriver) ID() string               { return d.id }
@@ -53,7 +56,10 @@ func (d *recordedRemotePTYDriver) OpenPTY(ctx context.Context, opts env.PTYOptio
 	return fn(ctx, opts)
 }
 func (d *recordedRemotePTYDriver) FileIO() env.FileIO { return nil }
-func (d *recordedRemotePTYDriver) Ping(context.Context) (env.Info, error) {
+func (d *recordedRemotePTYDriver) Ping(ctx context.Context) (env.Info, error) {
+	if d.pingFunc != nil {
+		return d.pingFunc(ctx)
+	}
 	return d.SnapshotInfo(), nil
 }
 func (d *recordedRemotePTYDriver) Close() error { return nil }
@@ -569,4 +575,314 @@ func TestRemoteTerminalArtifactDirCentralizationAndFallback(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(filepath.Dir(fbOpen.Terminal.LogPath)), "pi-terminal-") {
 		t.Fatalf("fallback LogPath = %q, expected pi-terminal-* parent dir", fbOpen.Terminal.LogPath)
 	}
+}
+
+func TestTerminalResolveDriverLiveSwapAfterClose(t *testing.T) {
+	var closedV1 atomic.Bool
+	makeDriver := func(version string, closedFlag *atomic.Bool) *recordedRemotePTYDriver {
+		return &recordedRemotePTYDriver{
+			id:        "ssh-live",
+			kind:      env.DriverSSH,
+			pathStyle: env.PathStylePOSIX,
+			info: env.Info{
+				DefaultCWD: "/workspace",
+				Config: env.Config{
+					ID:        "ssh-live",
+					Driver:    env.DriverSSH,
+					ShellPath: "/bin/sh",
+					Env: map[string]string{
+						"DRIVER_VERSION": version,
+					},
+				},
+			},
+			openPTYFunc: func(_ context.Context, opts env.PTYOptions) (env.PTYSession, error) {
+				if closedFlag != nil && closedFlag.Load() {
+					return nil, errors.New("stale driver was closed")
+				}
+				return newFakePTYSession(func(data []byte, pw *io.PipeWriter) {
+					_, _ = pw.Write(append([]byte(version+":"), data...))
+				}), nil
+			},
+		}
+	}
+
+	drvV1 := makeDriver("v1", &closedV1)
+	drvV2 := makeDriver("v2", nil)
+
+	var mu sync.Mutex
+	liveDriver := drvV1
+	var resolvedIDs []string
+
+	svc := New(Options{
+		CWD:           "/workspace",
+		EnvironmentID: "ssh-live",
+		ResolveDriver: func(_ context.Context, envID string) (env.Driver, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			resolvedIDs = append(resolvedIDs, envID)
+			return liveDriver, nil
+		},
+	})
+	t.Cleanup(func() {
+		if err := svc.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
+
+	waitZero := time.Duration(0)
+	waitShort := 250 * time.Millisecond
+
+	// Open terminal 1 against driver v1.
+	t1, err := svc.Do(context.Background(), Request{Action: Open, Wait: &waitZero}, Agent)
+	if err != nil {
+		t.Fatalf("open t1 on v1: %v", err)
+	}
+	res1, err := svc.Do(context.Background(), Request{Action: Run, ID: t1.Terminal.ID, Command: "hello", Wait: &waitShort}, Agent)
+	if err != nil || !strings.Contains(res1.Text, "v1:hello") {
+		t.Fatalf("t1 run = (%q, %v)", res1.Text, err)
+	}
+
+	// Simulate Manager.SaveConfig closing drvV1 and swapping in drvV2.
+	closedV1.Store(true)
+	mu.Lock()
+	liveDriver = drvV2
+	mu.Unlock()
+
+	// Open terminal 2 MUST resolve drvV2 instead of hitting closed drvV1!
+	t2, err := svc.Do(context.Background(), Request{Action: Open, Wait: &waitZero}, Agent)
+	if err != nil {
+		t.Fatalf("open t2 after driver swap: %v", err)
+	}
+	res2, err := svc.Do(context.Background(), Request{Action: Run, ID: t2.Terminal.ID, Command: "world", Wait: &waitShort}, Agent)
+	if err != nil || !strings.Contains(res2.Text, "v2:world") {
+		t.Fatalf("t2 run = (%q, %v)", res2.Text, err)
+	}
+
+	call2, ok := drvV2.lastOpenCall()
+	if !ok {
+		t.Fatal("expected drvV2.OpenPTY to be called")
+	}
+	foundV2 := false
+	for _, entry := range call2.EnvOverlay {
+		if entry == "DRIVER_VERSION=v2" {
+			foundV2 = true
+			break
+		}
+	}
+	if !foundV2 {
+		t.Fatalf("drvV2 OpenPTY EnvOverlay missing DRIVER_VERSION=v2: %v", call2.EnvOverlay)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(resolvedIDs) != 2 || resolvedIDs[0] != "ssh-live" || resolvedIDs[1] != "ssh-live" {
+		t.Fatalf("resolvedIDs = %v, want [ssh-live ssh-live]", resolvedIDs)
+	}
+}
+
+func TestLocalTerminalUnifiedDriverConfigEnvAndUnsetEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX local PTY test")
+	}
+	dir := t.TempDir()
+	localDrv := env.NewLocalDriver(env.Config{
+		ID:         env.LocalID,
+		Driver:     env.DriverLocal,
+		DefaultCWD: dir,
+		ShellPath:  "/bin/sh",
+		Env: map[string]string{
+			"LOCAL_CFG_VAR": "from-local-cfg",
+			"OVERRIDABLE":   "cfg-val",
+			"PI_SESSION_ID": "stale-from-cfg",
+		},
+	})
+
+	svc := New(Options{
+		CWD:         dir,
+		Shell:       "/bin/sh",
+		Env:         localDrv,
+		Environment: []string{"PATH=/usr/bin:/bin", "PS1=", "PS2=", "HOST_KEEP=yes", "PI_MODEL=stale-from-host"},
+	})
+	t.Cleanup(func() {
+		if err := svc.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+	})
+
+	readUntil := func(id, cmd, expected string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		r, err := svc.Do(ctx, Request{Action: Run, ID: id, Command: cmd}, Agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := r.Text
+		for !strings.Contains(text, expected) {
+			w := 200 * time.Millisecond
+			r, err = svc.Do(ctx, Request{Action: Read, ID: id, Wait: &w}, Agent)
+			if err != nil {
+				t.Fatalf("waiting for %q in %q: %v", expected, text, err)
+			}
+			text += r.Text
+		}
+		return text
+	}
+
+	waitZero := time.Duration(0)
+	// 1. User terminal: gets Config.Env + HOST_KEEP, scrubs stale PI_SESSION_ID (from Config.Env!) and PI_MODEL (from BaseEnv!).
+	uOpen, err := svc.View(context.Background(), Request{Action: Open, Wait: &waitZero})
+	if err != nil {
+		t.Fatalf("open local user terminal: %v", err)
+	}
+	if uOpen.Terminal.EnvironmentID != env.LocalID {
+		t.Fatalf("local user terminal EnvironmentID = %q, want %q", uOpen.Terminal.EnvironmentID, env.LocalID)
+	}
+	readUntil(uOpen.Terminal.ID, `stty -echo; printf 'U:%s:%s:%s:%s:%s\n' "$HOST_KEEP" "$LOCAL_CFG_VAR" "$OVERRIDABLE" "$PI_SESSION_ID" "$PI_MODEL"`, "U:yes:from-local-cfg:cfg-val::\n")
+
+	// 2. Agent terminal: Request.Environment overrides Config.Env and injects live PI_SESSION_ID.
+	aOpen, err := svc.Do(context.Background(), Request{
+		Action: Open,
+		Wait:   &waitZero,
+		Environment: map[string]string{
+			"PI_SESSION_ID": "live-sess-99",
+			"OVERRIDABLE":   "req-val",
+		},
+	}, Agent)
+	if err != nil {
+		t.Fatalf("open local agent terminal: %v", err)
+	}
+	readUntil(aOpen.Terminal.ID, `stty -echo; printf 'A:%s:%s:%s:%s:%s\n' "$HOST_KEEP" "$LOCAL_CFG_VAR" "$OVERRIDABLE" "$PI_SESSION_ID" "$PI_MODEL"`, "A:yes:from-local-cfg:req-val:live-sess-99:\n")
+}
+
+func TestRemoteTerminalTildeCWDExpansion(t *testing.T) {
+	openFake := func(_ context.Context, _ env.PTYOptions) (env.PTYSession, error) {
+		return newFakePTYSession(nil), nil
+	}
+
+	// 1. POSIX remote driver expands "~" and "~/sub/dir" using info.HomeDir.
+	t.Run("posix_tilde_expansion", func(t *testing.T) {
+		drv := &recordedRemotePTYDriver{
+			id:        "ssh-tilde",
+			kind:      env.DriverSSH,
+			pathStyle: env.PathStylePOSIX,
+			info: env.Info{
+				DefaultCWD: "/workspace",
+				HomeDir:    "/home/remote-dev",
+				Config:     env.Config{ID: "ssh-tilde", Driver: env.DriverSSH, ShellPath: "/bin/sh"},
+			},
+			openPTYFunc: openFake,
+		}
+		svc := New(Options{
+			Resolve: func() (Defaults, error) {
+				return Defaults{CWD: "/workspace", Env: drv}, nil
+			},
+		})
+		t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+		waitZero := time.Duration(0)
+		resHome, err := svc.Do(context.Background(), Request{Action: Open, CWD: "~", Wait: &waitZero}, Agent)
+		if err != nil {
+			t.Fatalf("open CWD=~: %v", err)
+		}
+		if resHome.Terminal.CWD != "/home/remote-dev" {
+			t.Fatalf("CWD(~) = %q, want /home/remote-dev", resHome.Terminal.CWD)
+		}
+		if call, ok := drv.lastOpenCall(); !ok || call.WorkingDir != "/home/remote-dev" {
+			t.Fatalf("OpenPTY(~) WorkingDir = %q, want /home/remote-dev", call.WorkingDir)
+		}
+
+		resSub, err := svc.Do(context.Background(), Request{Action: Open, CWD: "~/repo/../app", Wait: &waitZero}, Agent)
+		if err != nil {
+			t.Fatalf("open CWD=~/repo/../app: %v", err)
+		}
+		if resSub.Terminal.CWD != "/home/remote-dev/app" {
+			t.Fatalf("CWD(~/repo/../app) = %q, want /home/remote-dev/app", resSub.Terminal.CWD)
+		}
+		if call, ok := drv.lastOpenCall(); !ok || call.WorkingDir != "/home/remote-dev/app" {
+			t.Fatalf("OpenPTY(~/repo/../app) WorkingDir = %q, want /home/remote-dev/app", call.WorkingDir)
+		}
+	})
+
+	// 2. Windows remote driver expands "~", "~/sub", and "~\sub" using PathStyleWindows.
+	t.Run("windows_tilde_expansion", func(t *testing.T) {
+		drv := &recordedRemotePTYDriver{
+			id:        "win-worker",
+			kind:      env.DriverWorker,
+			pathStyle: env.PathStyleWindows,
+			info: env.Info{
+				DefaultCWD: `C:\work`,
+				HomeDir:    `C:\Users\alice`,
+				Config:     env.Config{ID: "win-worker", Driver: env.DriverWorker, ShellPath: "pwsh.exe"},
+			},
+			openPTYFunc: openFake,
+		}
+		svc := New(Options{
+			Resolve: func() (Defaults, error) {
+				return Defaults{CWD: `C:\work`, Env: drv}, nil
+			},
+		})
+		t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+		waitZero := time.Duration(0)
+		for _, tc := range []struct {
+			input string
+			want  string
+		}{
+			{`~`, `C:\Users\alice`},
+			{`~/proj`, `C:\Users\alice\proj`},
+			{`~\proj\sub`, `C:\Users\alice\proj\sub`},
+		} {
+			res, err := svc.Do(context.Background(), Request{Action: Open, CWD: tc.input, Wait: &waitZero}, Agent)
+			if err != nil {
+				t.Fatalf("open CWD=%q: %v", tc.input, err)
+			}
+			if res.Terminal.CWD != tc.want {
+				t.Fatalf("CWD(%q) = %q, want %q", tc.input, res.Terminal.CWD, tc.want)
+			}
+			if call, ok := drv.lastOpenCall(); !ok || call.WorkingDir != tc.want {
+				t.Fatalf("OpenPTY(%q) WorkingDir = %q, want %q", tc.input, call.WorkingDir, tc.want)
+			}
+		}
+	})
+
+	// 3. When SnapshotInfo().HomeDir is empty initially, ResolveEnvPath probes Ping(ctx).
+	t.Run("probes_homedir_via_ping_when_uncached", func(t *testing.T) {
+		var pinged atomic.Bool
+		drv := &recordedRemotePTYDriver{
+			id:        "ssh-lazy-home",
+			kind:      env.DriverSSH,
+			pathStyle: env.PathStylePOSIX,
+			info: env.Info{
+				DefaultCWD: "/workspace",
+				HomeDir:    "", // unprobed
+				Config:     env.Config{ID: "ssh-lazy-home", Driver: env.DriverSSH, ShellPath: "/bin/sh"},
+			},
+			openPTYFunc: openFake,
+		}
+		drv.pingFunc = func(context.Context) (env.Info, error) {
+			pinged.Store(true)
+			out := drv.SnapshotInfo()
+			out.HomeDir = "/home/probed"
+			return out, nil
+		}
+		svc := New(Options{
+			Resolve: func() (Defaults, error) {
+				return Defaults{CWD: "/workspace", Env: drv}, nil
+			},
+		})
+		t.Cleanup(func() { _ = svc.Shutdown(context.Background()) })
+
+		waitZero := time.Duration(0)
+		res, err := svc.Do(context.Background(), Request{Action: Open, CWD: "~/code", Wait: &waitZero}, Agent)
+		if err != nil {
+			t.Fatalf("open CWD=~/code with lazy Ping: %v", err)
+		}
+		if !pinged.Load() {
+			t.Fatal("expected ResolveEnvPath to probe HomeDir via Ping")
+		}
+		if res.Terminal.CWD != "/home/probed/code" {
+			t.Fatalf("CWD = %q, want /home/probed/code", res.Terminal.CWD)
+		}
+	})
 }

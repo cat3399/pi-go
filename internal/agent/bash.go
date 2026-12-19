@@ -145,8 +145,9 @@ func (s *AgentSession) ExecuteBash(
 		s.mu.RLock()
 		executor = s.standaloneBash
 		resolve := s.resolveStandaloneBash
+		offline := s.activeEnvOffline
 		s.mu.RUnlock()
-		if resolve != nil {
+		if resolve != nil && !offline {
 			var err error
 			executor, err = resolve(ctx)
 			if err != nil {
