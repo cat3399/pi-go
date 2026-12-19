@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/provider"
 )
 
@@ -336,10 +337,7 @@ func (m *Model) selectorLoadCommand(ctx context.Context) tea.Cmd {
 	}
 	switch m.selector.kind {
 	case selectorModels:
-		cwd := strings.TrimSpace(m.state.CWD)
-		if cwd == "" {
-			cwd = m.api.DefaultCWD()
-		}
+		cwd := m.localSettingsCWD()
 		return loadModelSelectorCmd(
 			ctx, m.api, cwd, m.sessionID, m.sessionGeneration, m.selectorGeneration, m.selector.kind,
 		)
@@ -356,10 +354,7 @@ func (m *Model) selectorLoadCommand(ctx context.Context) tea.Cmd {
 			ctx, m.api, m.sessionID, m.sessionGeneration, m.selectorGeneration, m.selector.kind,
 		)
 	case selectorLoginProvider, selectorLogoutProvider:
-		cwd := strings.TrimSpace(m.state.CWD)
-		if cwd == "" {
-			cwd = m.api.DefaultCWD()
-		}
+		cwd := m.localSettingsCWD()
 		return loadProviderSelectorCmd(
 			ctx, m.api, cwd, m.sessionID, m.sessionGeneration, m.selectorGeneration, m.selector.kind,
 		)
@@ -500,11 +495,7 @@ func (m *Model) applySelectorSelection() tea.Cmd {
 			return focus
 		}
 		if !filepath.IsAbs(path) {
-			cwd := m.state.CWD
-			if strings.TrimSpace(cwd) == "" {
-				cwd = m.api.DefaultCWD()
-			}
-			path = filepath.Join(cwd, path)
+			path = filepath.Join(m.localSettingsCWD(), path)
 		}
 		m.openRequest++
 		m.setStatus("Importing session…", statusInfo)
@@ -585,7 +576,7 @@ func (m *Model) applySelectorSelection() tea.Cmd {
 			return focus
 		}
 		m.setStatus("Trusting project…", statusWarning)
-		return tea.Batch(focus, trustProjectCmd(m.ctx, m.api, m.state.CWD))
+		return tea.Batch(focus, trustProjectCmd(m.ctx, m.api, env.NormalizeID(m.state.EnvironmentID), m.state.CWD))
 	}
 	pendingAuthID := m.pendingAuthID
 	focus := m.closeSelector()

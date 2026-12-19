@@ -21,6 +21,8 @@ import { FileContextMenu, useFileContextMenu } from "./FileContextMenu";
 
 interface FileTreeProps {
   cwd: string;
+  environmentId?: string;
+  environmentLabel?: string;
   refreshKey?: number;
   activePreviewPath: string;
   listFiles(path: string): Promise<FileList>;
@@ -248,6 +250,8 @@ function TreeNode(props: {
 
 export function FileTree({
   cwd,
+  environmentId,
+  environmentLabel,
   refreshKey: externalRefreshKey = 0,
   activePreviewPath,
   listFiles,
@@ -270,7 +274,7 @@ export function FileTree({
     setDeleteTarget(null);
     setDeleteError("");
     setDeleting(false);
-  }, [cwd]);
+  }, [cwd, environmentId]);
 
   const requestDelete = useCallback((node: FileNode) => {
     if (deleting) return;
@@ -311,8 +315,8 @@ export function FileTree({
 
   useEffect(() => {
     setSelectedPath("");
+    setRoots([]);
     if (!cwd) {
-      setRoots([]);
       setError("");
       return;
     }
@@ -332,12 +336,15 @@ export function FileTree({
     return () => {
       cancelled = true;
     };
-  }, [cwd, externalRefreshKey, listFiles, refreshKey]);
+  }, [cwd, environmentId, externalRefreshKey, listFiles, refreshKey]);
 
   return (
     <section className="pi-file-tree" aria-label="文件树">
       <header className="pi-file-tree-header">
-        <span title={cwd}>{cwd ? normalizedPath(cwd).split("/").pop() || cwd : "未选择文件夹"}</span>
+        <span className="pi-file-tree-heading" title={environmentLabel ? `${environmentLabel}:${cwd}` : cwd}>
+          <span className="pi-file-tree-cwd">{cwd ? normalizedPath(cwd).split("/").pop() || cwd : "未选择文件夹"}</span>
+          {environmentLabel && <span className="pi-env-badge is-subtle">{environmentLabel}</span>}
+        </span>
         <IconAction
           label="刷新文件树"
           disabled={!cwd || loading || deleting}
@@ -362,7 +369,7 @@ export function FileTree({
         <div className="pi-file-tree-content" role="tree">
           {roots.map((node) => (
             <TreeNode
-              key={`${externalRefreshKey}:${refreshKey}:${node.path}`}
+              key={`${environmentId ?? "local"}:${externalRefreshKey}:${refreshKey}:${node.path}`}
               node={node}
               depth={0}
               cwd={cwd}

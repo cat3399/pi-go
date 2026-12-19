@@ -1,9 +1,10 @@
 import type {
-  AgentMessage, AgentReadVersion, ApplicationClient, ApplicationEventEnvelope, ApplicationOverview,
-  ApplicationReadRequest, ApplicationResources, ApplicationSnapshot, EventSubscription, HistoryItem, HistoryRun, RunsPage,
+  AgentMessage, AgentReadVersion, ApplicationClient, ApplicationEvent, ApplicationEventEnvelope, ApplicationOverview,
+  ApplicationReadRequest, ApplicationResources, ApplicationSnapshot, EnvironmentInfo, EventSubscription, HistoryItem, HistoryRun, RunsPage,
   HistoryPage, LiveSnapshot, NodesPage, ReadMessage, ReadResourceRequest, ResourceResponse, ResourceRevision,
   ProjectDirectoryPage, ProjectInfo, SessionDirectoryPage, SessionInfo, SessionMetadata, SessionResources, SessionRuntimeState, SessionVersion,
 } from "../contracts";
+import { isRemoteEnvironment, normalizeEnvironmentId, normalizePathForKey, projectKey, sortEnvironments } from "../environments.ts";
 import type { ToolEntry } from "../tool-presets";
 import { ResourceCache, retainedBytes } from "./resource-cache.ts";
 import { latestAssistantUsageInfo, type LatestAssistantUsageInfo } from "./message.ts";
@@ -130,7 +131,27 @@ function applicationKey(kind: string, query: object = {}): string { return JSON.
 function configurationKey(scope: string, id: string): string { return JSON.stringify(["configuration", scope, id]); }
 function navigationKey(id: string): string { return JSON.stringify(["navigation", id]); }
 function viewKey(id: string): string { return JSON.stringify(["view", id]); }
-function directoryKey(project: string, search: string): string { return JSON.stringify(["directory", project, search.trim().toLowerCase()]); }
+function directoryKey(project: string, search: string, environmentId?: string): string {
+  const envScope = project
+    ? normalizeEnvironmentId(environmentId)
+    : (environmentId ? normalizeEnvironmentId(environmentId) : "");
+  return JSON.stringify(["directory", envScope, project, search.trim().toLowerCase()]);
+}
+function directoryReadQuery(
+  project: string,
+  search: string,
+  limit: number,
+  environmentId?: string,
+  cursor?: string,
+): ApplicationReadRequest {
+  return {
+    project,
+    search,
+    limit,
+    ...(isRemoteEnvironment(environmentId) ? { environmentId: normalizeEnvironmentId(environmentId) } : {}),
+    ...(cursor ? { cursor } : {}),
+  };
+}
 function entityKey(id: string, generation: string, entryId: string): string { return JSON.stringify(["entry", id, generation, entryId]); }
 function runWindowKey(id: string, generation: string, runId: string): string { return JSON.stringify(["run-window", id, generation, runId]); }
 function sameVersion(a: SessionVersion | undefined, b: SessionVersion | undefined): boolean {
@@ -200,9 +221,11 @@ function appendHistoryPages(pages: HistoryPage[], tail: HistoryPage): HistoryPag
   }
   return [...pages, tail].slice(-maxWindowPages);
 }
-function projectMatches(project: string, value: SessionInfo): boolean {
-  const clean = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "");
-  return !project || clean(value.projectRoot || value.cwd) === clean(project);
+function projectMatches(project: string, value: SessionInfo, environmentId?: string): boolean {
+  if (environmentId && normalizeEnvironmentId(value.environmentId) !== normalizeEnvironmentId(environmentId)) {
+    return false;
+  }
+  return !project || normalizePathForKey(value.projectRoot || value.cwd) === normalizePathForKey(project);
 }
 function searchMatches(search: string, value: SessionInfo): boolean {
   return `${value.name ?? ""}\n${value.firstMessage}\n${value.id}`.toLowerCase().includes(search.trim().toLowerCase());
@@ -248,7 +271,7 @@ export class ApplicationDataStore {
   private readonly resetSessions = new Set<string>();
   private readonly dirtySessions = new Set<string>();
   private readonly summaryReads = new Set<string>();
-  private readonly directoryQueries = new Map<string, { project: string; search: string }>();
+  private readonly directoryQueries = new Map<string, { project: string; search: string; environmentId?: string }>();
   private readonly visibleDirectories = new Map<string, number>();
   private readonly visibleRuns = new Map<string, number>();
   private subscription: EventSubscription | null = null;
@@ -327,7 +350,9 @@ export class ApplicationDataStore {
   isMissing(id: string): boolean { return this.cache.peek(JSON.stringify(["missing", id])) === true; }
   session(id: string): SessionReadView | undefined { return this.cache.peek(viewKey(id)); }
   navigation(id: string): NavigationIndex | undefined { return this.cache.peek(navigationKey(id)); }
-  directory(project: string, search = ""): DirectoryWindow | undefined { return this.cache.peek(directoryKey(project, search)); }
+  directory(project: string, search = "", environmentId?: string): DirectoryWindow | undefined {
+    return this.cache.peek(directoryKey(project, search, environmentId));
+  }
   runDetails(id: string, runId: string): RunDetailWindow | undefined {
     const generation = this.session(id)?.window.version.generation;
     return generation ? this.cache.peek(runWindowKey(id, generation, runId)) : undefined;
@@ -357,8 +382,8 @@ export class ApplicationDataStore {
     if (window.pages.some((page) => page.items.some((item) => item.node.id === entryId))) return true;
     return window.pages.flatMap((page) => page.runs).some((run) => this.runDetails(id, run.id)?.pages.some((page) => page.items.some((item) => item.node.id === entryId)));
   }
-  watchDirectory(project: string, search = ""): () => void {
-    const key = directoryKey(project, search);
+  watchDirectory(project: string, search = "", environmentId?: string): () => void {
+    const key = directoryKey(project, search, environmentId);
     this.visibleDirectories.set(key, (this.visibleDirectories.get(key) ?? 0) + 1);
     const unpin = this.cache.pin(key);
     return () => {
@@ -620,6 +645,13 @@ export class ApplicationDataStore {
     return this.snapshotValue!;
   }
 
+  setEnvironments(environments: EnvironmentInfo[]): void {
+    if (!this.overview) return;
+    this.overview = { ...this.overview, environments: sortEnvironments(environments) };
+    this.rebuildSnapshot();
+    this.emit();
+  }
+
   private acceptOverview(value: ApplicationOverview): void {
     this.readMarkers ??= new ReadMarkers(JSON.stringify([this.client.kind, this.client.endpoint, value.agentDir]));
     this.overview = value;
@@ -630,21 +662,32 @@ export class ApplicationDataStore {
     const previous = this.cache.peek<ProjectDirectoryWindow>(projectDirectoryKey);
     let pages = more && previous ? [...previous.pages, page] : [page];
     if (!more && previous) pages = previous.pages[0]?.version === page.version ? [page, ...previous.pages.slice(1)] : previous.pages;
-    const projects = new Map(pages.flatMap((item) => item.projects).map((item) => [item.project.path, item.project]));
+    const projects = new Map(
+      pages.flatMap((item) => item.projects).map((item) => [projectKey(item.project.path, item.project.environmentId), item.project]),
+    );
     for (const item of page.projects) {
-      projects.set(item.project.path, item.project);
-      const key = directoryKey(item.project.path, "");
-      const old = this.directory(item.project.path);
+      const envId = normalizeEnvironmentId(item.project.environmentId);
+      projects.set(projectKey(item.project.path, envId), item.project);
+      const key = directoryKey(item.project.path, "", envId);
+      const old = this.directory(item.project.path, "", envId);
       const head = item.sessions;
       const window = !old ? this.directoryWindow([head], {})
         : old.pages[0]?.version === head.version ? this.directoryWindow([head, ...old.pages.slice(1)], old.overrides)
           : this.directoryWindow(old.pages, { ...old.overrides, ...Object.fromEntries(head.sessions.map((info) => [info.id, info])) });
-      this.directoryQueries.set(key, { project: item.project.path, search: "" });
+      this.directoryQueries.set(key, { project: item.project.path, search: "", environmentId: envId });
       this.cache.put(key, window);
-      this.cache.put(applicationKey("directory", { project: item.project.path, search: "", limit: directoryLimit }), head);
+      this.cache.put(applicationKey("directory", directoryReadQuery(item.project.path, "", directoryLimit, envId)), head);
     }
-    this.cache.put(projectDirectoryKey, { pages, projects: [...projects.values()].sort((a, b) => b.modified.localeCompare(a.modified) || a.path.localeCompare(b.path)),
-      next: pages.at(-1)?.next ?? (page.total > projects.size ? page.next : undefined) } satisfies ProjectDirectoryWindow);
+    this.cache.put(projectDirectoryKey, {
+      pages,
+      projects: [...projects.values()].sort(
+        (a, b) =>
+          b.modified.localeCompare(a.modified)
+          || a.path.localeCompare(b.path)
+          || normalizeEnvironmentId(a.environmentId).localeCompare(normalizeEnvironmentId(b.environmentId)),
+      ),
+      next: pages.at(-1)?.next ?? (page.total > projects.size ? page.next : undefined),
+    } satisfies ProjectDirectoryWindow);
   }
 
   async loadProjects(): Promise<void> {
@@ -665,20 +708,23 @@ export class ApplicationDataStore {
     this.rebuildSnapshot(); this.emit();
   }
 
-  async loadDirectory(project: string, search = "", more = false, force = false): Promise<DirectoryWindow> {
-    const key = directoryKey(project, search), previous = this.directory(project, search);
+  async loadDirectory(project: string, search = "", more = false, force = false, environmentId?: string): Promise<DirectoryWindow> {
+    const envScope = project
+      ? normalizeEnvironmentId(environmentId)
+      : (environmentId ? normalizeEnvironmentId(environmentId) : undefined);
+    const key = directoryKey(project, search, envScope), previous = this.directory(project, search, envScope);
     for (const candidate of this.directoryQueries.keys()) if (!this.cache.peek(candidate) && !this.visibleDirectories.has(candidate)) this.directoryQueries.delete(candidate);
-    this.directoryQueries.set(key, { project, search });
-    if (!more && !force && previous && this.cache.isFresh(applicationKey("directory", { project, search, limit: directoryLimit }), revalidateAfter)) return previous;
+    this.directoryQueries.set(key, { project, search, environmentId: envScope });
+    if (!more && !force && previous && this.cache.isFresh(applicationKey("directory", directoryReadQuery(project, search, directoryLimit, envScope)), revalidateAfter)) return previous;
     const cursor = more ? previous?.next : undefined;
     if (more && !cursor && previous) return previous;
     let page: SessionDirectoryPage;
-    try { page = (await this.readApplication("directory", { project, search, limit: cursor ? directoryMoreLimit : directoryLimit, ...(cursor ? { cursor } : {}) }, force)).data; }
+    try { page = (await this.readApplication("directory", directoryReadQuery(project, search, cursor ? directoryMoreLimit : directoryLimit, envScope, cursor), force)).data; }
     catch (error) { if (more && isConflict(error)) {
       const pages: SessionDirectoryPage[] = [];
       let next: string | undefined;
       do {
-        const result = (await this.readApplication("directory", { project, search, limit: next ? directoryMoreLimit : directoryLimit, ...(next ? { cursor: next } : {}) }, true)).data;
+        const result = (await this.readApplication("directory", directoryReadQuery(project, search, next ? directoryMoreLimit : directoryLimit, envScope, next), true)).data;
         pages.push(result); next = result.next;
       } while (next && pages.reduce((count, item) => count + item.sessions.length, 0) < (previous?.sessions.length ?? directoryLimit));
       const value = this.directoryWindow(pages, {});
@@ -716,8 +762,11 @@ export class ApplicationDataStore {
       const present = value.sessions.some((session) => session.id === id);
       // Retain updates for loaded rows. New rows are admitted through the
       // directory head, so unrelated session events cannot grow this map.
-      if (!present) { this.cache.invalidate(applicationKey("directory", { ...query, limit: directoryLimit })); continue; }
-      const match = info && projectMatches(query.project, info) && searchMatches(query.search, info);
+      if (!present) {
+        this.cache.invalidate(applicationKey("directory", directoryReadQuery(query.project, query.search, directoryLimit, query.environmentId)));
+        continue;
+      }
+      const match = info && projectMatches(query.project, info, query.environmentId) && searchMatches(query.search, info);
       this.cache.put(key, this.directoryWindow(value.pages, { ...value.overrides, [id]: match ? info : null }));
     }
   }
@@ -1276,6 +1325,10 @@ export class ApplicationDataStore {
       this.cache.invalidate(resourceKey(id, "metadata"));
     }
     let view = this.session(id);
+    if (event.type === "environment_changed") {
+      this.applyEnvironmentChanged(event);
+      return "full";
+    }
     if (event.type === "project_catalog") { this.cache.forget(projectDirectoryKey); this.cache.invalidate(applicationKey("overview")); return "full"; }
     if (event.type === "session_catalog") {
       this.cache.invalidate(applicationKey("overview"));
@@ -1472,6 +1525,44 @@ export class ApplicationDataStore {
     return "full";
   }
 
+  private applyEnvironmentChanged(event: ApplicationEvent): void {
+    if (!this.overview) {
+      this.cache.invalidate(applicationKey("overview"));
+      return;
+    }
+    const change = typeof event.change === "string" ? event.change : "";
+    const envId = typeof event.envId === "string" ? event.envId.trim() : "";
+    const rawInfo = event.info && typeof event.info === "object" ? (event.info as Partial<EnvironmentInfo>) : null;
+    const info = rawInfo && typeof rawInfo.id === "string" && rawInfo.id.trim()
+      ? (rawInfo as EnvironmentInfo)
+      : null;
+    const current = this.overview.environments ?? [];
+    if (change === "config_deleted") {
+      const targetId = envId || info?.id || "";
+      if (!targetId) {
+        this.cache.invalidate(applicationKey("overview"));
+        return;
+      }
+      this.overview = {
+        ...this.overview,
+        environments: current.filter((item) => item.id !== targetId),
+      };
+      this.rebuildSnapshot();
+      return;
+    }
+    if (info) {
+      const next = current.filter((item) => item.id !== info.id);
+      next.push(info);
+      this.overview = {
+        ...this.overview,
+        environments: sortEnvironments(next),
+      };
+      this.rebuildSnapshot();
+      return;
+    }
+    this.cache.invalidate(applicationKey("overview"));
+  }
+
   private updateRunning(id: string, state: SessionRuntimeState): void {
     if (!this.overview) return;
     const running = Boolean(state.isPromptRunning || state.isStreaming || state.isCompacting || state.isBashRunning || state.phase && state.phase !== "idle");
@@ -1492,8 +1583,8 @@ export class ApplicationDataStore {
       const work: Promise<unknown>[] = selected.map((id) => this.loadSession(id));
       if (!this.cache.isFresh(applicationKey("overview"))) work.push(this.refreshOverview());
       for (const [key, query] of this.directoryQueries) {
-        if (this.visibleDirectories.has(key) && !this.cache.isFresh(applicationKey("directory", { ...query, limit: directoryLimit })))
-          work.push(this.loadDirectory(query.project, query.search));
+        if (this.visibleDirectories.has(key) && !this.cache.isFresh(applicationKey("directory", directoryReadQuery(query.project, query.search, directoryLimit, query.environmentId))))
+          work.push(this.loadDirectory(query.project, query.search, false, false, query.environmentId));
       }
       for (const id of summaries) work.push(this.read(id, "metadata").then(({ data }) => { this.patchSummary(id, data.info); this.rebuildSnapshot(); this.emit(); }));
       void Promise.allSettled(work).then((results) => {
@@ -1504,7 +1595,7 @@ export class ApplicationDataStore {
   }
 
   private async refreshLoadedDirectories(): Promise<void> {
-    await Promise.all([...this.directoryQueries].filter(([key]) => this.visibleDirectories.has(key)).map(([, query]) => this.loadDirectory(query.project, query.search, false, true)));
+    await Promise.all([...this.directoryQueries].filter(([key]) => this.visibleDirectories.has(key)).map(([, query]) => this.loadDirectory(query.project, query.search, false, true, query.environmentId)));
   }
 
   async validateVisible(): Promise<void> {

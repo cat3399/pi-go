@@ -88,10 +88,7 @@ func Run(ctx context.Context, options Options) error {
 		explicitTheme := strings.TrimSpace(options.ThemeSetting) != ""
 		setting := options.ThemeSetting
 		if !explicitTheme {
-			cwd := strings.TrimSpace(snapshot.Info.CWD)
-			if cwd == "" {
-				cwd = options.Application.DefaultCWD()
-			}
+			cwd := localSettingsCWD(options.Application, snapshot.Info.EnvironmentID, snapshot.Info.CWD)
 			uiSettings, settingsErr := options.Application.GetUISettings(ctx, cwd)
 			if settingsErr != nil {
 				return fmt.Errorf("load TUI settings: %w", settingsErr)

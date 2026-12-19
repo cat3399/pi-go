@@ -9,6 +9,7 @@ import (
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/agentmsg"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/session"
 )
@@ -18,6 +19,10 @@ func (m *Model) applyApplicationEvent(event application.Event) []tea.Cmd {
 		return nil
 	}
 	m.revision = event.Sequence
+	if _, ok := event.Value.(application.EnvironmentChangedEvent); ok {
+		m.updateSlashPalette()
+		return nil
+	}
 	if event.SessionID != m.sessionID {
 		return nil
 	}
@@ -269,6 +274,10 @@ func (m *Model) upsertBashUpdate(update agent.BashExecutionUpdateEvent) {
 }
 
 func (m *Model) applyEntry(entry session.Entry) {
+	if change, ok := entry.EnvironmentChange(); ok {
+		m.state.ActiveEnvironmentID = env.NormalizeID(change.EnvironmentID)
+		m.state.ActiveCWD = change.CWD
+	}
 	if message, ok := entry.AgentMessage(); ok {
 		m.removeLiveForMessage(message)
 	}
@@ -415,7 +424,13 @@ func (m *Model) handleCommandFinished(message commandFinishedMsg) []tea.Cmd { //
 		}
 		m.composer.RestoreDraftIfEmpty(message.draft, message.draftImages)
 		m.updateSlashPalette()
-		m.setStatus(message.err.Error(), statusError)
+		if _, envSwitch := message.command.(application.SwitchEnvironmentCommand); envSwitch {
+			errMsg := "Environment switch failed: " + message.err.Error()
+			m.appendLocalNotice("Environment", errMsg)
+			m.setStatus(errMsg, statusError)
+		} else {
+			m.setStatus(message.err.Error(), statusError)
+		}
 		return []tea.Cmd{m.requestState()}
 	}
 	refreshState := false
@@ -606,6 +621,42 @@ func (m *Model) handleCommandFinished(message commandFinishedMsg) []tea.Cmd { //
 			m.setStatus("Session tree position updated", statusSuccess)
 		}
 		refreshSnapshot, refreshState = true, true
+	case application.SwitchEnvironmentResult:
+		res := result.Result
+		targetEnv := env.NormalizeID(res.EnvironmentID)
+		switch res.State {
+		case "completed":
+			m.state.ActiveEnvironmentID = targetEnv
+			if strings.TrimSpace(res.CWD) != "" {
+				m.state.ActiveCWD = res.CWD
+			}
+			msg := "Active environment switched to " + targetEnv
+			if strings.TrimSpace(res.CWD) != "" {
+				msg += " (" + res.CWD + ")"
+			}
+			m.appendLocalNotice("Environment", msg)
+			m.setStatus(msg, statusSuccess)
+		case "accepted":
+			msg := "Environment switch to " + targetEnv
+			if strings.TrimSpace(res.CWD) != "" {
+				msg += " (" + res.CWD + ")"
+			}
+			msg += " queued for next turn"
+			m.appendLocalNotice("Environment", msg)
+			m.setStatus(msg, statusInfo)
+		case "failed", "cancelled":
+			msg := strings.TrimSpace(res.Error)
+			if msg == "" {
+				msg = fmt.Sprintf("Environment switch to %s %s", targetEnv, res.State)
+			}
+			m.appendLocalNotice("Environment", msg)
+			m.setStatus(msg, statusError)
+		default:
+			msg := fmt.Sprintf("Environment %s: %s", targetEnv, res.State)
+			m.appendLocalNotice("Environment", msg)
+			m.setStatus(msg, statusInfo)
+		}
+		refreshState = true
 	default:
 		m.setStatus(strings.ReplaceAll(string(message.command.Type()), "_", " ")+" completed", statusSuccess)
 		refreshState = true

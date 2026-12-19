@@ -16,6 +16,7 @@ import (
 	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/app"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/filelock"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/product"
@@ -359,9 +360,10 @@ func (a externalControlAccess) Info() SessionInfo {
 	a.session.mu.Lock()
 	defer a.session.mu.Unlock()
 	if a.session.view == nil {
-		return SessionInfo{ID: a.session.id}
+		return SessionInfo{ID: a.session.id, EnvironmentID: env.LocalID}
 	}
 	info := a.session.view.binding.Info
+	info.EnvironmentID = env.NormalizeID(info.EnvironmentID)
 	summary := a.session.view.history.manager.Summary()
 	info.MessageCount = summary.MessageCount
 	info.LastAssistantMessageID = summary.LastAssistantMessageID
@@ -391,6 +393,13 @@ func (a externalControlAccess) Dispatch(context.Context, Command) (CommandResult
 	return nil, errors.New("外部 Agent 会话不支持 pi-go 原生上下文换窗或状态命令")
 }
 
+func (a externalControlAccess) ExecuteControl(ctx context.Context, args []string, stdin string, report func(string)) (string, error) {
+	if a.session == nil || a.session.service == nil {
+		return "", ErrSessionUnavailable
+	}
+	return a.session.service.ExecuteControl(ctx, a.session.id, args, stdin, report)
+}
+
 var externalUnsetEnv = []string{
 	"PI_SESSION_FILE",
 	"PI_SESSION_ENDPOINT",
@@ -414,7 +423,7 @@ type BackendState struct {
 	Capabilities          acp.Capabilities
 }
 
-func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, cwd string) (State, error) {
+func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, envID string, pathStyle env.PathStyle, cwd string) (State, error) {
 	if s.nativeOnly {
 		return State{}, errors.New("external Agents unavailable")
 	}
@@ -436,8 +445,9 @@ func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, c
 	if o.ThinkingLevel != nil {
 		level = string(*o.ThinkingLevel)
 	}
+	normEnv := env.NormalizeID(envID)
 	now := time.Now()
-	info := SessionInfo{Backend: o.Backend, ID: "acp-" + rand.Text(), CWD: cwd, Created: now, Modified: now}
+	info := SessionInfo{Backend: o.Backend, EnvironmentID: normEnv, ID: "acp-" + rand.Text(), CWD: cwd, Created: now, Modified: now}
 	b := backendBinding{Info: info, Model: model, Level: level}
 	m, err := s.openExternal(ctx, b)
 	if err != nil {
@@ -448,7 +458,7 @@ func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, c
 	err = x.saveLocked()
 	x.mu.Unlock()
 	if err == nil {
-		err = s.activateProject(cwd)
+		err = s.activateProjectInEnv(normEnv, pathStyle, cwd)
 	}
 	if err == nil {
 		err = s.register(m)
@@ -462,11 +472,12 @@ func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, c
 }
 
 func (s *Service) openExternal(ctx context.Context, b backendBinding) (*managedSession, error) {
+	b.Info.EnvironmentID = env.NormalizeID(b.Info.EnvironmentID)
 	x := &externalSession{service: s, id: b.Info.ID}
 	if err := x.load(ctx, b); err != nil {
 		return nil, err
 	}
-	m := &managedSession{external: x, id: x.id, cwd: b.Info.CWD}
+	m := &managedSession{external: x, id: x.id, envID: b.Info.EnvironmentID, cwd: b.Info.CWD}
 	m.touch()
 	return m, nil
 }
@@ -488,6 +499,15 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	if err != nil {
 		return err
 	}
+	b.Info.EnvironmentID = env.NormalizeID(b.Info.EnvironmentID)
+	isRemote := b.Info.EnvironmentID != env.LocalID
+	processCWD := b.Info.CWD
+	if isRemote {
+		processCWD = x.service.acpScratchDir(b.Info.EnvironmentID, "", b.Info.CWD)
+		if err := os.MkdirAll(processCWD, 0o700); err != nil {
+			return fmt.Errorf("create ACP scratch directory: %w", err)
+		}
+	}
 	history, err := newBackendHistory(b)
 	if err != nil {
 		return err
@@ -496,14 +516,14 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	if err != nil {
 		return err
 	}
-	history.local = a.LocalSession(program, b.Info.CWD, b.RemoteID)
+	history.local = a.LocalSession(program, processCWD, b.RemoteID)
 	v := &externalView{binding: b, history: history}
 	docs, err := app.ProductionDocumentation(ctx, x.service.production, x.service.paths)
 	if err != nil && x.service.production.DocsDir != "" {
 		_ = history.manager.Close()
 		return err
 	}
-	appendExtra, err := resource.LoadAppendSystemPrompt(ctx, b.Info.CWD, x.service.paths.AgentDir)
+	appendExtra, err := resource.LoadAppendSystemPrompt(ctx, processCWD, x.service.paths.AgentDir)
 	if err != nil {
 		_ = history.manager.Close()
 		return err
@@ -529,19 +549,28 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 		AppendSystemPrompt: appendExtra,
 		HasLiveEndpoint:    control != nil,
 	})
-	env := []string{
+	if isRemote {
+		appendPrompt = appendACPRemoteWorkspacePrompt(appendPrompt, b.Info.EnvironmentID, b.Info.CWD, processCWD, x.service.envs)
+	}
+	envVars := []string{
 		"PI_BACKEND=" + a.ID,
 		"PI_SESSION_ID=" + b.Info.ID,
 		"PI_SESSION_AGENT_DIR=" + x.service.paths.AgentDir,
 	}
+	if isRemote {
+		envVars = append(envVars,
+			"PI_ENVIRONMENT_ID="+b.Info.EnvironmentID,
+			"PI_REMOTE_CWD="+b.Info.CWD,
+		)
+	}
 	if executable != "" {
-		env = append(env, "PI_EXECUTABLE="+executable)
+		envVars = append(envVars, "PI_EXECUTABLE="+executable)
 	}
 	if docs.DocsPath != "" {
-		env = append(env, "PI_DOCS_DIR="+docs.DocsPath)
+		envVars = append(envVars, "PI_DOCS_DIR="+docs.DocsPath)
 	}
 	for key, value := range controlEnv {
-		env = append(env, key+"="+value)
+		envVars = append(envVars, key+"="+value)
 	}
 	var promptFile string
 	if a.ID == "opencode" && strings.TrimSpace(appendPrompt) != "" {
@@ -569,11 +598,11 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 			_ = history.manager.Close()
 			return mergeErr
 		}
-		env = append(env, merged)
+		envVars = append(envVars, merged)
 	}
-	c, h, err := acp.ConnectWithOptions(ctx, program, b.Info.CWD, acp.ConnectOptions{
+	c, h, err := acp.ConnectWithOptions(ctx, program, processCWD, acp.ConnectOptions{
 		ClientVersion: product.Version,
-		Env:           env,
+		Env:           envVars,
 		UnsetEnv:      externalUnsetEnv,
 	}, func(id string, u acp.Update) error { return x.update(v, id, u) })
 	if err != nil {
@@ -605,7 +634,7 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	v.client, v.control, v.promptFile, v.hello = c, control, promptFile, h
 	v.capabilities = a.Capabilities(h)
 	v.steerMode = a.SteerMode(h)
-	params := map[string]any{"cwd": b.Info.CWD, "mcpServers": []any{}}
+	params := map[string]any{"cwd": processCWD, "mcpServers": []any{}}
 	_ = a.ApplySystemPrompt(h, params, appendPrompt)
 	method := "session/new"
 	if b.RemoteID != "" {
@@ -631,7 +660,7 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 	x.mu.Lock()
 	if b.RemoteID == "" {
 		v.binding.RemoteID = cfg.SessionID
-		history.local = a.LocalSession(program, b.Info.CWD, cfg.SessionID)
+		history.local = a.LocalSession(program, processCWD, cfg.SessionID)
 	}
 	v.config = cfg
 	err = history.finish(llm.Usage{})
@@ -944,9 +973,14 @@ func (x *externalSession) stateLocked() State {
 	for _, item := range x.queue {
 		followUp = append(followUp, item.message)
 	}
-	state := State{SessionID: x.id, CWD: b.Info.CWD, Backend: backend, Phase: agent.PhaseIdle,
+	envID := env.NormalizeID(b.Info.EnvironmentID)
+	state := State{
+		SessionID: x.id, EnvironmentID: envID, CWD: b.Info.CWD,
+		ActiveEnvironmentID: envID, ActiveCWD: b.Info.CWD,
+		Backend: backend, Phase: agent.PhaseIdle,
 		ThinkingLevel: provider.ThinkingLevel(thought.Current()), MessageCount: v.history.manager.Summary().MessageCount,
-		PendingMessageCount: len(steering) + len(followUp), QueuedMessages: agent.QueueState{Steering: steering, FollowUp: followUp}, ContextUsage: v.usage}
+		PendingMessageCount: len(steering) + len(followUp), QueuedMessages: agent.QueueState{Steering: steering, FollowUp: followUp}, ContextUsage: v.usage,
+	}
 	if b.Info.Name != "" {
 		state.SessionName = &b.Info.Name
 	}
@@ -1040,7 +1074,16 @@ func (x *externalSession) live() (LiveSnapshot, bool, error) {
 	if err := v.history.live(&read); err != nil {
 		return LiveSnapshot{}, false, err
 	}
-	return LiveSnapshot{Revision: x.service.CurrentRevision(), SessionID: x.id, PromptRunning: state.IsPromptRunning, Backend: &state, State: agent.SessionReadSnapshot{Agent: read, History: history}}, true, nil
+	return LiveSnapshot{
+		Revision:            x.service.CurrentRevision(),
+		SessionID:           x.id,
+		EnvironmentID:       state.EnvironmentID,
+		ActiveEnvironmentID: state.ActiveEnvironmentID,
+		ActiveCWD:           state.ActiveCWD,
+		PromptRunning:       state.IsPromptRunning,
+		Backend:             &state,
+		State:               agent.SessionReadSnapshot{Agent: read, History: history},
+	}, true, nil
 }
 
 func (x *externalSession) busy() (bool, error) {
@@ -2121,9 +2164,16 @@ func (s *Service) deleteRemoteBinding(ctx context.Context, adapter acp.Adapter, 
 	if err != nil {
 		return err
 	}
+	processCWD := b.Info.CWD
+	if env.NormalizeID(b.Info.EnvironmentID) != env.LocalID {
+		processCWD = s.acpScratchDir(b.Info.EnvironmentID, "", b.Info.CWD)
+		if mkErr := os.MkdirAll(processCWD, 0o700); mkErr != nil {
+			processCWD = s.DefaultCWD()
+		}
+	}
 	deleteCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	c, h, err := acp.Connect(deleteCtx, program, b.Info.CWD, nil)
+	c, h, err := acp.Connect(deleteCtx, program, processCWD, nil)
 	if err != nil {
 		return err
 	}
@@ -2179,11 +2229,19 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 		x.gate.Unlock()
 		return nil, errors.New("当前外部 Agent 仅支持从对话末尾分支")
 	}
+	forkCWD := binding.Info.CWD
+	if env.NormalizeID(binding.Info.EnvironmentID) != env.LocalID {
+		forkCWD = s.acpScratchDir(binding.Info.EnvironmentID, "", binding.Info.CWD)
+		if err := os.MkdirAll(forkCWD, 0o700); err != nil {
+			x.gate.Unlock()
+			return nil, fmt.Errorf("create ACP scratch directory: %w", err)
+		}
+	}
 	forkCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	var cfg acp.Config
 	err := v.client.Call(forkCtx, "session/fork", map[string]any{
 		"sessionId":  binding.RemoteID,
-		"cwd":        binding.Info.CWD,
+		"cwd":        forkCWD,
 		"mcpServers": []any{},
 	}, &cfg)
 	cancel()
@@ -2208,6 +2266,7 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 	forked := backendBinding{
 		Info: SessionInfo{
 			Backend:         binding.Info.Backend,
+			EnvironmentID:   env.NormalizeID(binding.Info.EnvironmentID),
 			ID:              newID,
 			CWD:             binding.Info.CWD,
 			Created:         now,
@@ -2234,4 +2293,38 @@ func (s *Service) forkExternalSession(ctx context.Context, source *managedSessio
 	}
 	s.events.publish(Event{SessionID: newID, Value: SessionCatalogEvent{Change: SessionCreated}})
 	return ForkResult{SessionID: &newID}, nil
+}
+
+func appendACPRemoteWorkspacePrompt(base, envID, remoteCWD, scratchDir string, envs *env.Manager) string {
+	var out strings.Builder
+	if trimmed := strings.TrimSpace(base); trimmed != "" {
+		out.WriteString(trimmed)
+		out.WriteString("\n\n")
+	}
+	envLabel := envID
+	if envs != nil {
+		if info, ok := envs.GetInfo(envID); ok {
+			var details []string
+			if info.Driver != "" {
+				details = append(details, string(info.Driver))
+			}
+			if info.OS != "" {
+				details = append(details, info.OS)
+			}
+			if len(details) > 0 {
+				envLabel = fmt.Sprintf("%s (%s)", envID, strings.Join(details, "/"))
+			}
+		}
+	}
+	fmt.Fprintf(&out, "Remote Target Workspace (IMPORTANT):\n")
+	fmt.Fprintf(&out, "- The user's project lives on execution environment %q at %q — NOT in your current local working directory (%q), which is an empty Core host scratch directory.\n", envLabel, remoteCWD, scratchDir)
+	fmt.Fprintf(&out, "- Your native local file and shell tools operate on the Core host, NOT on environment %q. Do not treat files in %q as the target project.\n", envID, scratchDir)
+	fmt.Fprintf(&out, "- To inspect and modify files or run commands on %q (or any other configured environment), use `\"$PI_EXECUTABLE\" env ...` in your shell:\n", envID)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env list` — list configured execution environments and status\n")
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env info %s` — inspect environment metadata and capabilities\n", envID)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env exec %s --cwd %s -- <command>` — execute commands in the remote workspace\n", envID, remoteCWD)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env read|write|edit|ls|grep|find %s ...` — inspect, search, and edit remote files\n", envID)
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env cp <srcEnv>:<srcPath> <dstEnv>:<dstPath>` — copy files or directories across environments (use `local:...` for the Core host)\n")
+	fmt.Fprintf(&out, "  - `\"$PI_EXECUTABLE\" env --help` (and `\"$PI_EXECUTABLE\" env <subcommand> --help`) — view full options before invoking unfamiliar subcommands.")
+	return out.String()
 }

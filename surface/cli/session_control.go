@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/cat3399/pi-go/internal/acp"
@@ -29,6 +31,21 @@ type sessionControlRequest struct {
 	Action    string                     `json:"action"`
 	Query     session.HistoryViewQuery   `json:"query,omitempty"`
 	Change    agent.ContextChangeRequest `json:"change,omitempty"`
+	Args      []string                   `json:"args,omitempty"`
+	Stdin     string                     `json:"stdin,omitempty"`
+}
+
+type sessionControlExecRequest struct {
+	SessionID string   `json:"sessionId,omitempty"`
+	Args      []string `json:"args"`
+	Stdin     string   `json:"stdin,omitempty"`
+}
+
+type sessionControlStreamEvent struct {
+	Chunk  string `json:"chunk,omitempty"`
+	Done   bool   `json:"done,omitempty"`
+	Output string `json:"output,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 type sessionLiveInfo struct {
@@ -89,7 +106,13 @@ func startSessionControlListener(target application.SessionControlTarget) (strin
 	if err != nil {
 		return "", "", nil, fmt.Errorf("start session CLI access: %w", err)
 	}
-	server := &http.Server{Handler: sessionControlHandler(target, token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	server := &http.Server{
+		Handler:           sessionControlHandler(target, token),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       0,
+		WriteTimeout:      0,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() { _ = server.Serve(listener) }()
 	return "http://" + listener.Addr().String() + "/session", token, server, nil
 }
@@ -133,7 +156,7 @@ func AttachExternalSession(target application.SessionControlTarget) (map[string]
 
 func sessionControlHandler(access application.SessionControlTarget, token string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/session" {
+		if r.Method != http.MethodPost || (r.URL.Path != "/session" && r.URL.Path != "/control") {
 			http.NotFound(w, r)
 			return
 		}
@@ -141,7 +164,28 @@ func sessionControlHandler(access application.SessionControlTarget, token string
 			http.Error(w, "session access denied", http.StatusUnauthorized)
 			return
 		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20))
+		if r.URL.Path == "/control" {
+			decoder := json.NewDecoder(r.Body)
+			decoder.DisallowUnknownFields()
+			var request sessionControlExecRequest
+			if err := decoder.Decode(&request); err != nil {
+				http.Error(w, "invalid control request", http.StatusBadRequest)
+				return
+			}
+			var trailing any
+			if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+				http.Error(w, "invalid trailing request", http.StatusBadRequest)
+				return
+			}
+			if request.SessionID != "" && request.SessionID != access.SessionID() {
+				http.Error(w, "session ID does not match this endpoint", http.StatusConflict)
+				return
+			}
+			serveSessionControlStream(w, r, access, request.Args, request.Stdin)
+			return
+		}
+
+		decoder := json.NewDecoder(r.Body)
 		decoder.DisallowUnknownFields()
 		var request sessionControlRequest
 		if err := decoder.Decode(&request); err != nil {
@@ -151,6 +195,14 @@ func sessionControlHandler(access application.SessionControlTarget, token string
 		var trailing any
 		if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 			http.Error(w, "invalid trailing request", http.StatusBadRequest)
+			return
+		}
+		if request.Action == "control" {
+			if request.SessionID != "" && request.SessionID != access.SessionID() {
+				http.Error(w, "session ID does not match this endpoint", http.StatusConflict)
+				return
+			}
+			serveSessionControlStream(w, r, access, request.Args, request.Stdin)
 			return
 		}
 		if request.SessionID != access.SessionID() {
@@ -195,6 +247,150 @@ func sessionControlHandler(access application.SessionControlTarget, token string
 		}
 		_ = json.NewEncoder(w).Encode(response)
 	})
+}
+
+func serveSessionControlStream(w http.ResponseWriter, r *http.Request, access application.SessionControlTarget, args []string, stdin string) {
+	executor, ok := access.(application.SessionControlExecutor)
+	if !ok {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusNotImplemented)
+		_ = json.NewEncoder(w).Encode(sessionControlStreamEvent{
+			Done:  true,
+			Error: "session target does not support control commands",
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+
+	var writeMu sync.Mutex
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	writeEvent := func(ev sessionControlStreamEvent) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = enc.Encode(ev)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	output, err := executor.ExecuteControl(r.Context(), args, stdin, func(chunk string) {
+		if chunk == "" {
+			return
+		}
+		writeEvent(sessionControlStreamEvent{Chunk: chunk})
+	})
+	final := sessionControlStreamEvent{Done: true, Output: output}
+	if err != nil {
+		final.Error = err.Error()
+	}
+	writeEvent(final)
+}
+
+func parseLoopbackSessionEndpoint(endpoint string) (*url.URL, error) {
+	address, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || address.Scheme != "http" || address.User != nil || address.RawQuery != "" || address.Fragment != "" ||
+		(address.Path != "/session" && address.Path != "/control") ||
+		net.ParseIP(address.Hostname()) == nil || !net.ParseIP(address.Hostname()).IsLoopback() {
+		return nil, fmt.Errorf("session endpoint must be a loopback HTTP /session endpoint")
+	}
+	return address, nil
+}
+
+func callSessionControlStream(
+	ctx context.Context,
+	endpoint, token, sessionID string,
+	args []string,
+	stdin string,
+	onChunk func(string),
+) (string, error) {
+	address, err := parseLoopbackSessionEndpoint(endpoint)
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		return "", fmt.Errorf("PI_SESSION_TOKEN is required for live session access")
+	}
+	controlURL := *address
+	controlURL.Path = "/control"
+
+	body, err := json.Marshal(sessionControlExecRequest{
+		SessionID: sessionID,
+		Args:      args,
+		Stdin:     stdin,
+	})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, controlURL.String(), bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport:     transport,
+		Timeout:       0,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("connect to current session: %w", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+		var ev sessionControlStreamEvent
+		if json.Unmarshal(raw, &ev) == nil && ev.Error != "" {
+			return ev.Output, errors.New(ev.Error)
+		}
+		if msg := strings.TrimSpace(string(raw)); msg != "" {
+			return "", fmt.Errorf("session control returned HTTP %d: %s", response.StatusCode, msg)
+		}
+		return "", fmt.Errorf("session control returned HTTP %d", response.StatusCode)
+	}
+
+	decoder := json.NewDecoder(response.Body)
+	var (
+		finalOutput string
+		finalErr    string
+		gotDone     bool
+	)
+	for {
+		var ev sessionControlStreamEvent
+		if err := decoder.Decode(&ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return finalOutput, fmt.Errorf("decode session control stream: %w", err)
+		}
+		if ev.Chunk != "" && onChunk != nil {
+			onChunk(ev.Chunk)
+		}
+		if ev.Done {
+			gotDone = true
+			finalOutput = ev.Output
+			finalErr = ev.Error
+			break
+		}
+	}
+	if !gotDone {
+		return finalOutput, errors.New("session control stream ended unexpectedly")
+	}
+	if finalErr != "" {
+		return finalOutput, errors.New(finalErr)
+	}
+	return finalOutput, nil
 }
 
 func callSessionControl(ctx context.Context, endpoint, token string, request sessionControlRequest) (sessionControlResponse, error) {

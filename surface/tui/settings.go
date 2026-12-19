@@ -118,10 +118,7 @@ func (m *Model) changeTheme(setting string) tea.Cmd {
 		m.setStatus(err.Error(), statusError)
 		return nil
 	}
-	cwd := m.state.CWD
-	if cwd == "" {
-		cwd = m.api.DefaultCWD()
-	}
+	cwd := m.localSettingsCWD()
 	m.setStatus("Updating color theme…", statusInfo)
 	return func() tea.Msg {
 		effective, updateErr := m.api.SetTheme(m.ctx, cwd, persistedThemeSetting(normalized))

@@ -125,6 +125,7 @@ func serveFixture() {
 		}
 	}
 	if capture := os.Getenv("PI_ACP_FIXTURE_CAPTURE"); capture != "" {
+		wd, _ := os.Getwd()
 		payload := obj{
 			"PI_BACKEND":           os.Getenv("PI_BACKEND"),
 			"PI_SESSION_ID":        os.Getenv("PI_SESSION_ID"),
@@ -133,6 +134,9 @@ func serveFixture() {
 			"PI_SESSION_FILE":      os.Getenv("PI_SESSION_FILE"),
 			"PI_MODEL":             os.Getenv("PI_MODEL"),
 			"PI_REASONING_LEVEL":   os.Getenv("PI_REASONING_LEVEL"),
+			"PI_ENVIRONMENT_ID":    os.Getenv("PI_ENVIRONMENT_ID"),
+			"PI_REMOTE_CWD":        os.Getenv("PI_REMOTE_CWD"),
+			"PROCESS_CWD":          wd,
 			"OPENCODE_CONFIG":      os.Getenv("OPENCODE_CONFIG_CONTENT"),
 		}
 		if data, err := json.Marshal(payload); err == nil {
@@ -145,19 +149,33 @@ func serveFixture() {
 			ID     int
 			Method string
 			Params struct {
-				ConfigID, SessionID, Value string
-				Prompt                     []struct{ Text string }
+				ConfigID, SessionID, Value, CWD string
+				Prompt                          []struct{ Text string }
 			}
 		}
 		if json.Unmarshal(in.Bytes(), &m) != nil {
 			os.Exit(2)
 		}
+		logCWD := func(method, cwd string) {
+			if logPath := os.Getenv("PI_ACP_FIXTURE_CWD_LOG"); logPath != "" {
+				f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+				if err == nil {
+					_, _ = fmt.Fprintf(f, "%s\t%s\n", method, cwd)
+					_ = f.Close()
+				}
+			}
+		}
 		switch m.Method {
 		case "initialize":
 			reply(m.ID, initResult)
 		case "session/new":
+			logCWD(m.Method, m.Params.CWD)
+			if capture := os.Getenv("PI_ACP_FIXTURE_SESSION_NEW_CWD"); capture != "" {
+				_ = os.WriteFile(capture, []byte(m.Params.CWD), 0o600)
+			}
 			reply(m.ID, config())
 		case "session/load":
+			logCWD(m.Method, m.Params.CWD)
 			if m.Params.SessionID != sessionID && m.Params.SessionID != "opaque:forked" {
 				os.Exit(3)
 			}
@@ -185,6 +203,7 @@ func serveFixture() {
 			}
 			reply(m.ID, obj{"sessionId": sessionID, "configOptions": config()["configOptions"]})
 		case "session/fork":
+			logCWD(m.Method, m.Params.CWD)
 			reply(m.ID, obj{"sessionId": "opaque:forked", "configOptions": config()["configOptions"]})
 		case "session/delete":
 			if marker := os.Getenv("PI_ACP_FIXTURE_DELETED"); marker != "" {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -18,6 +17,9 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 	}
 	if err := validFilesystemArgument("path", input.Path); err != nil {
 		return inputError(err)
+	}
+	if s.isRemote() {
+		return s.readRemote(ctx, input)
 	}
 	path, err := resolveReadPath(s.workingDir, input.Path)
 	if err != nil {
@@ -58,15 +60,7 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 			return ToolResult{Text: operationErrorText(err)}, err
 		}
 		if processErr != nil {
-			message := "[Image omitted: could not be resized below the inline image size limit.]"
-			if errors.Is(processErr, errImageConversion) {
-				message = "[Image omitted: could not be converted to a supported inline image format.]"
-			} else if errors.Is(processErr, errImageSafety) {
-				message = "[Image omitted: image dimensions exceed the safe in-process decode limit.]"
-			} else if errors.Is(processErr, errImageOutput) {
-				message = "[Image omitted: encoded image exceeds the inline image size limit.]"
-			}
-			return ToolResult{Text: fmt.Sprintf("Read image file [%s]\n%s", mimeType, message)}, nil
+			return formatImageProcessError(mimeType, processErr), nil
 		}
 		result, err := imageToolResult(processed)
 		if err != nil {
@@ -83,6 +77,22 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 	if err != nil {
 		return readFailure(input.Path, ctx, err)
 	}
+	return s.formatReadTextResult(ctx, input, state)
+}
+
+func formatImageProcessError(mimeType string, processErr error) ToolResult {
+	message := "[Image omitted: could not be resized below the inline image size limit.]"
+	if errors.Is(processErr, errImageConversion) {
+		message = "[Image omitted: could not be converted to a supported inline image format.]"
+	} else if errors.Is(processErr, errImageSafety) {
+		message = "[Image omitted: image dimensions exceed the safe in-process decode limit.]"
+	} else if errors.Is(processErr, errImageOutput) {
+		message = "[Image omitted: encoded image exceeds the inline image size limit.]"
+	}
+	return ToolResult{Text: fmt.Sprintf("Read image file [%s]\n%s", mimeType, message)}
+}
+
+func (s *FilesystemSuite) formatReadTextResult(ctx context.Context, input ReadInput, state streamedReadText) (ToolResult, error) {
 	if state.start >= state.totalFileLines {
 		return ToolResult{}, fmt.Errorf("%w: offset %d is beyond end of file (%d lines total)", ErrFilesystemPath, state.start+1, state.totalFileLines)
 	}
@@ -112,7 +122,7 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 	return ToolResult{Text: output, Details: details}, nil
 }
 
-func watchReadCancellation(ctx context.Context, file *os.File) func() {
+func watchReadCancellation(ctx context.Context, file io.Closer) func() {
 	if ctx == nil || ctx.Done() == nil {
 		return func() {}
 	}

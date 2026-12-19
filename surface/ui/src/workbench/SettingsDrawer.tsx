@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, Languages, MessageSquareText, Pencil, Radio, Settings, Trash2 } from "lucide-react";
-import type { ApplicationClient, ClientKind, TranslationSettingsView } from "../contracts";
+import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, Languages, MessageSquareText, Pencil, Radio, Server, Settings, Trash2 } from "lucide-react";
+import type { ApplicationClient, ClientKind, EnvironmentInfo, TranslationSettingsView } from "../contracts";
 import { useDialogFocus } from "../primitives/useDialogFocus";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
@@ -8,6 +8,7 @@ import type { RemoteConnection } from "../remote-connections";
 import type { HostUpdater } from "../host-update";
 import { HostUpdatePanel } from "./HostUpdatePanel";
 import { useBackNavigation } from "../primitives/useBackNavigation";
+import { EnvironmentsSettings } from "./EnvironmentsSettings";
 import { ExternalAgents } from "./ExternalAgents";
 import { ModelManagement } from "./ModelManagement";
 import { TranslationSettings } from "./TranslationSettings";
@@ -18,6 +19,8 @@ interface SettingsDrawerProps {
   cwd: string;
   kind: ClientKind;
   endpoint: string;
+  hubEndpoint?: string;
+  environments?: EnvironmentInfo[];
   nodes: RemoteConnection[];
   version: string;
   hostUpdater?: HostUpdater;
@@ -32,6 +35,7 @@ interface SettingsDrawerProps {
   onRemoveRemote(endpoint: string): void;
   onStreamingInputBehaviorChange(value: StreamingInputBehavior): void;
   onTranslationSettingsChange?(value: TranslationSettingsView): void;
+  onRefreshEnvironments?(): Promise<EnvironmentInfo[]>;
 }
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
@@ -40,7 +44,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [editingEndpoint, setEditingEndpoint] = useState<string | undefined>();
   const [removingEndpoint, setRemovingEndpoint] = useState("");
   const [error, setError] = useState("");
-  const [page, setPage] = useState<"connection" | "agents" | "models" | "translation" | "input" | "about">("connection");
+  const [page, setPage] = useState<"connection" | "environments" | "agents" | "models" | "translation" | "input" | "about">("connection");
   const dialogRef = useRef<HTMLElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const removeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -113,6 +117,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           >
             <Bot size={17} />
             <span>外部 Agent</span>
+          </button>}
+          {props.client.environments && <button
+            type="button"
+            className={page === "environments" ? "is-active" : ""}
+            aria-label="执行环境"
+            onClick={() => setPage("environments")}
+          >
+            <Server size={17} />
+            <span>执行环境</span>
           </button>}
           <button
             type="button"
@@ -281,6 +294,14 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               </div>
             </section>
           </>
+        ) : page === "environments" ? (
+          <EnvironmentsSettings
+            key={`${props.client.kind}:${props.client.endpoint}`}
+            client={props.client}
+            environments={props.environments ?? []}
+            hubEndpoint={props.hubEndpoint}
+            onRefresh={props.onRefreshEnvironments}
+          />
         ) : page === "agents" ? <ExternalAgents key={props.client.endpoint} client={props.client} /> : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "translation" ? <TranslationSettings key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} onChange={props.onTranslationSettingsChange} /> : page === "input" ? (
           <>
             <h1>输入</h1>

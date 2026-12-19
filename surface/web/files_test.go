@@ -201,7 +201,11 @@ func TestDOCXPreviewUsesOriginalWrapperAndEscapesContent(t *testing.T) {
 	if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
-	preview, err := renderDOCXPreview(filePath, `<example>.docx`)
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := renderDOCXPreviewBytes(data, `<example>.docx`)
 	if err != nil {
 		t.Fatal(err)
 	}

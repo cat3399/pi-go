@@ -148,7 +148,7 @@ func TestCatalogDirectoriesRefreshHeadersWithoutWaitingForHistory(t *testing.T) 
 	}()
 	select {
 	case value := <-locations:
-		if len(value) != 1 || value[0] != (SessionLocation{Path: path, ID: "directory-session", Cwd: root}) {
+		if len(value) != 1 || value[0] != (SessionLocation{Path: path, ID: "directory-session", Cwd: root, EnvironmentID: "local"}) {
 			t.Fatalf("directory projection = %#v", value)
 		}
 	case <-time.After(2 * time.Second):

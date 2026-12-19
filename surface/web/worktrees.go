@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 var dirtyWorktreeError = regexp.MustCompile(`(?i)contains modified or untracked files|is dirty`)
@@ -20,7 +21,17 @@ func handleWorktreeList(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
 			return
 		}
-		result, err := api.ListWorktrees(request.Context(), cwd)
+		envID, err := resolveEnvID(queryEnvID(request))
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		var result application.WorktreeList
+		if envID == env.LocalID {
+			result, err = api.ListWorktrees(request.Context(), cwd)
+		} else {
+			result, err = api.ListWorktreesInEnv(request.Context(), envID, cwd)
+		}
 		if err != nil {
 			writeWorktreeError(writer, err, http.StatusInternalServerError)
 			return
@@ -42,8 +53,9 @@ func handleWorktreeAdd(api application.API) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			CWD    string `json:"cwd"`
-			Branch string `json:"branch"`
+			CWD           string `json:"cwd"`
+			Branch        string `json:"branch"`
+			EnvironmentID string `json:"environmentId"`
 		}
 		if err := json.Unmarshal(body, &input); err != nil {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd and branch must be strings"))
@@ -57,7 +69,21 @@ func handleWorktreeAdd(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("branch is required"))
 			return
 		}
-		result, err := api.AddWorktree(request.Context(), input.CWD, input.Branch)
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		var result application.WorktreeCreated
+		if envID == env.LocalID {
+			result, err = api.AddWorktree(request.Context(), input.CWD, input.Branch)
+		} else {
+			result, err = api.AddWorktreeInEnv(request.Context(), envID, input.CWD, input.Branch)
+		}
 		if err != nil {
 			writeWorktreeError(writer, err, http.StatusBadRequest)
 			return
@@ -74,9 +100,10 @@ func handleWorktreeRemove(api application.API) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			CWD   string `json:"cwd"`
-			Path  string `json:"path"`
-			Force bool   `json:"force"`
+			CWD           string `json:"cwd"`
+			Path          string `json:"path"`
+			Force         bool   `json:"force"`
+			EnvironmentID string `json:"environmentId"`
 		}
 		if err := json.Unmarshal(body, &input); err != nil {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd and path must be strings"))
@@ -90,7 +117,21 @@ func handleWorktreeRemove(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("path is required"))
 			return
 		}
-		if err := api.RemoveWorktree(request.Context(), input.CWD, input.Path, input.Force); err != nil {
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		if envID == env.LocalID {
+			err = api.RemoveWorktree(request.Context(), input.CWD, input.Path, input.Force)
+		} else {
+			err = api.RemoveWorktreeInEnv(request.Context(), envID, input.CWD, input.Path, input.Force)
+		}
+		if err != nil {
 			if dirtyWorktreeError.MatchString(err.Error()) {
 				writeJSON(writer, http.StatusConflict, map[string]any{"error": err.Error(), "dirty": true})
 				return
@@ -103,6 +144,9 @@ func handleWorktreeRemove(api application.API) http.HandlerFunc {
 }
 
 func writeWorktreeError(writer http.ResponseWriter, err error, fallbackStatus int) {
+	if writeEnvironmentErrorIfMatched(writer, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, application.ErrResourceAccessDenied):
 		writeAPIError(writer, http.StatusForbidden, errors.New("Access denied"))

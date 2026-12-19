@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -60,6 +61,11 @@ type IDGenerator func() (string, error)
 type CreateOptions struct {
 	ID         string
 	WorkingDir string
+	// EnvironmentID identifies the execution environment anchoring this session.
+	// Empty normalizes to env.LocalID ("local").
+	EnvironmentID string
+	// PathStyle describes lexical path rules for non-local environments.
+	PathStyle env.PathStyle
 	// ParentSession records the source file when this session was extracted or
 	// forked. It is metadata only; the source is never opened for writing.
 	ParentSession string
@@ -78,14 +84,18 @@ type OpenOptions struct {
 type NewSessionOptions struct {
 	ID            string
 	ParentSession string
+	EnvironmentID string
+	PathStyle     env.PathStyle
 }
 
 // ManagerOptions supplies deterministic clock/ID boundaries to product
 // assembly and tests without exposing the underlying Store.
 type ManagerOptions struct {
-	NewSession NewSessionOptions
-	Now        Clock
-	NewEntryID IDGenerator
+	NewSession    NewSessionOptions
+	EnvironmentID string
+	PathStyle     env.PathStyle
+	Now           Clock
+	NewEntryID    IDGenerator
 }
 
 // RecoveryResult describes an explicit, user-requested repair. Ordinary Open
@@ -272,6 +282,7 @@ func cloneFileOperations(value FileOperations) FileOperations {
 type Header struct {
 	id               string
 	workingDir       string
+	environmentID    string
 	parentSession    string
 	hasParentSession bool
 	timestamp        time.Time
@@ -280,6 +291,7 @@ type Header struct {
 
 func (h Header) ID() string                    { return h.id }
 func (h Header) WorkingDir() string            { return h.workingDir }
+func (h Header) EnvironmentID() string         { return env.NormalizeID(h.environmentID) }
 func (h Header) ParentSession() (string, bool) { return h.parentSession, h.hasParentSession }
 func (h Header) Timestamp() time.Time          { return h.timestamp }
 func (h Header) Version() int                  { return 3 }
@@ -511,11 +523,13 @@ func (n TreeNode) clone() TreeNode {
 // ExtractOptions names the durable target and its new header. TargetPath must
 // not already exist. The selected source path is copied without mutation.
 type ExtractOptions struct {
-	TargetPath string
-	ID         string
-	WorkingDir string
-	Now        Clock
-	NewEntryID IDGenerator
+	TargetPath    string
+	ID            string
+	WorkingDir    string
+	EnvironmentID string
+	PathStyle     env.PathStyle
+	Now           Clock
+	NewEntryID    IDGenerator
 }
 
 func (e Entry) ID() string           { return e.id }

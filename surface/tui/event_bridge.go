@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -67,12 +68,12 @@ func readClipboardImageCmd(
 func loadFileCompletionsCmd(
 	ctx context.Context,
 	api application.API,
-	cwd string,
+	envID, cwd string,
 	target fileCompletionTarget,
 	generation uint64,
 ) tea.Cmd {
 	return func() tea.Msg {
-		result, err := api.QueryFileIndex(ctx, cwd, target.query)
+		result, err := api.QueryFileIndexInEnv(ctx, envID, cwd, target.query)
 		return fileCompletionsLoadedMsg{generation: generation, target: target, result: result, err: err}
 	}
 }
@@ -458,8 +459,11 @@ func restoreQueuedMessagesCmd(
 
 func createSessionCmd(ctx context.Context, api application.API, current application.State, sourceGeneration, request uint64) tea.Cmd {
 	return func() tea.Msg {
-		options := application.NewSessionOptions{CWD: current.CWD}
-		if options.CWD == "" {
+		options := application.NewSessionOptions{
+			EnvironmentID: current.EnvironmentID,
+			CWD:           current.CWD,
+		}
+		if options.CWD == "" && env.NormalizeID(current.EnvironmentID) == env.LocalID {
 			options.CWD = api.DefaultCWD()
 		}
 		if current.HasModel {
@@ -578,16 +582,16 @@ func deleteSessionCmd(
 	}
 }
 
-func projectTrustStatusCmd(ctx context.Context, api application.API, cwd string) tea.Cmd {
+func projectTrustStatusCmd(ctx context.Context, api application.API, envID, cwd string) tea.Cmd {
 	return func() tea.Msg {
-		status, err := api.ProjectTrust(ctx, cwd)
+		status, err := api.ProjectTrustInEnv(ctx, envID, cwd)
 		return projectTrustMsg{status: status, err: err}
 	}
 }
 
-func trustProjectCmd(ctx context.Context, api application.API, cwd string) tea.Cmd {
+func trustProjectCmd(ctx context.Context, api application.API, envID, cwd string) tea.Cmd {
 	return func() tea.Msg {
-		status, err := api.TrustProject(ctx, cwd)
+		status, err := api.TrustProjectInEnv(ctx, envID, cwd)
 		return projectTrustMsg{status: status, applied: err == nil, err: err}
 	}
 }

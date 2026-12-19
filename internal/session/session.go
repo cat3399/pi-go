@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -69,7 +70,11 @@ func createWithStorage(storage sessionStorage, path string, options CreateOption
 			releaseSessionWriter(claim)
 		}
 	}()
-	workingDir, err := resolveWorkingDir(options.WorkingDir)
+	envID, wireEnvID, err := normalizeHeaderEnvID(options.EnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	workingDir, err := resolveWorkingDirForEnv(envID, options.PathStyle, options.WorkingDir)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +105,7 @@ func createWithStorage(storage sessionStorage, path string, options CreateOption
 		ID:            sessionID,
 		Timestamp:     formatISOTime(timestamp),
 		WorkingDir:    workingDir,
+		EnvironmentID: wireEnvID,
 		ParentSession: options.ParentSession,
 	}
 	raw, err := json.Marshal(wire)
@@ -124,6 +130,7 @@ func createWithStorage(storage sessionStorage, path string, options CreateOption
 		header: Header{
 			id:               sessionID,
 			workingDir:       workingDir,
+			environmentID:    envID,
 			parentSession:    options.ParentSession,
 			hasParentSession: options.ParentSession != "",
 			timestamp:        timestamp,
@@ -1055,6 +1062,37 @@ func resolveWorkingDir(path string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
+func normalizeHeaderEnvID(envID string) (normalized string, wireValue string, err error) {
+	if !utf8.ValidString(envID) {
+		return "", "", fmt.Errorf("%w: invalid environment id", ErrInvalidSession)
+	}
+	normalized = env.NormalizeID(envID)
+	if normalized == env.LocalID {
+		return env.LocalID, "", nil
+	}
+	if err := env.ValidateID(normalized); err != nil {
+		return "", "", fmt.Errorf("%w: %v", ErrInvalidSession, err)
+	}
+	return normalized, normalized, nil
+}
+
+func resolveWorkingDirForEnv(envID string, style env.PathStyle, path string) (string, error) {
+	normalized, _, err := normalizeHeaderEnvID(envID)
+	if err != nil {
+		return "", err
+	}
+	if normalized == env.LocalID {
+		return resolveWorkingDir(path)
+	}
+	if !utf8.ValidString(path) || strings.TrimSpace(path) == "" || strings.IndexByte(path, 0) >= 0 {
+		return "", fmt.Errorf("%w: working directory must be non-empty valid UTF-8", ErrInvalidSession)
+	}
+	if style != "" && style != env.PathStylePOSIX && style != env.PathStyleWindows {
+		return "", fmt.Errorf("%w: unsupported path style %q", ErrInvalidSession, style)
+	}
+	return env.CleanPath(style, path), nil
+}
+
 func validateOpaqueID(value, field string) error {
 	if !utf8.ValidString(value) || strings.TrimSpace(value) == "" {
 		return fmt.Errorf("%s must be non-empty valid UTF-8", field)
@@ -1094,5 +1132,6 @@ type newHeaderWire struct {
 	ID            string `json:"id"`
 	Timestamp     string `json:"timestamp"`
 	WorkingDir    string `json:"cwd"`
+	EnvironmentID string `json:"environmentId,omitempty"`
 	ParentSession string `json:"parentSession,omitempty"`
 }

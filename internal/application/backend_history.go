@@ -13,6 +13,7 @@ import (
 	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/session"
 	"github.com/cat3399/pi-go/internal/tool"
@@ -76,8 +77,17 @@ func newBackendHistory(b backendBinding) (*backendHistory, error) {
 		remoteIDs:       map[string]string{},
 		seenCompactions: map[string]struct{}{},
 	}
+	envID := env.NormalizeID(b.Info.EnvironmentID)
+	var pathStyle env.PathStyle
+	if envID != env.LocalID {
+		if looksLikeWindowsPath(b.Info.CWD) {
+			pathStyle = env.PathStyleWindows
+		} else {
+			pathStyle = env.PathStylePOSIX
+		}
+	}
 	manager, err := session.InMemorySessionManagerWithOptions(b.Info.CWD, session.ManagerOptions{
-		NewSession: session.NewSessionOptions{ID: b.Info.ID}, Now: h.now,
+		NewSession: session.NewSessionOptions{ID: b.Info.ID, EnvironmentID: envID, PathStyle: pathStyle}, Now: h.now,
 		NewEntryID: func() (string, error) { h.seq++; return fmt.Sprintf("m%x", h.seq), nil },
 	})
 	if err != nil {

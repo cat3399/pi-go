@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/installation"
 	"github.com/cat3399/pi-go/internal/product"
 )
@@ -21,11 +22,22 @@ func PrepareProduction(ctx context.Context, config ProductionConfig) (Production
 		return ProductionPaths{}, err
 	}
 	importLegacy := config.AgentDir == "" && product.EnvironmentValue(config.Environment, product.AgentDirectoryEnvironment) == ""
-	if err := installation.InitializeAgent(ctx, paths.AgentDir, paths.WorkingDir, config.Environment, importLegacy); err != nil {
+	localEnv := env.NormalizeID(config.EnvironmentID) == env.LocalID
+	hostBaseDir := paths.WorkingDir
+	if !localEnv {
+		if cwd, wdErr := os.Getwd(); wdErr == nil && cwd != "" {
+			hostBaseDir = cwd
+		} else {
+			hostBaseDir = "."
+		}
+	}
+	if err := installation.InitializeAgent(ctx, paths.AgentDir, hostBaseDir, config.Environment, importLegacy); err != nil {
 		return ProductionPaths{}, fmt.Errorf("initialize agent directory: %w", err)
 	}
-	if err := installation.InitializeProject(ctx, paths.WorkingDir); err != nil {
-		return ProductionPaths{}, fmt.Errorf("initialize project directory: %w", err)
+	if localEnv {
+		if err := installation.InitializeProject(ctx, paths.WorkingDir); err != nil {
+			return ProductionPaths{}, fmt.Errorf("initialize project directory: %w", err)
+		}
 	}
 	return paths, nil
 }
@@ -39,7 +51,15 @@ func ProductionDocumentation(ctx context.Context, config ProductionConfig, paths
 func productionDocumentation(ctx context.Context, config ProductionConfig, paths ProductionPaths) (product.Documentation, error) {
 	docsDirectory := ""
 	if config.DocsDir != "" {
-		directory, err := product.ResolvePath(config.DocsDir, paths.WorkingDir)
+		baseDir := paths.WorkingDir
+		if env.NormalizeID(config.EnvironmentID) != env.LocalID {
+			if cwd, wdErr := os.Getwd(); wdErr == nil && cwd != "" {
+				baseDir = cwd
+			} else {
+				baseDir = "."
+			}
+		}
+		directory, err := product.ResolvePath(config.DocsDir, baseDir)
 		if err != nil {
 			return product.Documentation{}, fmt.Errorf("resolve documentation directory: %w", err)
 		}

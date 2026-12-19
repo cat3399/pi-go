@@ -1,7 +1,9 @@
 package resource
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +12,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
 )
 
@@ -179,11 +182,16 @@ func buildSystemPromptOptions(c Config, snapshot Snapshot) BuildSystemPromptOpti
 		value := basePrompt
 		custom = &value
 	}
+	envID := c.EnvironmentID
+	if c.isRemoteEnv() {
+		envID = c.effectiveEnvironmentID()
+	}
 	return BuildSystemPromptOptions{
 		CustomPrompt: custom, SelectedTools: selected, ToolSnippets: snippets, PromptGuidelines: guidelines,
 		AppendSystemPrompt: strings.Join(snapshot.AppendSystem, "\n\n"), CWD: c.CWD,
 		ContextFiles: snapshot.Instructions, Skills: snapshot.Skills,
 		ReadmePath: c.ReadmePath, DocsPath: c.DocsPath,
+		EnvironmentID: envID, HasControlTool: c.HasControlTool,
 	}
 }
 
@@ -198,6 +206,8 @@ type BuildSystemPromptOptions struct {
 	Skills             []Skill
 	ReadmePath         string
 	DocsPath           string
+	EnvironmentID      string
+	HasControlTool     bool
 }
 
 // BuildSystemPrompt is a behavioral port of coding-agent's system prompt
@@ -213,10 +223,12 @@ func BuildSystemPrompt(options BuildSystemPromptOptions) string {
 		tools = []string{"read", "bash", "edit", "write"}
 	}
 	hasRead := containsString(tools, "read")
+	isNonLocal := options.EnvironmentID != "" && env.NormalizeID(options.EnvironmentID) != env.LocalID
+	useControlTool := options.HasControlTool || isNonLocal || containsString(tools, "pi-go")
 	if options.CustomPrompt != nil && *options.CustomPrompt != "" {
 		prompt := *options.CustomPrompt + appendSection + formatContextFiles(options.ContextFiles)
-		if hasRead {
-			prompt += formatSkillsForPrompt(options.Skills)
+		if hasRead || useControlTool {
+			prompt += formatSkillsForPrompt(options.Skills, useControlTool, isNonLocal)
 		}
 		return prompt + "\nCurrent working directory: " + promptCWD
 	}
@@ -232,7 +244,7 @@ func BuildSystemPrompt(options BuildSystemPromptOptions) string {
 		toolsList = strings.Join(visibleTools, "\n")
 	}
 
-	guidelines := make([]string, 0, len(options.PromptGuidelines)+3)
+	guidelines := make([]string, 0, len(options.PromptGuidelines)+5)
 	seen := map[string]struct{}{}
 	addGuideline := func(value string) {
 		if _, ok := seen[value]; ok {
@@ -245,10 +257,16 @@ func BuildSystemPrompt(options BuildSystemPromptOptions) string {
 		if !containsString(tools, "grep") && !containsString(tools, "find") && !containsString(tools, "ls") {
 			addGuideline("Use bash for file operations like ls, rg, find")
 		}
-		addGuideline(`In bash, "$PI_EXECUTABLE" runs the current pi-go binary. PI_SESSION_ID identifies this session; PI_SESSION_FILE is its JSONL path (unset for in-memory sessions); PI_SESSION_AGENT_DIR is the agent data directory. PI_PROVIDER, PI_MODEL and PI_REASONING_LEVEL give the selected provider, model and reasoning level.`)
-		if options.DocsPath != "" {
-			addGuideline("To view this or another conversation, see docs/context-management.md.")
+		if !useControlTool {
+			addGuideline(`In bash, "$PI_EXECUTABLE" runs the current pi-go binary. PI_SESSION_ID identifies this session; PI_SESSION_FILE is its JSONL path (unset for in-memory sessions); PI_SESSION_AGENT_DIR is the agent data directory. PI_PROVIDER, PI_MODEL and PI_REASONING_LEVEL give the selected provider, model and reasoning level.`)
+			if options.DocsPath != "" {
+				addGuideline("To view this or another conversation, see docs/context-management.md.")
+			}
 		}
+	}
+	if useControlTool {
+		addGuideline(`Use the pi-go control tool for pi-go session, env, docs, skill, and artifact operations (e.g. ["session", ...], ["env", ...], ["docs", ...], ["skill", ...]).`)
+		addGuideline(`Run the pi-go control tool with ["--help"] or ["<subcommand>", "--help"] to discover available commands and options.`)
 	}
 	for _, guideline := range options.PromptGuidelines {
 		if normalized := strings.TrimFunc(guideline, isECMAScriptWhitespace); normalized != "" {
@@ -270,12 +288,12 @@ In addition to the tools above, you may have access to other custom tools depend
 
 Guidelines:
 %s`, product.Name, toolsList, strings.Join(guidelines, "\n"))
-	if options.DocsPath != "" {
+	if !useControlTool && options.DocsPath != "" {
 		prompt += formatLocalDocumentationSection(options.ReadmePath, options.DocsPath)
 	}
 	prompt += appendSection + formatContextFiles(options.ContextFiles)
-	if hasRead {
-		prompt += formatSkillsForPrompt(options.Skills)
+	if hasRead || useControlTool {
+		prompt += formatSkillsForPrompt(options.Skills, useControlTool, isNonLocal)
 	}
 	return prompt + "\nCurrent working directory: " + promptCWD
 }
@@ -330,6 +348,7 @@ func BuildExternalSystemPrompt(options BuildExternalSystemPromptOptions) string 
 		out.WriteString("- Pass `--id <session-id>` to `\"$PI_EXECUTABLE\" session history read|search|windows` to inspect another saved session.\n")
 	}
 	out.WriteString("- Run `\"$PI_EXECUTABLE\" session list` to discover saved native and external pi-go sessions.\n")
+	out.WriteString("- Run `\"$PI_EXECUTABLE\" env --help` (e.g. `env list|info|exec|read|write|edit|ls|grep|find|cp`) to discover and operate on execution environments connected to pi-go.\n")
 	out.WriteString("- Native `pi-go session context status|new|compact` window-handoff commands apply only to native pi-go sessions, not external ACP sessions.")
 	if options.DocsPath != "" {
 		out.WriteString(formatLocalDocumentationSection(options.ReadmePath, options.DocsPath))
@@ -373,7 +392,12 @@ func formatContextFiles(files []Instruction) string {
 	return out.String()
 }
 
-func formatSkillsForPrompt(skills []Skill) string {
+func isRemoteSkill(skill Skill) bool {
+	id := strings.TrimSpace(skill.EnvironmentID)
+	return id != "" && id != "core" && env.NormalizeID(id) != env.LocalID
+}
+
+func formatSkillsForPrompt(skills []Skill, useControlTool, isNonLocal bool) string {
 	visible := make([]Skill, 0, len(skills))
 	for _, skill := range skills {
 		if !skill.DisableModelInvocation {
@@ -383,14 +407,30 @@ func formatSkillsForPrompt(skills []Skill) string {
 	if len(visible) == 0 {
 		return ""
 	}
+	if !useControlTool {
+		lines := []string{
+			"\n\nThe following skills provide specialized instructions for specific tasks.",
+			"Use the read tool to load a skill's file when the task matches its description.",
+			"When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
+			"", "<available_skills>",
+		}
+		for _, skill := range visible {
+			lines = append(lines, "  <skill>", "    <name>"+escape(skill.Name)+"</name>", "    <description>"+escape(skill.Description)+"</description>", "    <location>"+escape(skill.Path)+"</location>", "  </skill>")
+		}
+		return strings.Join(append(lines, "</available_skills>"), "\n")
+	}
 	lines := []string{
 		"\n\nThe following skills provide specialized instructions for specific tasks.",
-		"Use the read tool to load a skill's file when the task matches its description.",
-		"When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
+		`Use the pi-go control tool (["skill", ...]) to load Core skills, or the read tool for workspace skills in the active environment.`,
+		"When a workspace skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
 		"", "<available_skills>",
 	}
 	for _, skill := range visible {
-		lines = append(lines, "  <skill>", "    <name>"+escape(skill.Name)+"</name>", "    <description>"+escape(skill.Description)+"</description>", "    <location>"+escape(skill.Path)+"</location>", "  </skill>")
+		lines = append(lines, "  <skill>", "    <name>"+escape(skill.Name)+"</name>", "    <description>"+escape(skill.Description)+"</description>")
+		if isRemoteSkill(skill) || (!isNonLocal && skill.Scope == ScopeProject) {
+			lines = append(lines, "    <location>"+escape(skill.Path)+"</location>")
+		}
+		lines = append(lines, "  </skill>")
 	}
 	return strings.Join(append(lines, "</available_skills>"), "\n")
 }
@@ -399,6 +439,13 @@ func formatSkillsForPrompt(skills []Skill) string {
 // read at invocation time so an edited SKILL.md takes effect without a resource
 // reload, exactly as in pi. Unknown or unreadable skills pass through unchanged.
 func ExpandSkillCommand(text string, skills []Skill) string {
+	return ExpandSkillCommandWithEnv(context.Background(), text, skills, nil)
+}
+
+// ExpandSkillCommandWithEnv expands explicit /skill:<name> commands, reading
+// remote project skills through driver.FileIO() while Core global skills
+// continue to be read from Core disk.
+func ExpandSkillCommandWithEnv(ctx context.Context, text string, skills []Skill, driver env.Driver) string {
 	if !strings.HasPrefix(text, "/skill:") {
 		return text
 	}
@@ -421,7 +468,33 @@ func ExpandSkillCommand(text string, skills []Skill) string {
 	if selected == nil {
 		return text
 	}
-	data, err := os.ReadFile(selected.Path)
+	var (
+		data []byte
+		err  error
+	)
+	if isRemoteSkill(*selected) {
+		if driver == nil || driver.Kind() == env.DriverLocal || driver.FileIO() == nil {
+			return text
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		rc, info, openErr := driver.FileIO().OpenRead(ctx, selected.Path)
+		if openErr != nil {
+			return text
+		}
+		if info.IsDir || (!info.IsRegular && info.Mode != 0) {
+			_ = rc.Close()
+			return text
+		}
+		data, err = io.ReadAll(rc)
+		closeErr := rc.Close()
+		if err == nil {
+			err = closeErr
+		}
+	} else {
+		data, err = os.ReadFile(selected.Path)
+	}
 	if err != nil {
 		return text
 	}
@@ -444,6 +517,12 @@ func ExpandSkillCommand(text string, skills []Skill) string {
 // are expanded first, then ordinary prompt templates are considered.
 func ExpandPromptInput(text string, snapshot Snapshot) string {
 	return ExpandTemplate(ExpandSkillCommand(text, snapshot.Skills), snapshot.Templates)
+}
+
+// ExpandPromptInputWithEnv is the environment-aware counterpart to
+// ExpandPromptInput.
+func ExpandPromptInputWithEnv(ctx context.Context, text string, snapshot Snapshot, driver env.Driver) string {
+	return ExpandTemplate(ExpandSkillCommandWithEnv(ctx, text, snapshot.Skills, driver), snapshot.Templates)
 }
 
 func containsString(values []string, target string) bool {

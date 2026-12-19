@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,21 +30,24 @@ func (s *FilesystemSuite) Edit(ctx context.Context, input EditInput) (ToolResult
 			return inputError(fmt.Errorf("%w: edits[%d] must be valid UTF-8", ErrInvalidFilesystemInput, index))
 		}
 	}
+	if s.isRemote() {
+		return s.editRemote(ctx, input)
+	}
 	path, err := resolveToolPath(s.workingDir, input.Path)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	key, err := mutationKey(path)
+	key, err := s.localMutationKey(path)
 	if err != nil {
 		return ToolResult{}, err
 	}
 	var outcome ToolResult
 	err = s.mutations.with(ctx, key, func() error {
-		currentKey, err := mutationKey(path)
+		currentKey, err := s.localMutationKey(path)
 		if err != nil {
 			return err
 		}
-		if filepath.Clean(currentKey) != filepath.Clean(key) {
+		if currentKey != key {
 			return fmt.Errorf("%w: edit target changed before read", ErrFilesystemPath)
 		}
 		readPath, err := resolveMutationDestination(path)

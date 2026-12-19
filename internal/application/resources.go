@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/installation"
 	modelcatalog "github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/resource"
@@ -21,14 +23,34 @@ type ProjectTrustStatus struct {
 }
 
 func (s *Service) ProjectTrust(ctx context.Context, cwd string) (ProjectTrustStatus, error) {
-	cwd, err := ValidateCWD(cwd)
+	return s.ProjectTrustInEnv(ctx, env.LocalID, cwd)
+}
+
+func (s *Service) ProjectTrustInEnv(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
+	ctx = normalizeContext(ctx)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return ProjectTrustStatus{}, err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	resolved, style, err := s.validateCWDInEnv(ctx, normID, cwd)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	if err := installation.InitializeProject(normalizeContext(ctx), cwd); err != nil {
-		return ProjectTrustStatus{}, err
+	var requires bool
+	if normID == env.LocalID {
+		if err := installation.InitializeProject(ctx, resolved); err != nil {
+			return ProjectTrustStatus{}, err
+		}
+		requires = resource.HasTrustRequiringProjectResources(resolved)
+	} else {
+		driver, err := s.envs.Acquire(ctx, normID)
+		if err != nil {
+			return ProjectTrustStatus{}, err
+		}
+		requires = resource.HasTrustRequiringProjectResourcesForEnv(ctx, driver, resolved)
 	}
-	requires := resource.HasTrustRequiringProjectResources(cwd)
 	if !requires {
 		return ProjectTrustStatus{Trusted: true}, nil
 	}
@@ -36,7 +58,7 @@ func (s *Service) ProjectTrust(ctx context.Context, cwd string) (ProjectTrustSta
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	trusted, _, err := store.Get(normalizeContext(ctx), cwd)
+	trusted, _, err := store.GetForEnv(ctx, normID, style, resolved)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
@@ -44,14 +66,24 @@ func (s *Service) ProjectTrust(ctx context.Context, cwd string) (ProjectTrustSta
 }
 
 func (s *Service) TrustProject(ctx context.Context, cwd string) (ProjectTrustStatus, error) {
+	return s.TrustProjectInEnv(ctx, env.LocalID, cwd)
+}
+
+func (s *Service) TrustProjectInEnv(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
 	ctx = normalizeContext(ctx)
-	cwd, err := ValidateCWD(cwd)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return ProjectTrustStatus{}, err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	resolved, style, err := s.validateCWDInEnv(ctx, normID, cwd)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	status, err := s.ProjectTrust(ctx, cwd)
+	status, err := s.ProjectTrustInEnv(ctx, normID, resolved)
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
@@ -59,11 +91,13 @@ func (s *Service) TrustProject(ctx context.Context, cwd string) (ProjectTrustSta
 		return ProjectTrustStatus{}, ErrProjectTrustNotRequired
 	}
 
+	targetKey := s.projectKeyInEnv(normID, style, resolved)
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
 	for _, managed := range s.activeSessions() {
 		_, managedCWD, _ := managed.identity()
-		if cleanPathKey(managedCWD) == cleanPathKey(cwd) && managed.busy() {
+		managedEnv := managed.environmentID()
+		if s.projectKeyInEnv(managedEnv, "", managedCWD) == targetKey && managed.busy() {
 			return ProjectTrustStatus{}, ErrProjectBusy
 		}
 	}
@@ -71,15 +105,16 @@ func (s *Service) TrustProject(ctx context.Context, cwd string) (ProjectTrustSta
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	if err := store.Set(ctx, cwd, true); err != nil {
+	if err := store.SetForEnv(ctx, normID, style, resolved, true); err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	defer s.publishConfiguration(cwd, true, true)
+	defer s.publishConfiguration(resolved, true, true)
 
 	ids := make(map[string]struct{})
 	for _, managed := range s.activeSessions() {
 		id, managedCWD, _ := managed.identity()
-		if cleanPathKey(managedCWD) == cleanPathKey(cwd) {
+		managedEnv := managed.environmentID()
+		if s.projectKeyInEnv(managedEnv, "", managedCWD) == targetKey {
 			ids[id] = struct{}{}
 		}
 	}

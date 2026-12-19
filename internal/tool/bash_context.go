@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 // BashSessionEnvironment is the per-call session metadata and pi-go executable
@@ -89,20 +91,35 @@ func cloneBashExecutionContext(execution BashExecutionContext) BashExecutionCont
 }
 
 func (b *Bash) resolveExecutionContext(execution BashExecutionContext) (string, []string, error) {
+	remote := isRemoteEnv(b.env)
 	workingDir := b.workingDir
 	if execution.WorkingDir != "" {
 		if err := validateExecutionText("working directory", execution.WorkingDir); err != nil {
 			return "", nil, err
 		}
-		workingDir = execution.WorkingDir
-		if !filepath.IsAbs(workingDir) {
-			workingDir = filepath.Join(b.workingDir, workingDir)
+		if remote {
+			style := b.env.PathStyle()
+			if env.IsAbsPath(style, execution.WorkingDir) {
+				workingDir = env.CleanPath(style, execution.WorkingDir)
+			} else {
+				workingDir = env.JoinPath(style, b.workingDir, execution.WorkingDir)
+			}
+		} else {
+			workingDir = execution.WorkingDir
+			if !filepath.IsAbs(workingDir) {
+				workingDir = filepath.Join(b.workingDir, workingDir)
+			}
+			absolute, err := filepath.Abs(workingDir)
+			if err != nil {
+				return "", nil, fmt.Errorf("%w: resolve working directory: %v", ErrInvalidBashInput, err)
+			}
+			workingDir = filepath.Clean(absolute)
 		}
-		absolute, err := filepath.Abs(workingDir)
-		if err != nil {
-			return "", nil, fmt.Errorf("%w: resolve working directory: %v", ErrInvalidBashInput, err)
-		}
-		workingDir = filepath.Clean(absolute)
+	}
+
+	foldCase := runtime.GOOS == "windows"
+	if remote {
+		foldCase = b.env.PathStyle() == env.PathStyleWindows
 	}
 
 	overlay := make(map[string]string, len(execution.Environment)+len(strippedSessionEnvironment))
@@ -122,6 +139,9 @@ func (b *Bash) resolveExecutionContext(execution BashExecutionContext) (string, 
 			if item.value == "" {
 				continue
 			}
+			if remote && isRemoteStrippedSessionEnv(item.name, foldCase) {
+				continue
+			}
 			if err := validateExecutionText(item.name, item.value); err != nil {
 				return "", nil, err
 			}
@@ -135,9 +155,12 @@ func (b *Bash) resolveExecutionContext(execution BashExecutionContext) (string, 
 		if err := validateExecutionText("environment value for "+key, value); err != nil {
 			return "", nil, err
 		}
+		if remote && isRemoteStrippedSessionEnv(key, foldCase) {
+			continue
+		}
 		overlay[key] = value
 	}
-	return workingDir, overlayEnvironment(b.environment, overlay), nil
+	return workingDir, overlayEnvironmentFold(b.environment, overlay, foldCase), nil
 }
 
 func validateExecutionText(name, value string) error {
@@ -151,6 +174,10 @@ func validateExecutionText(name, value string) error {
 }
 
 func overlayEnvironment(base []string, overlay map[string]string) []string {
+	return overlayEnvironmentFold(base, overlay, runtime.GOOS == "windows")
+}
+
+func overlayEnvironmentFold(base []string, overlay map[string]string, foldCase bool) []string {
 	result := append([]string(nil), base...)
 	if len(overlay) == 0 {
 		return result
@@ -164,7 +191,7 @@ func overlayEnvironment(base []string, overlay map[string]string) []string {
 		filtered := result[:0]
 		for _, entry := range result {
 			existing, _, ok := splitEnvironmentEntry(entry)
-			if ok && (existing == key || runtime.GOOS == "windows" && strings.EqualFold(existing, key)) {
+			if ok && (existing == key || foldCase && strings.EqualFold(existing, key)) {
 				continue
 			}
 			filtered = append(filtered, entry)

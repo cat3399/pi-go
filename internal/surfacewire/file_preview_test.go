@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,20 @@ type filePreviewAPI struct {
 
 func (api filePreviewAPI) ResolveFile(context.Context, string, string) (application.FileResource, error) {
 	return api.resource, api.err
+}
+
+func (api filePreviewAPI) OpenFileInEnv(context.Context, string, string) (io.ReadCloser, application.FileResource, error) {
+	if api.err != nil {
+		return nil, application.FileResource{}, api.err
+	}
+	if !api.resource.IsFile {
+		return nil, application.FileResource{}, application.ErrNotFile
+	}
+	file, err := os.Open(api.resource.Path)
+	if err != nil {
+		return nil, application.FileResource{}, err
+	}
+	return file, api.resource, nil
 }
 
 func TestPreviewFileTextAndImage(t *testing.T) {

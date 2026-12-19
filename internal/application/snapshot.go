@@ -1,6 +1,10 @@
 package application
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/cat3399/pi-go/internal/env"
+)
 
 // Snapshot is the surface-neutral application catalog and event cursor. Project
 // counts and activity are derived from the same session list that it returns.
@@ -9,6 +13,7 @@ type Snapshot struct {
 	Cursor            EventCursor
 	AgentDir          string
 	DefaultCWD        string
+	Environments      []env.Info
 	Sessions          []SessionInfo
 	Projects          []ProjectInfo
 	RunningSessionIDs []string
@@ -30,6 +35,7 @@ func (s *Service) Snapshot() (Snapshot, error) {
 	}
 	return Snapshot{
 		Revision: cursor.Sequence, Cursor: cursor, AgentDir: s.AgentDir(), DefaultCWD: s.DefaultCWD(),
-		Sessions: sessions, Projects: projects, RunningSessionIDs: s.RunningIDs(),
+		Environments: s.ListEnvironments(),
+		Sessions:     sessions, Projects: projects, RunningSessionIDs: s.RunningIDs(),
 	}, nil
 }

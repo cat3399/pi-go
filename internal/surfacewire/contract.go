@@ -11,6 +11,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	protocolv1 "github.com/cat3399/pi-go/internal/protocol/v1"
 	"github.com/cat3399/pi-go/internal/provider"
 )
@@ -28,6 +29,7 @@ type ApplicationSnapshot struct {
 	Cursor            string        `json:"cursor"`
 	AgentDir          string        `json:"agentDir"`
 	DefaultCWD        string        `json:"defaultCwd"`
+	Environments      []env.Info    `json:"environments,omitempty"`
 	Projects          []ProjectInfo `json:"projects"`
 	Sessions          []SessionInfo `json:"sessions"`
 	RunningSessionIDs []string      `json:"runningSessionIds"`
@@ -47,18 +49,21 @@ func Snapshot(api application.API) (ApplicationSnapshot, error) {
 	}
 	return ApplicationSnapshot{
 		Revision: value.Revision, Cursor: EncodeEventCursor(value.Cursor), AgentDir: value.AgentDir, DefaultCWD: value.DefaultCWD,
-		Projects: projectsFromApplication(value.Projects), Sessions: sessions, RunningSessionIDs: value.RunningSessionIDs,
+		Environments: value.Environments,
+		Projects:     projectsFromApplication(value.Projects), Sessions: sessions, RunningSessionIDs: value.RunningSessionIDs,
 	}, nil
 }
 
 type ProjectInfo struct {
-	Path         string `json:"path"`
-	Modified     string `json:"modified"`
-	SessionCount int    `json:"sessionCount"`
+	EnvironmentID string `json:"environmentId"`
+	Path          string `json:"path"`
+	Modified      string `json:"modified"`
+	SessionCount  int    `json:"sessionCount"`
 }
 
 type CreateSessionRequest struct {
 	Backend       string                  `json:"backend,omitempty"`
+	EnvironmentID string                  `json:"environmentId,omitempty"`
 	CWD           string                  `json:"cwd"`
 	Provider      string                  `json:"provider,omitempty"`
 	ModelID       string                  `json:"modelId,omitempty"`
@@ -68,6 +73,7 @@ type CreateSessionRequest struct {
 
 type CreateSessionResult struct {
 	SessionID     string                 `json:"sessionId"`
+	EnvironmentID string                 `json:"environmentId,omitempty"`
 	Revision      uint64                 `json:"revision"`
 	Model         *SelectedModel         `json:"model"`
 	ThinkingLevel provider.ThinkingLevel `json:"thinkingLevel"`
@@ -98,10 +104,22 @@ type FileList struct {
 }
 
 func BrowseDirectories(ctx context.Context, api application.API, requested string) (DirectoryView, error) {
+	return BrowseDirectoriesInEnv(ctx, api, env.LocalID, requested)
+}
+
+func BrowseDirectoriesInEnv(ctx context.Context, api application.API, envID, requested string) (DirectoryView, error) {
 	if api == nil {
 		return DirectoryView{}, errors.New("application API is required")
 	}
-	result, err := api.BrowseDirectories(ctx, requested)
+	var (
+		result application.DirectoryBrowseResult
+		err    error
+	)
+	if env.NormalizeID(envID) == env.LocalID {
+		result, err = api.BrowseDirectories(ctx, requested)
+	} else {
+		result, err = api.BrowseDirectoriesInEnv(ctx, envID, requested)
+	}
 	if err != nil {
 		return DirectoryView{}, err
 	}
@@ -122,10 +140,22 @@ func BrowseDirectories(ctx context.Context, api application.API, requested strin
 }
 
 func ListFiles(ctx context.Context, api application.API, requested string) (FileList, error) {
+	return ListFilesInEnv(ctx, api, env.LocalID, requested)
+}
+
+func ListFilesInEnv(ctx context.Context, api application.API, envID, requested string) (FileList, error) {
 	if api == nil {
 		return FileList{}, errors.New("application API is required")
 	}
-	result, err := api.ListFiles(ctx, requested)
+	var (
+		result application.FileList
+		err    error
+	)
+	if env.NormalizeID(envID) == env.LocalID {
+		result, err = api.ListFiles(ctx, requested)
+	} else {
+		result, err = api.ListFilesInEnv(ctx, envID, requested)
+	}
 	if err != nil {
 		return FileList{}, err
 	}
@@ -144,15 +174,25 @@ func CreateSession(ctx context.Context, api application.API, input CreateSession
 	if api == nil {
 		return CreateSessionResult{}, errors.New("application API is required")
 	}
+	input.EnvironmentID = strings.TrimSpace(input.EnvironmentID)
 	input.CWD = strings.TrimSpace(input.CWD)
 	input.Provider = strings.TrimSpace(input.Provider)
 	input.ModelID = strings.TrimSpace(input.ModelID)
 	if input.CWD == "" {
 		return CreateSessionResult{}, invalidRequest(errors.New("cwd is required"))
 	}
-	resolved, err := NormalizeUserCWD(input.CWD)
-	if err != nil {
-		return CreateSessionResult{}, invalidRequest(err)
+	if input.EnvironmentID != "" {
+		if err := env.ValidateID(input.EnvironmentID); err != nil {
+			return CreateSessionResult{}, invalidRequest(err)
+		}
+	}
+	resolved := input.CWD
+	if env.NormalizeID(input.EnvironmentID) == env.LocalID {
+		var err error
+		resolved, err = NormalizeUserCWD(input.CWD)
+		if err != nil {
+			return CreateSessionResult{}, invalidRequest(err)
+		}
 	}
 	if input.Backend == "" && (input.Provider == "") != (input.ModelID == "") {
 		return CreateSessionResult{}, invalidRequest(errors.New("provider and modelId must be provided together"))
@@ -168,14 +208,14 @@ func CreateSession(ctx context.Context, api application.API, input CreateSession
 		toolNames = append(toolNames, (*input.ToolNames)...)
 	}
 	state, err := api.NewSession(ctx, application.NewSessionOptions{
-		Backend: input.Backend, CWD: resolved, Provider: input.Provider, ModelID: input.ModelID,
+		Backend: input.Backend, EnvironmentID: input.EnvironmentID, CWD: resolved, Provider: input.Provider, ModelID: input.ModelID,
 		ToolNames: toolNames, HasToolNames: input.ToolNames != nil, ThinkingLevel: input.ThinkingLevel,
 	})
 	if err != nil {
 		return CreateSessionResult{}, err
 	}
 	return CreateSessionResult{
-		SessionID: state.SessionID, Revision: api.CurrentRevision(),
+		SessionID: state.SessionID, EnvironmentID: env.NormalizeID(state.EnvironmentID), Revision: api.CurrentRevision(),
 		Model: StateModel(state), ThinkingLevel: state.ThinkingLevel,
 	}, nil
 }
@@ -211,38 +251,75 @@ func projectsFromApplication(values []application.ProjectInfo) []ProjectInfo {
 	result := make([]ProjectInfo, 0, len(values))
 	for _, value := range values {
 		result = append(result, ProjectInfo{
-			Path: value.Path, Modified: formatWebTime(value.Modified), SessionCount: value.SessionCount,
+			EnvironmentID: env.NormalizeID(value.EnvironmentID),
+			Path:          value.Path, Modified: formatWebTime(value.Modified), SessionCount: value.SessionCount,
 		})
 	}
 	return result
 }
 
 func AddProject(ctx context.Context, api application.API, requested string) (ProjectInfo, error) {
+	return AddProjectInEnv(ctx, api, env.LocalID, requested)
+}
+
+func AddProjectInEnv(ctx context.Context, api application.API, envID, requested string) (ProjectInfo, error) {
 	if api == nil {
 		return ProjectInfo{}, errors.New("application API is required")
 	}
-	path, err := NormalizeUserCWD(requested)
-	if err != nil {
-		return ProjectInfo{}, invalidRequest(err)
+	trimmedEnv := strings.TrimSpace(envID)
+	if trimmedEnv != "" {
+		if err := env.ValidateID(trimmedEnv); err != nil {
+			return ProjectInfo{}, invalidRequest(err)
+		}
 	}
-	project, err := api.AddProject(ctx, path)
+	var (
+		project application.ProjectInfo
+		err     error
+	)
+	if env.NormalizeID(trimmedEnv) == env.LocalID {
+		path, normErr := NormalizeUserCWD(requested)
+		if normErr != nil {
+			return ProjectInfo{}, invalidRequest(normErr)
+		}
+		project, err = api.AddProject(ctx, path)
+	} else {
+		requested = strings.TrimSpace(requested)
+		if requested == "" {
+			return ProjectInfo{}, invalidRequest(errors.New("project path is required"))
+		}
+		project, err = api.AddProjectInEnv(ctx, trimmedEnv, requested)
+	}
 	if err != nil {
 		return ProjectInfo{}, err
 	}
 	return ProjectInfo{
-		Path: project.Path, Modified: formatWebTime(project.Modified), SessionCount: project.SessionCount,
+		EnvironmentID: env.NormalizeID(project.EnvironmentID),
+		Path:          project.Path, Modified: formatWebTime(project.Modified), SessionCount: project.SessionCount,
 	}, nil
 }
 
 func RemoveProject(ctx context.Context, api application.API, requested string) error {
+	return RemoveProjectInEnv(ctx, api, env.LocalID, requested)
+}
+
+func RemoveProjectInEnv(ctx context.Context, api application.API, envID, requested string) error {
 	if api == nil {
 		return errors.New("application API is required")
+	}
+	trimmedEnv := strings.TrimSpace(envID)
+	if trimmedEnv != "" {
+		if err := env.ValidateID(trimmedEnv); err != nil {
+			return invalidRequest(err)
+		}
 	}
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
 		return invalidRequest(errors.New("project path is required"))
 	}
-	return api.RemoveProject(ctx, requested)
+	if env.NormalizeID(trimmedEnv) == env.LocalID {
+		return api.RemoveProject(ctx, requested)
+	}
+	return api.RemoveProjectInEnv(ctx, trimmedEnv, requested)
 }
 
 func RenameSession(ctx context.Context, api application.API, sessionID, name string) error {

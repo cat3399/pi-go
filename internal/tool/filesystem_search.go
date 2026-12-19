@@ -47,6 +47,9 @@ func (s *FilesystemSuite) Find(ctx context.Context, input FindInput) (ToolResult
 			return inputError(err)
 		}
 	}
+	if s.isRemote() {
+		return s.findRemote(ctx, input, rootInput)
+	}
 	root, err := resolveToolPath(s.workingDir, rootInput)
 	if err != nil {
 		return ToolResult{}, err
@@ -120,6 +123,9 @@ func (s *FilesystemSuite) Ls(ctx context.Context, input LsInput) (ToolResult, er
 			return inputError(err)
 		}
 	}
+	if s.isRemote() {
+		return s.lsRemote(ctx, input, rootInput)
+	}
 	root, err := resolveToolPath(s.workingDir, rootInput)
 	if err != nil {
 		return ToolResult{}, err
@@ -188,6 +194,9 @@ func (s *FilesystemSuite) Grep(ctx context.Context, input GrepInput) (ToolResult
 		if err := validFilesystemArgument("path", rootInput); err != nil {
 			return inputError(err)
 		}
+	}
+	if s.isRemote() {
+		return s.grepRemote(ctx, input, rootInput)
 	}
 	root, err := resolveToolPath(s.workingDir, rootInput)
 	if err != nil {

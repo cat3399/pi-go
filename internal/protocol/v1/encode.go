@@ -9,6 +9,7 @@ import (
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/agentmsg"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/resource"
@@ -160,6 +161,16 @@ func encodeResult(result application.CommandResult) (any, error) {
 			commands[index] = item
 		}
 		return map[string]any{"commands": commands}, nil
+	case application.SwitchEnvironmentResult:
+		data := map[string]any{
+			"state":         value.Result.State,
+			"environmentId": value.Result.EnvironmentID,
+			"cwd":           value.Result.CWD,
+		}
+		if value.Result.Error != "" {
+			data["error"] = value.Result.Error
+		}
+		return data, nil
 	default:
 		return nil, fmt.Errorf("unsupported command result %T", result)
 	}
@@ -174,8 +185,18 @@ func BackendModels(values []application.BackendModel) []map[string]any {
 }
 
 func stateWire(value application.State) map[string]any {
+	envID := env.NormalizeID(value.EnvironmentID)
+	activeEnvID := envID
+	if value.ActiveEnvironmentID != "" {
+		activeEnvID = env.NormalizeID(value.ActiveEnvironmentID)
+	}
+	activeCWD := value.ActiveCWD
+	if activeCWD == "" {
+		activeCWD = value.CWD
+	}
 	state := map[string]any{
-		"sessionId": value.SessionID, "cwd": value.CWD,
+		"sessionId": value.SessionID, "environmentId": envID, "cwd": value.CWD,
+		"activeEnvironmentId": activeEnvID, "activeCwd": activeCWD,
 		"thinkingLevel": value.ThinkingLevel, "systemPrompt": value.SystemPrompt,
 		"phase": value.Phase.String(), "isStreaming": value.IsStreaming,
 		"isPromptRunning": value.IsPromptRunning, "isBashRunning": value.IsBashRunning,
@@ -507,7 +528,19 @@ func encodeApplicationEvent(value application.Event) (any, error) {
 			"closed": change.Closed, "uncertain": change.Uncertain,
 		}, nil
 	case application.ProjectCatalogEvent:
-		return map[string]any{"type": "project_catalog", "change": event.Change, "path": event.Path}, nil
+		return map[string]any{
+			"type":          "project_catalog",
+			"change":        event.Change,
+			"environmentId": env.NormalizeID(event.EnvironmentID),
+			"path":          event.Path,
+		}, nil
+	case application.EnvironmentChangedEvent:
+		return map[string]any{
+			"type":   "environment_changed",
+			"change": event.Change,
+			"envId":  event.EnvID,
+			"info":   event.Info,
+		}, nil
 	case application.ConfigurationResourceEvent:
 		return map[string]any{"type": "configuration_resource", "cwd": event.CWD, "models": event.Models, "resources": event.Resources}, nil
 	default:

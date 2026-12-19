@@ -17,21 +17,25 @@ pi-go session --id <session-id> context --help
 放在 `info`、`history`、`context` 或 `list` 前。显式 `--id` 优先，否则使用 `PI_SESSION_ID`。
 外部 ACP 会话通过同一套会话专属 loopback 连接支持 `info`、`list` 与 `history`；`context` 换窗与状态命令仅适用于原生会话。
 
-模型通过已有的 bash 工具调用正在运行的程序：
+原生会话中的模型通过内置 `pi-go` 控制工具在控制面进程内直接调用同一套命令树（不依赖远端执行环境的 shell、二进制或回环端口）：
+
+```json
+{"args":["session","context","status"]}
+{"args":["session","history","read","--view","dialogue"]}
+```
+
+外部 ACP 会话和人类终端使用完全相同的子命令与参数，在宿主机通过 `"$PI_EXECUTABLE" session ...` 或 `pi-go session ...` 调用：
 
 ```sh
 "$PI_EXECUTABLE" session context status
 "$PI_EXECUTABLE" session history read --view dialogue
 ```
 
-Terminal 的 run/TUI/RPC、Web Core 和 GUI 内嵌 Core 都装配 CLI 访问入口。GUI 程序同样支持
-`pi-go-gui session ...`。远程 GUI、移动端的模型工具运行于所连接的 Core，使用 Core 的入口。
-自行嵌入 Go 核心时，可使用 typed Application command/query API，或在 production assembly 中
-配置 `AttachSession`；核心不依赖 CLI 传输。
+GUI 程序同样支持 `pi-go-gui session ...`。远程 GUI、移动端的模型工具运行于所连接的 Core。
+自行嵌入 Go 核心时，可使用 typed Application command/query API 或 `internal/control` 窄接口；核心不依赖 CLI 传输。
 
-启用 `bash` 时，默认系统提示仅指向本文，供需要回看当前或其他已保存的对话时查阅。
-交接命令随运行时提醒提供；换窗后的恢复消息指向本文，只有需要核对原文时才需检索历史。
-没有启用 bash 的接入可以直接调用相同核心 API。
+默认系统提示不注入交接细节；交接说明随运行时提醒提供，换窗后的恢复消息指引模型按需检索历史。
+没有启用 `pi-go` 工具或 bash 的接入可以直接调用相同核心 API。
 
 ## 统一的短交接流程
 
@@ -52,13 +56,20 @@ Terminal 的 run/TUI/RPC、Web Core 和 GUI 内嵌 Core 都装配 CLI 访问入�
 
 ### 提交已经写好的交接
 
+原生会话通过 `pi-go` 控制工具提交（将交接正文放在 `stdin`，无需 shell 转义）：
+
+```json
+{"args":["session","context","new","--handoff-stdin"],"stdin":"当前进度、相关文件或引用，以及后续方向。"}
+```
+
+命令行或外部脚本同样可使用 `--handoff-stdin`、`--handoff TEXT` 或 `--handoff-file PATH`（三种输入方式必须选一种）：
+
 ```sh
-"$PI_EXECUTABLE" session context new --handoff-stdin <<'HANDOFF'
+pi-go session context new --handoff-stdin <<'HANDOFF'
 当前进度、相关文件或引用，以及后续方向。
 HANDOFF
 ```
 
-也可使用 `--handoff TEXT` 或 `--handoff-file PATH`，三种输入方式必须选一种。
 交接只需要当前进度、主要文件或模块、后续方向；不要求详尽复述历史，也不要求固定模板。
 
 该命令直接保存主模型已写好的交接，不再调用摘要模型。切换后的活动上下文包含当前系统配置、
@@ -135,8 +146,8 @@ HANDOFF
 raw 搜索也能查工具、thinking 和状态字段；`block=-1` 表示在完整原始 JSON 中命中。
 默认 dialogue 查询不会再次搜索历史检索工具的输出副本；显式 raw 查询忠实保留这些工具记录。
 
-CLI 不另设字符预算、消息正文截断或自动摘要。超长输出使用现有 bash 的 2,000 行/50 KiB
-统一限制、完整输出文件及提示；使用已有 read 工具按行续读。完整输出文件是临时读取材料，
+命令输出本身不另设字符预算、消息正文截断或自动摘要。超长输出统一受 2,000 行/50 KiB
+限制并归档到控制面 `<agentDir>/artifacts/`；原生会话可通过 `pi-go` 工具 `["artifact","read","<ref>"]`（`local` 也可直接用 `read`）按行续读。归档文件是临时读取材料，
 Session 原始记录与稳定引用仍是长期依据。
 
 读取未运行的会话：
@@ -151,10 +162,7 @@ JSONL 重建，不是第二份权威历史。旧格式若需要迁移，先通�
 
 ## 请求与执行边界
 
-运行进程拥有 AgentSession。CLI 子进程通过只监听 loopback 的会话专属控制连接提交 typed
-Application 命令；连接能力通过每次 bash 调用的 `PI_SESSION_ENDPOINT`、`PI_SESSION_TOKEN`
-注入，不修改全局进程环境，不向模型提示或命令输出展示令牌。
-会话 ID 必须匹配控制端点；会话替换或关闭会同步关闭对应连接。
+运行进程拥有 AgentSession。原生会话的 `pi-go` 工具直接在控制面进程内执行会话控制命令，不再为原生会话开启每会话 `127.0.0.1` loopback HTTP 监听；外部 ACP 会话仍由控制面宿主机通过只监听 loopback 的会话专属控制连接（经 `PI_SESSION_ENDPOINT`、`PI_SESSION_TOKEN` 注入）执行 `session` 与 `env` 命令，会话关闭时同步关闭对应连接。
 
 运行中的请求先返回 `accepted`，表示已排队，不表示已切换成功。当前工具批次全部结束并按
 原有顺序落盘后，AgentSession 消费请求，SessionManager 先提交检查点，再更新 Agent 消息。

@@ -1,13 +1,19 @@
 package application
 
-import "github.com/cat3399/pi-go/internal/agent"
+import (
+	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/env"
+)
 
 type LiveSnapshot struct {
-	Backend       *State
-	Revision      uint64
-	SessionID     string
-	PromptRunning bool
-	State         agent.SessionReadSnapshot
+	Backend             *State
+	Revision            uint64
+	SessionID           string
+	EnvironmentID       string
+	ActiveEnvironmentID string
+	ActiveCWD           string
+	PromptRunning       bool
+	State               agent.SessionReadSnapshot
 }
 
 // ReadLiveSession does not open an inactive Runtime or copy historical
@@ -32,6 +38,12 @@ func (s *Service) ReadLiveSession(id string) (LiveSnapshot, bool, error) {
 		}
 		state, err := current.ReadSnapshot()
 		promptRunning := managed.session.promptRunning()
+		headerEnvID := env.NormalizeID(current.EnvironmentID())
+		activeEnvID, activeCWD := current.ActiveEnvironment()
+		activeEnvID = env.NormalizeID(activeEnvID)
+		if activeCWD == "" {
+			activeCWD = state.History.Info.Cwd
+		}
 		if !managed.session.sameBinding(current, binding) {
 			continue
 		}
@@ -41,7 +53,15 @@ func (s *Service) ReadLiveSession(id string) (LiveSnapshot, bool, error) {
 		if state.History.Info.ID != id {
 			return LiveSnapshot{}, false, ErrSessionChanged
 		}
-		return LiveSnapshot{Revision: revision, SessionID: id, PromptRunning: promptRunning, State: state}, true, nil
+		return LiveSnapshot{
+			Revision:            revision,
+			SessionID:           id,
+			EnvironmentID:       headerEnvID,
+			ActiveEnvironmentID: activeEnvID,
+			ActiveCWD:           activeCWD,
+			PromptRunning:       promptRunning,
+			State:               state,
+		}, true, nil
 	}
 	return LiveSnapshot{}, false, ErrSessionChanged
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/resource"
@@ -58,6 +59,7 @@ const (
 	CommandBash                 CommandType = "bash"
 	CommandAbortBash            CommandType = "abort_bash"
 	CommandGetCommands          CommandType = "get_commands"
+	CommandSwitchEnvironment    CommandType = "switch_environment"
 )
 
 type Command interface {
@@ -126,6 +128,10 @@ type BashCommand struct {
 }
 type AbortBashCommand struct{}
 type GetCommandsCommand struct{}
+type SwitchEnvironmentCommand struct {
+	EnvironmentID string
+	CWD           string
+}
 
 func (PromptCommand) Type() CommandType             { return CommandPrompt }
 func (EditAndResendCommand) Type() CommandType      { return CommandEditAndResend }
@@ -161,6 +167,7 @@ func (SetToolsCommand) Type() CommandType             { return CommandSetTools }
 func (BashCommand) Type() CommandType                 { return CommandBash }
 func (AbortBashCommand) Type() CommandType            { return CommandAbortBash }
 func (GetCommandsCommand) Type() CommandType          { return CommandGetCommands }
+func (SwitchEnvironmentCommand) Type() CommandType    { return CommandSwitchEnvironment }
 
 func (PromptCommand) applicationCommand()                     {}
 func (EditAndResendCommand) applicationCommand()              {}
@@ -194,6 +201,7 @@ func (SetToolsCommand) applicationCommand()                   {}
 func (BashCommand) applicationCommand()                       {}
 func (AbortBashCommand) applicationCommand()                  {}
 func (GetCommandsCommand) applicationCommand()                {}
+func (SwitchEnvironmentCommand) applicationCommand()          {}
 
 type CommandResult interface {
 	CommandType() CommandType
@@ -303,6 +311,9 @@ type SlashCommandInfo struct {
 	SourceInfo   resource.Source
 }
 type GetCommandsResult struct{ Commands []SlashCommandInfo }
+type SwitchEnvironmentResult struct {
+	Result agent.EnvironmentChangeResult
+}
 
 func (PromptStartedResult) CommandType() CommandType { return CommandPrompt }
 func (EditAndResendStartedResult) CommandType() CommandType {
@@ -342,6 +353,7 @@ func (BashResult) CommandType() CommandType                 { return CommandBash
 func (BashStartedResult) CommandType() CommandType          { return CommandBash }
 func (AbortBashResult) CommandType() CommandType            { return CommandAbortBash }
 func (GetCommandsResult) CommandType() CommandType          { return CommandGetCommands }
+func (SwitchEnvironmentResult) CommandType() CommandType    { return CommandSwitchEnvironment }
 
 func (PromptStartedResult) applicationCommandResult()              {}
 func (EditAndResendStartedResult) applicationCommandResult()       {}
@@ -377,16 +389,20 @@ func (BashResult) applicationCommandResult()                       {}
 func (BashStartedResult) applicationCommandResult()                {}
 func (AbortBashResult) applicationCommandResult()                  {}
 func (GetCommandsResult) applicationCommandResult()                {}
+func (SwitchEnvironmentResult) applicationCommandResult()          {}
 
 // State is assembled from the current AgentSession owners on demand. It never
 // advances by replaying events, so reconnecting transports observe the same
 // authoritative product state as in-process callers.
 type State struct {
-	Backend     *BackendState
-	SessionID   string
-	SessionFile *string
-	SessionName *string
-	CWD         string
+	Backend             *BackendState
+	SessionID           string
+	SessionFile         *string
+	SessionName         *string
+	EnvironmentID       string
+	CWD                 string
+	ActiveEnvironmentID string
+	ActiveCWD           string
 
 	Model         provider.Model
 	HasModel      bool
@@ -424,6 +440,7 @@ const (
 	EventLiveResource          EventType = "live_resource"
 	EventSessionAvailability   EventType = "session_availability"
 	EventConfigurationResource EventType = "configuration_resource"
+	EventEnvironmentChanged    EventType = "environment_changed"
 )
 
 type OperationStatus string
@@ -486,8 +503,14 @@ const (
 )
 
 type ProjectCatalogEvent struct {
-	Change ProjectCatalogChange
-	Path   string
+	Change        ProjectCatalogChange
+	EnvironmentID string
+	Path          string
+}
+type EnvironmentChangedEvent struct {
+	Change env.EventType
+	EnvID  string
+	Info   env.Info
 }
 type OperationEvent struct {
 	StopReason  string
@@ -504,6 +527,7 @@ func (LiveResourceEvent) Type() EventType        { return EventLiveResource }
 func (SessionAvailabilityEvent) Type() EventType { return EventSessionAvailability }
 func (SessionCatalogEvent) Type() EventType      { return EventSessionCatalog }
 func (ProjectCatalogEvent) Type() EventType      { return EventProjectCatalog }
+func (EnvironmentChangedEvent) Type() EventType  { return EventEnvironmentChanged }
 func (OperationEvent) Type() EventType           { return EventOperation }
 
 func (AgentSessionEvent) applicationEvent()        {}
@@ -513,6 +537,7 @@ func (LiveResourceEvent) applicationEvent()        {}
 func (SessionAvailabilityEvent) applicationEvent() {}
 func (SessionCatalogEvent) applicationEvent()      {}
 func (ProjectCatalogEvent) applicationEvent()      {}
+func (EnvironmentChangedEvent) applicationEvent()  {}
 func (OperationEvent) applicationEvent()           {}
 
 // Event is an immutable application event envelope. ApplicationSession assigns

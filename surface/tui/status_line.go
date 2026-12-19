@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func (m *Model) renderStateLine(width int) string {
@@ -29,11 +30,8 @@ func (m *Model) stateLineLeft(width int) (string, string) {
 	if m.busy() {
 		return "● " + sanitizeDisplayText(m.state.Phase.String()), m.theme.Warning
 	}
-	cwd := m.state.CWD
-	if cwd == "" {
-		cwd = m.api.DefaultCWD()
-	}
-	path := formatStateLineCWD(cwd, width >= 90)
+	activeEnvID, cwd := m.activeEnvironment()
+	path := formatStateLineCWDForEnv(cwd, activeEnvID, width >= 90)
 	sessionName := shortID(m.sessionID)
 	if m.state.SessionName != nil && strings.TrimSpace(*m.state.SessionName) != "" {
 		sessionName = sanitizeDisplayText(strings.TrimSpace(*m.state.SessionName))
@@ -49,7 +47,10 @@ func (m *Model) stateLineLeft(width int) (string, string) {
 }
 
 func (m *Model) stateLineRight(width int) string {
-	parts := make([]string, 0, 5)
+	parts := make([]string, 0, 6)
+	if envID := m.activeEnvironmentID(); envID != "" && envID != env.LocalID {
+		parts = append(parts, "[env:"+sanitizeDisplayText(envID)+"]")
+	}
 	if m.state.RetryWaiting {
 		parts = append(parts, fmt.Sprintf("retry %d", m.state.RetryAttempt))
 	}
@@ -134,6 +135,24 @@ func statusLevelColor(theme Theme, level statusLevel) string {
 	default:
 		return theme.Muted
 	}
+}
+
+func formatStateLineCWDForEnv(cwd, envID string, expanded bool) string {
+	if envID == "" || envID == env.LocalID {
+		return formatStateLineCWD(cwd, expanded)
+	}
+	cwd = sanitizeDisplayText(cwd)
+	if expanded {
+		return cwd
+	}
+	trimmed := strings.TrimRight(cwd, `/\`)
+	if trimmed == "" {
+		return cwd
+	}
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 && idx+1 < len(trimmed) {
+		return trimmed[idx+1:]
+	}
+	return trimmed
 }
 
 func formatStateLineCWD(cwd string, expanded bool) string {

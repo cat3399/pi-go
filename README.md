@@ -58,6 +58,7 @@ Web 开发使用 Next HMR 与自动重载的 Go API；生产运行只需内嵌�
 [文档索引](docs/README.md)提供全部使用与维护文档。
 
 - [配置、目录与首次导入](docs/configuration.md)
+- [执行环境与多机协作](docs/environments.md)
 - [工具、技能和模板](docs/tools.md)
 - [版本、运行状态与本地源码](docs/self-knowledge.md)
 - [核心架构](docs/ARCHITECTURE.md)

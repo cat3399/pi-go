@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	pty "github.com/aymanbagabas/go-pty"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 var strippedSessionEnvironment = map[string]struct{}{
@@ -31,6 +32,16 @@ var strippedSessionEnvironment = map[string]struct{}{
 	"PI_PROVIDER":          {},
 	"PI_MODEL":             {},
 	"PI_REASONING_LEVEL":   {},
+}
+
+// remoteStrippedSessionEnvironment lists Core-host-local paths and loopback
+// session credentials that must never be forwarded to a remote environment.
+var remoteStrippedSessionEnvironment = map[string]struct{}{
+	"PI_EXECUTABLE":        {},
+	"PI_SESSION_FILE":      {},
+	"PI_SESSION_ENDPOINT":  {},
+	"PI_SESSION_TOKEN":     {},
+	"PI_SESSION_AGENT_DIR": {},
 }
 
 type Service struct {
@@ -58,6 +69,7 @@ type terminal struct {
 	info        Info
 	pty         pty.Pty
 	cmd         *pty.Cmd
+	envPTY      env.PTYSession
 	log         *os.File
 	buffer      []byte
 	base, end   int64
@@ -153,8 +165,14 @@ func (s *Service) execute(ctx context.Context, req Request, actor Actor, raw boo
 		return Result{Terminal: &info}, nil
 	}
 	if req.Action == Resize {
-		if err := t.pty.Resize(req.Cols, req.Rows); err != nil {
-			return Result{}, err
+		var resizeErr error
+		if t.envPTY != nil {
+			resizeErr = t.envPTY.Resize(req.Cols, req.Rows)
+		} else {
+			resizeErr = t.pty.Resize(req.Cols, req.Rows)
+		}
+		if resizeErr != nil {
+			return Result{}, resizeErr
 		}
 		t.mu.Lock()
 		t.info.Cols, t.info.Rows = req.Cols, req.Rows
@@ -270,7 +288,7 @@ func (s *Service) open(ctx context.Context, req Request, actor Actor) (*terminal
 	ready := make(chan opened)
 	go func() {
 		defer s.startup.Done()
-		t, err := s.start(req, actor)
+		t, err := s.start(ctx, req, actor)
 		s.mu.Lock()
 		s.starting--
 		closed := s.closed
@@ -323,7 +341,7 @@ func (s *Service) pruneLocked() {
 
 // No partially initialized terminal is published. A canceled startup always
 // tears down its handles, even if the OS returns after the caller's deadline.
-func (s *Service) start(req Request, actor Actor) (*terminal, error) {
+func (s *Service) start(ctx context.Context, req Request, actor Actor) (*terminal, error) {
 	var token [8]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
@@ -332,13 +350,22 @@ func (s *Service) start(req Request, actor Actor) (*terminal, error) {
 	t := &terminal{info: Info{ID: id, Title: req.Title, CreatedAt: time.Now(), State: "running"}, actor: actor,
 		changed: make(chan struct{}), done: make(chan struct{}), readDone: make(chan struct{}), closeDone: make(chan struct{}),
 		inputGate: make(chan struct{}, 1), agentGate: make(chan struct{}, 1)}
-	defaults := Defaults{CWD: s.options.CWD, Shell: s.options.Shell, Environment: s.options.Environment}
+	defaults := Defaults{
+		CWD:           s.options.CWD,
+		Shell:         s.options.Shell,
+		Environment:   s.options.Environment,
+		Env:           s.options.Env,
+		EnvironmentID: s.options.EnvironmentID,
+	}
 	if s.options.Resolve != nil {
 		var err error
 		defaults, err = s.options.Resolve()
 		if err != nil {
 			return nil, err
 		}
+	}
+	if defaults.Env != nil && defaults.Env.Kind() != env.DriverLocal {
+		return s.startRemote(ctx, t, req, defaults)
 	}
 	if req.CWD != "" {
 		if filepath.IsAbs(req.CWD) {
@@ -372,12 +399,7 @@ func (s *Service) start(req Request, actor Actor) (*terminal, error) {
 		_ = termPTY.Close()
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "pi-terminal-")
-	if err != nil {
-		_ = termPTY.Close()
-		return nil, err
-	}
-	log, err := os.OpenFile(filepath.Join(dir, id+".log"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	log, err := s.createLogFile(id)
 	if err != nil {
 		_ = termPTY.Close()
 		return nil, err
@@ -387,7 +409,9 @@ func (s *Service) start(req Request, actor Actor) (*terminal, error) {
 	cmd.Env = buildEnvironment(defaults.Environment, req.Environment)
 	if err = cmd.Start(); err != nil {
 		_ = termPTY.Close()
+		logPath := log.Name()
 		_ = log.Close()
+		_ = os.Remove(logPath)
 		return nil, fmt.Errorf("start terminal: %w", err)
 	}
 	if unixPTY, ok := termPTY.(pty.UnixPty); ok {
@@ -395,12 +419,193 @@ func (s *Service) start(req Request, actor Actor) (*terminal, error) {
 	}
 	t.pty, t.cmd, t.log = termPTY, cmd, log
 	t.info.CWD, t.info.Shell, t.info.Cols, t.info.Rows, t.info.LogPath = defaults.CWD, shell, cols, rows, log.Name()
+	if defaults.EnvironmentID != "" {
+		t.info.EnvironmentID = defaults.EnvironmentID
+	} else if defaults.Env != nil {
+		t.info.EnvironmentID = defaults.Env.ID()
+	}
 	if t.info.Title == "" {
 		t.info.Title = filepath.Base(shell)
 	}
 	go t.pump()
 	go t.wait()
 	return t, nil
+}
+
+func (s *Service) startRemote(ctx context.Context, t *terminal, req Request, defaults Defaults) (*terminal, error) {
+	driver := defaults.Env
+	style := driver.PathStyle()
+	info := driver.SnapshotInfo()
+
+	cwd := defaults.CWD
+	if cwd == "" {
+		cwd = info.DefaultCWD
+	}
+	if req.CWD != "" {
+		if env.IsAbsPath(style, req.CWD) {
+			cwd = env.CleanPath(style, req.CWD)
+		} else if cwd != "" {
+			cwd = env.JoinPath(style, cwd, req.CWD)
+		} else {
+			cwd = env.CleanPath(style, req.CWD)
+		}
+	} else if cwd != "" {
+		cwd = env.CleanPath(style, cwd)
+	}
+
+	shell := defaults.Shell
+	if shell == "" {
+		shell = info.Config.ShellPath
+	}
+
+	cols, rows := req.Cols, req.Rows
+	if cols == 0 {
+		cols = 100
+	}
+	if rows == 0 {
+		rows = 30
+	}
+
+	log, err := s.createLogFile(t.info.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// CRITICAL SECURITY INVARIANT: Never forward Core's os.Environ() or
+	// defaults.Environment to a remote environment PTY.
+	overlay := buildRemoteEnvironment(info.Config.Env, req.Environment, style == env.PathStyleWindows)
+	session, err := driver.OpenPTY(ctx, env.PTYOptions{
+		WorkingDir:     cwd,
+		ShellPath:      shell,
+		EnvOverlay:     overlay,
+		InheritHostEnv: false,
+		BaseEnv:        nil,
+		Cols:           cols,
+		Rows:           rows,
+	})
+	if err != nil {
+		logPath := log.Name()
+		_ = log.Close()
+		_ = os.Remove(logPath)
+		return nil, fmt.Errorf("start terminal: %w", err)
+	}
+
+	envID := driver.ID()
+	if envID == "" {
+		envID = defaults.EnvironmentID
+	}
+	t.envPTY, t.log = session, log
+	t.info.EnvironmentID = envID
+	t.info.CWD, t.info.Shell, t.info.Cols, t.info.Rows, t.info.LogPath = cwd, shell, cols, rows, log.Name()
+	if t.info.Title == "" {
+		if shell != "" {
+			t.info.Title = env.BasePath(style, shell)
+		} else if envID != "" {
+			t.info.Title = envID
+		} else {
+			t.info.Title = "terminal"
+		}
+	}
+	go t.pump()
+	go t.wait()
+	return t, nil
+}
+
+func (s *Service) createLogFile(id string) (*os.File, error) {
+	dir := strings.TrimSpace(s.options.ArtifactDir)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		dir, err = os.MkdirTemp("", "pi-terminal-")
+		if err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenFile(filepath.Join(dir, id+".log"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+}
+
+func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]string, foldCase bool) []string {
+	merged := make(map[string]string, len(cfgEnv)+len(reqOverlay)+2)
+	canonicalKey := make(map[string]string, len(cfgEnv)+len(reqOverlay)+2)
+	put := func(key, value string) {
+		if key == "" || strings.Contains(key, "=") || !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
+			return
+		}
+		if !utf8.ValidString(value) || strings.IndexByte(value, 0) >= 0 {
+			return
+		}
+		lookup := key
+		if foldCase {
+			lookup = strings.ToLower(key)
+		}
+		canonicalKey[lookup] = key
+		merged[lookup] = value
+	}
+	if len(cfgEnv) > 0 {
+		keys := make([]string, 0, len(cfgEnv))
+		for k := range cfgEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if isRemoteStrippedSessionEnv(k, foldCase) {
+				continue
+			}
+			put(k, cfgEnv[k])
+		}
+	}
+	if len(reqOverlay) > 0 {
+		keys := make([]string, 0, len(reqOverlay))
+		for k := range reqOverlay {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if isRemoteStrippedSessionEnv(k, foldCase) {
+				continue
+			}
+			put(k, reqOverlay[k])
+		}
+	}
+	termKey := "TERM"
+	colorTermKey := "COLORTERM"
+	if foldCase {
+		termKey = "term"
+		colorTermKey = "colorterm"
+	}
+	if _, ok := merged[termKey]; !ok {
+		put("TERM", "xterm-256color")
+	}
+	if _, ok := merged[colorTermKey]; !ok {
+		put("COLORTERM", "truecolor")
+	}
+	lookups := make([]string, 0, len(merged))
+	for lookup := range merged {
+		lookups = append(lookups, lookup)
+	}
+	sort.Strings(lookups)
+	result := make([]string, 0, len(lookups))
+	for _, lookup := range lookups {
+		result = append(result, canonicalKey[lookup]+"="+merged[lookup])
+	}
+	return result
+}
+
+func isRemoteStrippedSessionEnv(key string, foldCase bool) bool {
+	if _, ok := remoteStrippedSessionEnvironment[key]; ok {
+		return true
+	}
+	if foldCase {
+		for name := range remoteStrippedSessionEnvironment {
+			if strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func buildEnvironment(base []string, overlay map[string]string) []string {
@@ -506,7 +711,13 @@ func (t *terminal) pump() {
 	defer t.log.Close()
 	buf := make([]byte, 16*1024)
 	for {
-		n, err := t.pty.Read(buf)
+		var n int
+		var err error
+		if t.envPTY != nil {
+			n, err = t.envPTY.Read(buf)
+		} else {
+			n, err = t.pty.Read(buf)
+		}
 		if n > 0 {
 			t.mu.Lock()
 			remaining := int64(logBytes) - t.end
@@ -553,7 +764,7 @@ func (t *terminal) pump() {
 			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) && !errors.Is(err, syscall.EIO) {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, syscall.EIO) {
 				t.stop("terminal output: " + err.Error())
 			}
 			return
@@ -562,6 +773,29 @@ func (t *terminal) pump() {
 }
 
 func (t *terminal) wait() {
+	if t.envPTY != nil {
+		status, err := t.envPTY.Wait()
+		select {
+		case <-t.readDone:
+		case <-time.After(settleTimeout):
+			t.stop("terminal output drain exceeded its deadline")
+			<-t.readDone
+		}
+		t.closePTY()
+		t.mu.Lock()
+		t.info.State = "exited"
+		if status.HasCode {
+			code := status.Code
+			t.info.ExitCode = &code
+		}
+		if err != nil && t.info.ExitCode == nil && t.info.Error == "" {
+			t.info.Error = err.Error()
+		}
+		t.notifyLocked()
+		t.mu.Unlock()
+		close(t.done)
+		return
+	}
 	err := t.cmd.Wait()
 	// Unix drains to EOF after closing our slave handle. ConPTY may need Close
 	// to flush; run it concurrently with the reader, as required by Windows.
@@ -590,7 +824,16 @@ func (t *terminal) wait() {
 }
 
 func (t *terminal) closePTY() {
-	t.closeOnce.Do(func() { go func() { _ = t.pty.Close(); close(t.closeDone) }() })
+	t.closeOnce.Do(func() {
+		go func() {
+			if t.envPTY != nil {
+				_ = t.envPTY.Close()
+			} else if t.pty != nil {
+				_ = t.pty.Close()
+			}
+			close(t.closeDone)
+		}()
+	})
 }
 
 func (t *terminal) stop(reason string) {
@@ -601,7 +844,9 @@ func (t *terminal) stop(reason string) {
 			t.notifyLocked()
 			t.mu.Unlock()
 		}
-		terminate(t.pty, t.cmd.Process)
+		if t.envPTY == nil && t.cmd != nil {
+			terminate(t.pty, t.cmd.Process)
+		}
 		t.closePTY()
 	})
 }
@@ -623,7 +868,16 @@ func (t *terminal) write(ctx context.Context, input string, actor Actor) error {
 	t.actor = actor
 	t.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { _, err := io.WriteString(t.pty, input); <-t.inputGate; done <- err }()
+	go func() {
+		var err error
+		if t.envPTY != nil {
+			_, err = io.WriteString(t.envPTY, input)
+		} else {
+			_, err = io.WriteString(t.pty, input)
+		}
+		<-t.inputGate
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		return err

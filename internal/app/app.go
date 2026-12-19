@@ -121,13 +121,14 @@ func runApplication(
 			}
 		}
 	}()
-	if err := agentruntime.AssertSessionCwdExists(sessionManager, runtime.workingDir); err != nil {
+	envs := environmentAcquirer(runtime.envManager)
+	if err := agentruntime.AssertSessionWorkspaceExists(runContext, sessionManager, envs, runtime.workingDir); err != nil {
 		writeDiagnostic(stderr, err)
 		return ExitFailure
 	}
 
 	productRuntime, err := agentruntime.Create(runContext, runtime.factory, agentruntime.InitialOptions{
-		CWD: sessionManager.Cwd(), AgentDir: runtime.agentDir, SessionManager: sessionManager,
+		CWD: sessionManager.Cwd(), AgentDir: runtime.agentDir, Envs: envs, SessionManager: sessionManager,
 	})
 	if err != nil {
 		writeDiagnostic(stderr, fmt.Errorf("initialize agent runtime: %w", err))
@@ -204,7 +205,11 @@ func resolveSessionPath(explicit string, runtime runtimeDependencies) (string, e
 		return "", errors.New("session path must be non-empty valid UTF-8")
 	}
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(runtime.workingDir, path)
+		base := runtime.hostWorkingDir
+		if base == "" {
+			base = runtime.workingDir
+		}
+		path = filepath.Join(base, path)
 	}
 	resolved, err := filepath.Abs(path)
 	if err != nil {
@@ -245,7 +250,13 @@ func openOrCreateSessionManager(
 			createClock = clockBeginningWith(runtime.sessionCreateTime, runtime.sessionNow)
 		}
 		manager, err := session.OpenSessionManagerWithOptions(path, parent, runtime.workingDir, session.ManagerOptions{
-			NewSession: session.NewSessionOptions{ID: runtime.sessionID},
+			EnvironmentID: runtime.environmentID,
+			PathStyle:     runtime.pathStyle,
+			NewSession: session.NewSessionOptions{
+				ID:            runtime.sessionID,
+				EnvironmentID: runtime.environmentID,
+				PathStyle:     runtime.pathStyle,
+			},
 			Now:        createClock,
 			NewEntryID: runtime.newSessionEntryID,
 		})

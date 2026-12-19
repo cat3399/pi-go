@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/app"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/provider"
 	agentruntime "github.com/cat3399/pi-go/internal/runtime"
@@ -33,6 +34,7 @@ type ServiceOptions struct {
 	NativeOnly            bool
 	Context               context.Context
 	Production            app.ProductionConfig
+	EnvManager            *env.Manager
 	IdleTimeout           time.Duration
 	OpenRuntime           RuntimeOpener
 	AttachExternalSession func(target SessionControlTarget) (map[string]string, io.Closer, error)
@@ -54,6 +56,7 @@ type HTTPDoer interface {
 
 type NewSessionOptions struct {
 	Backend       string
+	EnvironmentID string
 	CWD           string
 	Provider      string
 	ModelID       string
@@ -69,6 +72,7 @@ type managedSession struct {
 
 	identityMu sync.RWMutex
 	id         string
+	envID      string
 	cwd        string
 	file       string
 
@@ -85,10 +89,20 @@ func (s *managedSession) identity() (id, cwd, file string) {
 	return s.id, s.cwd, s.file
 }
 
+func (s *managedSession) environmentID() string {
+	if s == nil {
+		return env.LocalID
+	}
+	s.identityMu.RLock()
+	id := s.envID
+	s.identityMu.RUnlock()
+	return env.NormalizeID(id)
+}
+
 func (s *managedSession) updateIdentity(identity sessionIdentity) {
 	s.identityMu.Lock()
 	defer s.identityMu.Unlock()
-	s.id, s.cwd, s.file = identity.id, identity.cwd, identity.file
+	s.id, s.envID, s.cwd, s.file = identity.id, env.NormalizeID(identity.envID), identity.cwd, identity.file
 }
 
 func (s *managedSession) touch() {
@@ -144,6 +158,9 @@ type Service struct {
 	cancel              context.CancelFunc
 	production          app.ProductionConfig
 	paths               app.ProductionPaths
+	envs                *env.Manager
+	ownsEnvs            bool
+	envUnsubscribe      func()
 	idle                time.Duration
 	openRuntime         RuntimeOpener
 	attachExternal      func(target SessionControlTarget) (map[string]string, io.Closer, error)
@@ -157,7 +174,7 @@ type Service struct {
 	modelCatalogExpires time.Time
 	projectMu           sync.Mutex
 	allowedRootMu       sync.RWMutex
-	allowedRoots        map[string]struct{}
+	allowedRoots        map[env.ProjectKey]struct{}
 	fileIndexMu         sync.Mutex
 	fileIndexCache      map[string]*fileIndexCacheEntry
 	fileIndexLoads      map[string]*fileIndexLoad
@@ -223,8 +240,27 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if githubAPI == "" {
 		githubAPI = "https://api.github.com"
 	}
+	envManager := options.EnvManager
+	if envManager == nil {
+		envManager = options.Production.EnvManager
+	}
+	ownsEnvs := false
+	if envManager == nil {
+		var envErr error
+		envManager, envErr = env.NewManager(env.ManagerOptions{
+			AgentDir: paths.AgentDir,
+			LocalCWD: paths.WorkingDir,
+		})
+		if envErr != nil {
+			return nil, fmt.Errorf("initialize environment manager: %w", envErr)
+		}
+		ownsEnvs = true
+	}
 	sessionCatalog, err := session.NewCatalog(paths.AgentDir)
 	if err != nil {
+		if ownsEnvs {
+			_ = envManager.Close()
+		}
 		return nil, fmt.Errorf("open session catalog: %w", err)
 	}
 	serviceCtx, cancel := context.WithCancel(ctx)
@@ -234,11 +270,11 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}
 	s := &Service{
 		nativeOnly: options.NativeOnly, ctx: serviceCtx, cancel: cancel, production: cloneProductionConfig(options.Production),
-		paths: paths, idle: idle, openRuntime: opener, attachExternal: options.AttachExternalSession,
+		paths: paths, envs: envManager, ownsEnvs: ownsEnvs, idle: idle, openRuntime: opener, attachExternal: options.AttachExternalSession,
 		modelHTTP: modelHTTP, modelCatalogURL: modelCatalogURL,
 		skillHTTP: skillHTTP, skillsAPI: skillsAPI, githubAPI: githubAPI,
 		translationHTTP: translationHTTP, translationCache: translation.NewCache(filepath.Join(paths.AgentDir, translation.CacheFilename), 0, 0),
-		allowedRoots:   make(map[string]struct{}),
+		allowedRoots:   make(map[env.ProjectKey]struct{}),
 		fileIndexCache: make(map[string]*fileIndexCacheEntry),
 		fileIndexLoads: make(map[string]*fileIndexLoad),
 		sessionCatalog: sessionCatalog,
@@ -246,6 +282,14 @@ func NewService(options ServiceOptions) (*Service, error) {
 		sessions:       make(map[string]*managedSession), opening: make(map[string]*openCall),
 		events: newEventStream(defaultEventHistoryCapacity), reaperDone: make(chan struct{}),
 	}
+	s.production.EnvManager = s.envs
+	s.envUnsubscribe = s.envs.Subscribe(func(ev env.Event) {
+		s.events.publish(Event{Value: EnvironmentChangedEvent{
+			Change: ev.Type,
+			EnvID:  ev.EnvID,
+			Info:   ev.Info,
+		}})
+	})
 	if options.DisableReaper {
 		close(s.reaperDone)
 	} else {
@@ -310,12 +354,18 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 		return State{}, errors.New("application service is unavailable")
 	}
 	ctx = normalizeContext(ctx)
-	cwd, err := ValidateCWD(options.CWD)
+	envID := env.NormalizeID(options.EnvironmentID)
+	if strings.TrimSpace(options.EnvironmentID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(options.EnvironmentID)); err != nil {
+			return State{}, err
+		}
+	}
+	cwd, pathStyle, err := s.validateCWDInEnv(ctx, envID, options.CWD)
 	if err != nil {
 		return State{}, err
 	}
 	if options.Backend != "" {
-		return s.newExternalSession(ctx, options, cwd)
+		return s.newExternalSession(ctx, options, envID, pathStyle, cwd)
 	}
 	if (options.Provider == "") != (options.ModelID == "") {
 		return State{}, errors.New("provider and modelId must be provided together")
@@ -323,12 +373,16 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 	config := cloneProductionConfig(s.production)
 	config.WorkingDir = cwd
 	config.AgentDir = s.paths.AgentDir
+	config.EnvironmentID = envID
+	config.EnvManager = s.envs
 	// A long-lived surface may create many sessions. A process-level explicit ID
 	// cannot safely name all of them; production generates a fresh pi ID per open.
 	config.SessionID = ""
 	runtime, err := s.openRuntime(ctx, config, app.ProductionRuntimeOptions{
-		ProviderID: options.Provider,
-		ModelID:    options.ModelID,
+		ProviderID:    options.Provider,
+		ModelID:       options.ModelID,
+		EnvManager:    s.envs,
+		EnvironmentID: envID,
 	})
 	if err != nil {
 		return State{}, err
@@ -353,7 +407,123 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 			return State{}, fmt.Errorf("set initial thinking level: %w", err)
 		}
 	}
-	if err := s.activateProject(cwd); err != nil {
+	if err := s.activateProjectInEnv(envID, pathStyle, cwd); err != nil {
+		return State{}, fmt.Errorf("activate project: %w", err)
+	}
+	state, err := managed.session.State()
+	if err != nil {
+		return State{}, err
+	}
+	if err := s.register(managed); err != nil {
+		return State{}, err
+	}
+	s.events.publish(Event{SessionID: state.SessionID, Value: SessionCatalogEvent{Change: SessionCreated}})
+	managed.touch()
+	cleanup = false
+	return state, nil
+}
+
+// ForkSessionTo forks sourceID (at leafID, or its active leaf when empty) from
+// Core's disk directly onto (targetEnvID, targetCwd) without ever opening a
+// Runtime on the source environment, enabling seamless recovery from offline or
+// deleted environments.
+func (s *Service) ForkSessionTo(ctx context.Context, sourceID, leafID, targetEnvID, targetCwd string) (State, error) {
+	if s == nil {
+		return State{}, errors.New("application service is unavailable")
+	}
+	ctx = normalizeContext(ctx)
+	sourceID = strings.TrimSpace(sourceID)
+	leafID = strings.TrimSpace(leafID)
+	if sourceID == "" {
+		return State{}, errors.New("source session id is required")
+	}
+	if !s.nativeOnly && backendID(sourceID) {
+		return State{}, errors.New("offline cross-environment fork is only supported for native sessions")
+	}
+	normTargetEnv := env.NormalizeID(targetEnvID)
+	if strings.TrimSpace(targetEnvID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(targetEnvID)); err != nil {
+			return State{}, err
+		}
+	}
+	resolvedTargetCwd, targetPathStyle, err := s.validateCWDInEnv(ctx, normTargetEnv, targetCwd)
+	if err != nil {
+		return State{}, err
+	}
+
+	sourceFile := ""
+	if managed, ok := s.active(sourceID); ok {
+		if mgr := managed.manager(); mgr != nil {
+			if filePath, persisted := mgr.SessionFile(); persisted && filePath != "" {
+				sourceFile = filePath
+			}
+		}
+	}
+	if sourceFile == "" {
+		info, found, err := s.findSession(sourceID)
+		if err != nil {
+			return State{}, err
+		}
+		if !found {
+			return State{}, os.ErrNotExist
+		}
+		sourceFile = info.Path
+	}
+
+	targetSessionDir, err := session.SessionDirForEnvAgentDir(normTargetEnv, targetPathStyle, resolvedTargetCwd, s.paths.AgentDir)
+	if err != nil {
+		return State{}, err
+	}
+	forkedMgr, err := session.ForkFileTo(
+		sourceFile,
+		leafID,
+		normTargetEnv,
+		resolvedTargetCwd,
+		targetPathStyle,
+		targetSessionDir,
+		session.ManagerOptions{
+			Now:        s.production.SessionNow,
+			NewEntryID: s.production.NewSessionEntryID,
+		},
+	)
+	if err != nil {
+		return State{}, err
+	}
+	forkedFile, persisted := forkedMgr.SessionFile()
+	if closeErr := forkedMgr.Close(); closeErr != nil {
+		return State{}, closeErr
+	}
+	if !persisted || forkedFile == "" {
+		return State{}, errors.New("forked session file was not created")
+	}
+
+	config := cloneProductionConfig(s.production)
+	config.WorkingDir = resolvedTargetCwd
+	config.AgentDir = s.paths.AgentDir
+	config.EnvironmentID = normTargetEnv
+	config.EnvManager = s.envs
+	config.SessionID = ""
+	runtime, err := s.openRuntime(ctx, config, app.ProductionRuntimeOptions{
+		SessionPath:   forkedFile,
+		EnvManager:    s.envs,
+		EnvironmentID: normTargetEnv,
+	})
+	if err != nil {
+		_ = os.Remove(forkedFile)
+		return State{}, err
+	}
+	managed, err := s.adoptRuntime(runtime)
+	if err != nil {
+		_ = os.Remove(forkedFile)
+		return State{}, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = managed.dispose(context.Background())
+		}
+	}()
+	if err := s.activateProjectInEnv(normTargetEnv, targetPathStyle, resolvedTargetCwd); err != nil {
 		return State{}, fmt.Errorf("activate project: %w", err)
 	}
 	state, err := managed.session.State()
@@ -391,7 +561,7 @@ func (s *Service) adoptRuntime(runtime *agentruntime.Runtime) (*managedSession, 
 		_ = applicationSession.Dispose(context.Background())
 		return nil, err
 	}
-	managed := &managedSession{session: applicationSession, id: identity.id, cwd: identity.cwd, file: identity.file}
+	managed := &managedSession{session: applicationSession, id: identity.id, envID: env.NormalizeID(identity.envID), cwd: identity.cwd, file: identity.file}
 	managed.eventUnsubscribe = applicationSession.Subscribe(func(_ context.Context, event Event) {
 		s.events.publish(event)
 	})
@@ -515,11 +685,18 @@ func (s *Service) openExisting(ctx context.Context, id string) (*managedSession,
 	if !found {
 		return nil, os.ErrNotExist
 	}
+	envID := env.NormalizeID(info.EnvironmentID)
 	config := cloneProductionConfig(s.production)
 	config.WorkingDir = info.Cwd
 	config.AgentDir = s.paths.AgentDir
+	config.EnvironmentID = envID
+	config.EnvManager = s.envs
 	config.SessionID = ""
-	runtime, err := s.openRuntime(ctx, config, app.ProductionRuntimeOptions{SessionPath: info.Path})
+	runtime, err := s.openRuntime(ctx, config, app.ProductionRuntimeOptions{
+		SessionPath:   info.Path,
+		EnvManager:    s.envs,
+		EnvironmentID: envID,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -757,9 +934,11 @@ func (s *Service) reapOnce(now time.Time) {
 	var expired []*managedSession
 	for _, candidate := range candidates {
 		hasTerminals := false
-		if runtime := candidate.managed.session.Runtime(); runtime != nil {
-			if current := runtime.Session(); current != nil {
-				hasTerminals = current.HasLiveTerminals()
+		if candidate.managed.session != nil {
+			if runtime := candidate.managed.session.Runtime(); runtime != nil {
+				if current := runtime.Session(); current != nil {
+					hasTerminals = current.HasLiveTerminals()
+				}
 			}
 		}
 		if candidate.managed.busy() || hasTerminals {
@@ -811,6 +990,15 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 	for _, managed := range values {
 		if err := managed.dispose(ctx); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	if s.envUnsubscribe != nil {
+		s.envUnsubscribe()
+		s.envUnsubscribe = nil
+	}
+	if s.ownsEnvs && s.envs != nil {
+		if err := s.envs.Close(); err != nil {
 			closeErr = errors.Join(closeErr, err)
 		}
 	}

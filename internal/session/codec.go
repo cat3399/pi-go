@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -382,7 +383,23 @@ func decodeHeaderWithRaw(semantic, retainedRaw []byte) (Header, error) {
 		}
 		parentSession, hasParentSession = value, true
 	}
-	return Header{id: id, workingDir: workingDir, parentSession: parentSession, hasParentSession: hasParentSession, timestamp: timestamp, raw: retainedRaw}, nil
+	environmentID := ""
+	if rawEnv, exists := object["environmentId"]; exists {
+		var value string
+		if json.Unmarshal(rawEnv, &value) != nil || !utf8.ValidString(value) {
+			return Header{}, fmt.Errorf("invalid header environmentId")
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
+			if err := env.ValidateID(trimmed); err != nil {
+				return Header{}, fmt.Errorf("invalid header environmentId: %v", err)
+			}
+			environmentID = env.NormalizeID(trimmed)
+		} else if value != "" {
+			return Header{}, fmt.Errorf("invalid header environmentId")
+		}
+	}
+	return Header{id: id, workingDir: workingDir, environmentID: environmentID, parentSession: parentSession, hasParentSession: hasParentSession, timestamp: timestamp, raw: retainedRaw}, nil
 }
 
 func decodeEntry(raw []byte) (Entry, error) {

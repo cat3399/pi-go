@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
 )
 
@@ -48,8 +49,10 @@ type TrustOption struct {
 	SavedPath string
 }
 type TrustUpdate struct {
-	Path     string
-	Decision *bool
+	EnvID     string
+	PathStyle env.PathStyle
+	Path      string
+	Decision  *bool
 }
 
 func NewTrustStore(agentDir string) (*TrustStore, error) {
@@ -93,7 +96,63 @@ func (s *TrustStore) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
+func normalizeForEnv(envID string, pathStyle env.PathStyle, path string) (normEnvID string, canonicalPath string, err error) {
+	if envID != "" && (!utf8.ValidString(envID) || strings.IndexByte(envID, 0) >= 0) {
+		return "", "", fmt.Errorf("%w: invalid environment id", ErrTrustStore)
+	}
+	normEnvID = env.NormalizeID(envID)
+	if normEnvID == env.LocalID {
+		value, err := normalize(path)
+		if err != nil {
+			return "", "", err
+		}
+		return env.LocalID, value, nil
+	}
+	if err := env.ValidateID(normEnvID); err != nil {
+		return "", "", fmt.Errorf("%w: invalid environment id: %v", ErrTrustStore, err)
+	}
+	if path == "" || !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 {
+		return "", "", fmt.Errorf("%w: invalid path", ErrTrustStore)
+	}
+	if pathStyle != "" && pathStyle != env.PathStylePOSIX && pathStyle != env.PathStyleWindows {
+		return "", "", fmt.Errorf("%w: invalid path style %q", ErrTrustStore, pathStyle)
+	}
+	return normEnvID, env.CleanPath(pathStyle, path), nil
+}
+
+func trustEnvKey(envID, canonicalPath string) string {
+	return "env:" + envID + ":" + canonicalPath
+}
+
+func lookupTrustEntry(root map[string]json.RawMessage, envID string, pathStyle env.PathStyle, current string) (json.RawMessage, bool) {
+	if envID == env.LocalID {
+		raw, ok := root[current]
+		return raw, ok
+	}
+	key := trustEnvKey(envID, current)
+	if raw, ok := root[key]; ok {
+		return raw, true
+	}
+	if pathStyle == env.PathStyleWindows {
+		prefix := "env:" + envID + ":"
+		for existingKey, raw := range root {
+			if strings.HasPrefix(existingKey, prefix) && strings.EqualFold(existingKey[len(prefix):], current) {
+				return raw, true
+			}
+		}
+	}
+	return nil, false
+}
+
 func (s *TrustStore) Get(ctx context.Context, cwd string) (trusted bool, known bool, err error) {
+	return s.GetForEnv(ctx, env.LocalID, env.LocalPathStyle(), cwd)
+}
+
+// GetForEnv looks up the effective trust decision for (envID, cwd), inheriting
+// from ancestor directories within the same environment. Empty envID and
+// env.LocalID use bare normalized local paths for full backward compatibility
+// with existing trust.json files.
+func (s *TrustStore) GetForEnv(ctx context.Context, envID string, pathStyle env.PathStyle, cwd string) (trusted bool, known bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -115,45 +174,25 @@ func (s *TrustStore) Get(ctx context.Context, cwd string) (trusted bool, known b
 			err = errors.Join(err, releaseErr)
 		}
 	}()
-	root, _, err := s.read()
+	decision, err := s.decisionUnlockedForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return false, false, err
-	}
-	if err := lease.ensureOwned(); err != nil {
-		return false, false, err
-	}
-	current, err := normalize(cwd)
-	if err != nil {
-		return false, false, err
-	}
-	trusted, known = false, false
-	for {
-		if raw, ok := root[current]; ok {
-			if value, isKnown := boolDecision(raw); isKnown {
-				trusted, known = value, true
-				break
-			}
-			if !nullDecision(raw) {
-				break
-			}
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			break
-		}
-		current = parent
 	}
 	// Normalization may touch a slow filesystem. Recheck after all lookup work
 	// so a process that lost its lease cannot return a stale decision.
 	if err := lease.ensureOwned(); err != nil {
 		return false, false, err
 	}
-	return trusted, known, nil
+	return decision.Trusted, decision.Known, nil
 }
 
 // decision is the Reload-only form of Get. Root identifies the closest saved
 // entry so publication can reject a trust decision that changed mid-reload.
 func (s *TrustStore) decision(ctx context.Context, cwd string) (decision trustDecision, err error) {
+	return s.decisionForEnv(ctx, env.LocalID, env.LocalPathStyle(), cwd)
+}
+
+func (s *TrustStore) decisionForEnv(ctx context.Context, envID string, pathStyle env.PathStyle, cwd string) (decision trustDecision, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -175,7 +214,7 @@ func (s *TrustStore) decision(ctx context.Context, cwd string) (decision trustDe
 			err = errors.Join(err, releaseErr)
 		}
 	}()
-	decision, err = s.decisionUnlocked(cwd)
+	decision, err = s.decisionUnlockedForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return trustDecision{}, err
 	}
@@ -186,16 +225,20 @@ func (s *TrustStore) decision(ctx context.Context, cwd string) (decision trustDe
 }
 
 func (s *TrustStore) decisionUnlocked(cwd string) (trustDecision, error) {
+	return s.decisionUnlockedForEnv(env.LocalID, env.LocalPathStyle(), cwd)
+}
+
+func (s *TrustStore) decisionUnlockedForEnv(envID string, pathStyle env.PathStyle, cwd string) (trustDecision, error) {
 	root, _, err := s.read()
 	if err != nil {
 		return trustDecision{}, err
 	}
-	current, err := normalize(cwd)
+	normEnvID, current, err := normalizeForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return trustDecision{}, err
 	}
 	for {
-		if raw, ok := root[current]; ok {
+		if raw, ok := lookupTrustEntry(root, normEnvID, pathStyle, current); ok {
 			if value, known := boolDecision(raw); known {
 				return trustDecision{Trusted: value, Known: true, Root: current}, nil
 			}
@@ -203,7 +246,12 @@ func (s *TrustStore) decisionUnlocked(cwd string) (trustDecision, error) {
 				return trustDecision{}, nil
 			}
 		}
-		parent := filepath.Dir(current)
+		var parent string
+		if normEnvID == env.LocalID {
+			parent = filepath.Dir(current)
+		} else {
+			parent = env.DirPath(pathStyle, current)
+		}
 		if parent == current {
 			return trustDecision{}, nil
 		}
@@ -212,6 +260,10 @@ func (s *TrustStore) decisionUnlocked(cwd string) (trustDecision, error) {
 }
 
 func (s *TrustStore) confirmDecision(ctx context.Context, cwd string, want trustDecision, publish func() error) (err error) {
+	return s.confirmDecisionForEnv(ctx, env.LocalID, env.LocalPathStyle(), cwd, want, publish)
+}
+
+func (s *TrustStore) confirmDecisionForEnv(ctx context.Context, envID string, pathStyle env.PathStyle, cwd string, want trustDecision, publish func() error) (err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -225,7 +277,7 @@ func (s *TrustStore) confirmDecision(ctx context.Context, cwd string, want trust
 		return err
 	}
 	defer func() { err = errors.Join(err, lease.release()) }()
-	got, err := s.decisionUnlocked(cwd)
+	got, err := s.decisionUnlockedForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return err
 	}
@@ -240,6 +292,15 @@ func (s *TrustStore) confirmDecision(ctx context.Context, cwd string, want trust
 
 func (s *TrustStore) Set(ctx context.Context, cwd string, trusted bool) error {
 	return s.SetMany(ctx, []TrustUpdate{{Path: cwd, Decision: &trusted}})
+}
+
+// SetForEnv stores an explicit trust decision scoped to (envID, cwd).
+// Empty envID and env.LocalID delegate to the legacy bare-path storage format.
+func (s *TrustStore) SetForEnv(ctx context.Context, envID string, pathStyle env.PathStyle, cwd string, trusted bool) error {
+	if env.NormalizeID(envID) == env.LocalID {
+		return s.Set(ctx, cwd, trusted)
+	}
+	return s.SetMany(ctx, []TrustUpdate{{EnvID: envID, PathStyle: pathStyle, Path: cwd, Decision: &trusted}})
 }
 func (s *TrustStore) SetMany(ctx context.Context, changes []TrustUpdate) (err error) {
 	if ctx == nil {
@@ -269,13 +330,33 @@ func (s *TrustStore) SetMany(ctx context.Context, changes []TrustUpdate) (err er
 		root = map[string]json.RawMessage{}
 	}
 	for _, change := range changes {
-		key, err := normalize(change.Path)
+		normEnvID, canonicalPath, err := normalizeForEnv(change.EnvID, change.PathStyle, change.Path)
 		if err != nil {
 			return err
 		}
+		key := canonicalPath
+		if normEnvID != env.LocalID {
+			key = trustEnvKey(normEnvID, canonicalPath)
+		}
 		if change.Decision == nil {
 			delete(root, key)
+			if normEnvID != env.LocalID && change.PathStyle == env.PathStyleWindows {
+				prefix := "env:" + normEnvID + ":"
+				for existingKey := range root {
+					if strings.HasPrefix(existingKey, prefix) && strings.EqualFold(existingKey[len(prefix):], canonicalPath) {
+						delete(root, existingKey)
+					}
+				}
+			}
 		} else {
+			if normEnvID != env.LocalID && change.PathStyle == env.PathStyleWindows {
+				prefix := "env:" + normEnvID + ":"
+				for existingKey := range root {
+					if existingKey != key && strings.HasPrefix(existingKey, prefix) && strings.EqualFold(existingKey[len(prefix):], canonicalPath) {
+						delete(root, existingKey)
+					}
+				}
+			}
 			raw := []byte("false")
 			if *change.Decision {
 				raw = []byte("true")
@@ -315,21 +396,36 @@ func (s *TrustStore) Options(cwd string) ([]TrustOption, error) {
 }
 
 func (s *TrustStore) OptionsWithSession(cwd string, includeSessionOnly bool) ([]TrustOption, error) {
-	path, err := normalize(cwd)
+	return s.OptionsForEnv(env.LocalID, env.LocalPathStyle(), cwd, includeSessionOnly)
+}
+
+func (s *TrustStore) OptionsForEnv(envID string, pathStyle env.PathStyle, cwd string, includeSessionOnly bool) ([]TrustOption, error) {
+	normEnvID, path, err := normalizeForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return nil, err
 	}
-	parent := filepath.Dir(path)
+	var parent string
+	if normEnvID == env.LocalID {
+		parent = filepath.Dir(path)
+	} else {
+		parent = env.DirPath(pathStyle, path)
+	}
+	updateEnvID := ""
+	var updateStyle env.PathStyle
+	if normEnvID != env.LocalID {
+		updateEnvID = normEnvID
+		updateStyle = pathStyle
+	}
 	yes := true
 	no := false
-	values := []TrustOption{{Label: "Trust", Trusted: true, Updates: []TrustUpdate{{Path: path, Decision: &yes}}, SavedPath: path}}
+	values := []TrustOption{{Label: "Trust", Trusted: true, Updates: []TrustUpdate{{EnvID: updateEnvID, PathStyle: updateStyle, Path: path, Decision: &yes}}, SavedPath: path}}
 	if parent != path {
-		values = append(values, TrustOption{Label: "Trust parent folder (" + parent + ")", Trusted: true, Updates: []TrustUpdate{{Path: parent, Decision: &yes}, {Path: path, Decision: nil}}, SavedPath: parent})
+		values = append(values, TrustOption{Label: "Trust parent folder (" + parent + ")", Trusted: true, Updates: []TrustUpdate{{EnvID: updateEnvID, PathStyle: updateStyle, Path: parent, Decision: &yes}, {EnvID: updateEnvID, PathStyle: updateStyle, Path: path, Decision: nil}}, SavedPath: parent})
 	}
 	if includeSessionOnly {
 		values = append(values, TrustOption{Label: "Trust (this session only)", Trusted: true})
 	}
-	values = append(values, TrustOption{Label: "Do not trust", Trusted: false, Updates: []TrustUpdate{{Path: path, Decision: &no}}, SavedPath: path})
+	values = append(values, TrustOption{Label: "Do not trust", Trusted: false, Updates: []TrustUpdate{{EnvID: updateEnvID, PathStyle: updateStyle, Path: path, Decision: &no}}, SavedPath: path})
 	if includeSessionOnly {
 		values = append(values, TrustOption{Label: "Do not trust (this session only)", Trusted: false})
 	}

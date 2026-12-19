@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
@@ -21,14 +23,16 @@ const (
 // project only hides this grouping; source files and durable sessions remain
 // untouched.
 type ProjectInfo struct {
-	Path         string
-	Modified     time.Time
-	SessionCount int
+	EnvironmentID string
+	Path          string
+	Modified      time.Time
+	SessionCount  int
 }
 
 type storedProject struct {
-	Path    string    `json:"path"`
-	AddedAt time.Time `json:"addedAt"`
+	EnvironmentID string    `json:"environmentId,omitempty"`
+	Path          string    `json:"path"`
+	AddedAt       time.Time `json:"addedAt"`
 }
 
 type projectCatalogFile struct {
@@ -57,82 +61,110 @@ func (s *Service) projectsForSessions(sessions []SessionInfo) ([]ProjectInfo, er
 		return nil, err
 	}
 	hidden := make(map[string]struct{}, len(catalog.Hidden))
-	for _, path := range catalog.Hidden {
-		hidden[projectPathKey(path)] = struct{}{}
+	for _, raw := range catalog.Hidden {
+		hiddenEnv, hiddenPath := decodeHiddenProject(raw)
+		if key := s.projectKeyInEnv(hiddenEnv, "", hiddenPath); key != "" {
+			hidden[key] = struct{}{}
+		}
 	}
 	projects := make(map[string]ProjectInfo, len(catalog.Projects)+len(sessions))
 	for _, stored := range catalog.Projects {
-		key := projectPathKey(stored.Path)
+		envID := env.NormalizeID(stored.EnvironmentID)
+		key := s.projectKeyInEnv(envID, "", stored.Path)
 		if key == "" {
 			continue
 		}
 		if _, removed := hidden[key]; removed {
 			continue
 		}
-		projects[key] = ProjectInfo{Path: stored.Path, Modified: stored.AddedAt}
+		projects[key] = ProjectInfo{EnvironmentID: envID, Path: stored.Path, Modified: stored.AddedAt}
 	}
-	for _, session := range sessions {
-		path, pathErr := normalizeProjectPath(session.CWD)
+	for _, item := range sessions {
+		envID := env.NormalizeID(item.EnvironmentID)
+		path, pathErr := s.normalizeProjectPathInEnv(envID, "", item.CWD)
 		if pathErr != nil {
 			continue
 		}
-		key := projectPathKey(path)
+		key := s.projectKeyInEnv(envID, "", path)
 		if _, removed := hidden[key]; removed {
 			continue
 		}
 		project := projects[key]
 		if project.Path == "" {
+			project.EnvironmentID = envID
 			project.Path = path
 		}
 		project.SessionCount++
-		if session.Modified.After(project.Modified) {
-			project.Modified = session.Modified
+		if item.Modified.After(project.Modified) {
+			project.Modified = item.Modified
 		}
 		projects[key] = project
 	}
 
 	result := make([]ProjectInfo, 0, len(projects))
 	for _, project := range projects {
+		if project.EnvironmentID == "" {
+			project.EnvironmentID = env.LocalID
+		}
 		result = append(result, project)
 	}
 	sort.SliceStable(result, func(left, right int) bool {
 		if !result[left].Modified.Equal(result[right].Modified) {
 			return result[left].Modified.After(result[right].Modified)
 		}
-		return strings.ToLower(result[left].Path) < strings.ToLower(result[right].Path)
+		leftPath, rightPath := strings.ToLower(result[left].Path), strings.ToLower(result[right].Path)
+		if leftPath != rightPath {
+			return leftPath < rightPath
+		}
+		return result[left].EnvironmentID < result[right].EnvironmentID
 	})
 	return result, nil
 }
 
 func (s *Service) AddProject(ctx context.Context, requested string) (ProjectInfo, error) {
+	return s.AddProjectInEnv(ctx, env.LocalID, requested)
+}
+
+func (s *Service) AddProjectInEnv(ctx context.Context, envID, requested string) (ProjectInfo, error) {
 	if s == nil {
 		return ProjectInfo{}, errors.New("application service is unavailable")
 	}
-	if err := normalizeContext(ctx).Err(); err != nil {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
 		return ProjectInfo{}, err
 	}
-	path, err := ValidateCWD(requested)
+	normEnv := env.NormalizeID(envID)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return ProjectInfo{}, err
+		}
+	}
+	path, style, err := s.validateCWDInEnv(ctx, normEnv, requested)
 	if err != nil {
 		return ProjectInfo{}, err
 	}
 	now := time.Now().UTC()
+	storedEnv := normEnv
+	if storedEnv == env.LocalID {
+		storedEnv = ""
+	}
 
 	s.projectMu.Lock()
 	catalog, err := s.readProjectCatalogLocked()
 	if err == nil {
-		key := projectPathKey(path)
+		key := s.projectKeyInEnv(normEnv, style, path)
 		updated := false
 		for index := range catalog.Projects {
-			if projectPathKey(catalog.Projects[index].Path) == key {
-				catalog.Projects[index] = storedProject{Path: path, AddedAt: now}
+			if s.projectKeyInEnv(catalog.Projects[index].EnvironmentID, "", catalog.Projects[index].Path) == key {
+				catalog.Projects[index] = storedProject{EnvironmentID: storedEnv, Path: path, AddedAt: now}
 				updated = true
 				break
 			}
 		}
 		if !updated {
-			catalog.Projects = append(catalog.Projects, storedProject{Path: path, AddedAt: now})
+			catalog.Projects = append(catalog.Projects, storedProject{EnvironmentID: storedEnv, Path: path, AddedAt: now})
 		}
-		catalog.Hidden = removeProjectPath(catalog.Hidden, key)
+		catalog.Hidden = s.removeHiddenProject(catalog.Hidden, key)
 		err = s.writeProjectCatalogLocked(catalog)
 	}
 	s.projectMu.Unlock()
@@ -140,35 +172,45 @@ func (s *Service) AddProject(ctx context.Context, requested string) (ProjectInfo
 		return ProjectInfo{}, err
 	}
 
-	s.events.publish(Event{Value: ProjectCatalogEvent{Change: ProjectAdded, Path: path}})
-	return ProjectInfo{Path: path, Modified: now}, nil
+	s.events.publish(Event{Value: ProjectCatalogEvent{Change: ProjectAdded, EnvironmentID: normEnv, Path: path}})
+	return ProjectInfo{EnvironmentID: normEnv, Path: path, Modified: now}, nil
 }
 
 func (s *Service) RemoveProject(ctx context.Context, requested string) error {
+	return s.RemoveProjectInEnv(ctx, env.LocalID, requested)
+}
+
+func (s *Service) RemoveProjectInEnv(ctx context.Context, envID, requested string) error {
 	if s == nil {
 		return errors.New("application service is unavailable")
 	}
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return err
 	}
-	path, err := normalizeProjectPath(requested)
+	normEnv := env.NormalizeID(envID)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return err
+		}
+	}
+	path, err := s.normalizeProjectPathInEnv(normEnv, "", requested)
 	if err != nil {
 		return err
 	}
-	key := projectPathKey(path)
+	key := s.projectKeyInEnv(normEnv, "", path)
 
 	s.projectMu.Lock()
 	catalog, err := s.readProjectCatalogLocked()
 	if err == nil {
 		projects := catalog.Projects[:0]
 		for _, project := range catalog.Projects {
-			if projectPathKey(project.Path) != key {
+			if s.projectKeyInEnv(project.EnvironmentID, "", project.Path) != key {
 				projects = append(projects, project)
 			}
 		}
 		catalog.Projects = projects
-		if !containsProjectPath(catalog.Hidden, key) {
-			catalog.Hidden = append(catalog.Hidden, path)
+		if !s.containsHiddenProject(catalog.Hidden, key) {
+			catalog.Hidden = append(catalog.Hidden, encodeHiddenProject(normEnv, path))
 		}
 		err = s.writeProjectCatalogLocked(catalog)
 	}
@@ -177,7 +219,7 @@ func (s *Service) RemoveProject(ctx context.Context, requested string) error {
 		return err
 	}
 
-	s.events.publish(Event{Value: ProjectCatalogEvent{Change: ProjectRemoved, Path: path}})
+	s.events.publish(Event{Value: ProjectCatalogEvent{Change: ProjectRemoved, EnvironmentID: normEnv, Path: path}})
 	return nil
 }
 
@@ -185,14 +227,21 @@ func (s *Service) RemoveProject(ctx context.Context, requested string) error {
 // explicitly creates a new durable session in it. The following session
 // catalog event is enough to refresh every surface.
 func (s *Service) activateProject(path string) error {
-	key := projectPathKey(path)
+	return s.activateProjectInEnv(env.LocalID, env.LocalPathStyle(), path)
+}
+
+func (s *Service) activateProjectInEnv(envID string, style env.PathStyle, path string) error {
+	key := s.projectKeyInEnv(envID, style, path)
+	if key == "" {
+		return nil
+	}
 	s.projectMu.Lock()
 	defer s.projectMu.Unlock()
 	catalog, err := s.readProjectCatalogLocked()
 	if err != nil {
 		return err
 	}
-	next := removeProjectPath(catalog.Hidden, key)
+	next := s.removeHiddenProject(catalog.Hidden, key)
 	if len(next) == len(catalog.Hidden) {
 		return nil
 	}
@@ -220,15 +269,15 @@ func (s *Service) readProjectCatalogLocked() (projectCatalogFile, error) {
 		return projectCatalogFile{}, fmt.Errorf("unsupported projects.json version %d", catalog.Version)
 	}
 	catalog.Version = projectCatalogVersion
-	catalog.Projects = uniqueStoredProjects(catalog.Projects)
-	catalog.Hidden = uniqueProjectPaths(catalog.Hidden)
+	catalog.Projects = s.uniqueStoredProjects(catalog.Projects)
+	catalog.Hidden = s.uniqueHiddenProjects(catalog.Hidden)
 	return catalog, nil
 }
 
 func (s *Service) writeProjectCatalogLocked(catalog projectCatalogFile) error {
 	catalog.Version = projectCatalogVersion
-	catalog.Projects = uniqueStoredProjects(catalog.Projects)
-	catalog.Hidden = uniqueProjectPaths(catalog.Hidden)
+	catalog.Projects = s.uniqueStoredProjects(catalog.Projects)
+	catalog.Hidden = s.uniqueHiddenProjects(catalog.Hidden)
 	sort.SliceStable(catalog.Projects, func(left, right int) bool {
 		return catalog.Projects[left].AddedAt.After(catalog.Projects[right].AddedAt)
 	})
@@ -244,6 +293,28 @@ func (s *Service) writeProjectCatalogLocked(catalog projectCatalogFile) error {
 		return err
 	}
 	return writeFileAtomic(filepath.Join(s.paths.AgentDir, "projects.json"), data, 0o600)
+}
+
+func encodeHiddenProject(envID, path string) string {
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		return path
+	}
+	return "env:" + normID + ":" + path
+}
+
+func decodeHiddenProject(raw string) (string, string) {
+	if strings.HasPrefix(raw, "env:") {
+		rest := raw[len("env:"):]
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			candidateEnv := rest[:idx]
+			candidatePath := rest[idx+1:]
+			if env.ValidateID(candidateEnv) == nil && candidatePath != "" {
+				return env.NormalizeID(candidateEnv), candidatePath
+			}
+		}
+	}
+	return env.LocalID, raw
 }
 
 func normalizeProjectPath(value string) (string, error) {
@@ -266,60 +337,68 @@ func projectPathKey(value string) string {
 	return path
 }
 
-func containsProjectPath(paths []string, key string) bool {
-	for _, path := range paths {
-		if projectPathKey(path) == key {
+func (s *Service) containsHiddenProject(paths []string, key string) bool {
+	for _, raw := range paths {
+		hiddenEnv, hiddenPath := decodeHiddenProject(raw)
+		if s.projectKeyInEnv(hiddenEnv, "", hiddenPath) == key {
 			return true
 		}
 	}
 	return false
 }
 
-func removeProjectPath(paths []string, key string) []string {
+func (s *Service) removeHiddenProject(paths []string, key string) []string {
 	result := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if projectPathKey(path) != key {
-			result = append(result, path)
+	for _, raw := range paths {
+		hiddenEnv, hiddenPath := decodeHiddenProject(raw)
+		if s.projectKeyInEnv(hiddenEnv, "", hiddenPath) != key {
+			result = append(result, raw)
 		}
 	}
 	return result
 }
 
-func uniqueProjectPaths(paths []string) []string {
+func (s *Service) uniqueHiddenProjects(paths []string) []string {
 	seen := make(map[string]struct{}, len(paths))
 	result := make([]string, 0, len(paths))
-	for _, value := range paths {
-		path, err := normalizeProjectPath(value)
+	for _, raw := range paths {
+		hiddenEnv, hiddenPath := decodeHiddenProject(raw)
+		normalized, err := s.normalizeProjectPathInEnv(hiddenEnv, "", hiddenPath)
 		if err != nil {
 			continue
 		}
-		key := projectPathKey(path)
+		key := s.projectKeyInEnv(hiddenEnv, "", normalized)
 		if _, exists := seen[key]; exists {
 			continue
 		}
 		seen[key] = struct{}{}
-		result = append(result, path)
+		result = append(result, encodeHiddenProject(hiddenEnv, normalized))
 	}
 	return result
 }
 
-func uniqueStoredProjects(projects []storedProject) []storedProject {
+func (s *Service) uniqueStoredProjects(projects []storedProject) []storedProject {
 	seen := make(map[string]int, len(projects))
 	result := make([]storedProject, 0, len(projects))
 	for _, project := range projects {
-		path, err := normalizeProjectPath(project.Path)
+		envID := env.NormalizeID(project.EnvironmentID)
+		path, err := s.normalizeProjectPathInEnv(envID, "", project.Path)
 		if err != nil {
 			continue
 		}
-		key := projectPathKey(path)
+		storedEnv := envID
+		if storedEnv == env.LocalID {
+			storedEnv = ""
+		}
+		key := s.projectKeyInEnv(envID, "", path)
 		if index, exists := seen[key]; exists {
 			if project.AddedAt.After(result[index].AddedAt) {
-				result[index] = storedProject{Path: path, AddedAt: project.AddedAt}
+				result[index] = storedProject{EnvironmentID: storedEnv, Path: path, AddedAt: project.AddedAt}
 			}
 			continue
 		}
 		seen[key] = len(result)
-		result = append(result, storedProject{Path: path, AddedAt: project.AddedAt})
+		result = append(result, storedProject{EnvironmentID: storedEnv, Path: path, AddedAt: project.AddedAt})
 	}
 	return result
 }

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/terminal"
 )
 
@@ -65,7 +67,11 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 	if input.Action == terminal.List {
 		var lines []string
 		for _, item := range result.Terminals {
-			lines = append(lines, fmt.Sprintf("%s · %s · %s", item.ID, item.Title, item.State))
+			line := fmt.Sprintf("%s · %s · %s", item.ID, item.Title, item.State)
+			if item.EnvironmentID != "" && item.EnvironmentID != env.LocalID {
+				line += " · env:" + item.EnvironmentID
+			}
+			lines = append(lines, line)
 		}
 		if len(lines) == 0 {
 			lines = append(lines, "No terminals")
@@ -81,13 +87,24 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 		text += "\n" + result.Text
 	}
 	if result.Truncated {
-		text += "\n[Output truncated. Full output: " + info.LogPath + "]"
+		if info.EnvironmentID != "" && info.EnvironmentID != env.LocalID {
+			text += fmt.Sprintf(
+				"\n[Output truncated. Full output: Core artifact %s (stored on Core host at %s; not on the remote environment — read via the pi-go control tool)]",
+				filepath.Base(info.LogPath),
+				info.LogPath,
+			)
+		} else {
+			text += "\n[Output truncated. Full output: " + info.LogPath + "]"
+		}
 	}
 	if info.Error != "" {
 		text += "\n" + info.Error
 	}
 	details := map[string]any{"terminalId": info.ID, "title": info.Title, "state": info.State, "cursor": result.Cursor,
 		"reason": result.Reason, "truncated": result.Truncated, "fullOutputPath": info.LogPath}
+	if info.EnvironmentID != "" {
+		details["environmentId"] = info.EnvironmentID
+	}
 	if info.ExitCode != nil {
 		details["exitCode"] = *info.ExitCode
 	}

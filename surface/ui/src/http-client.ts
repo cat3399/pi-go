@@ -13,22 +13,34 @@ import type {
   DraftText,
   DraftTextUpdate,
   DraftTextWriteResult,
+  EnvironmentConfig,
+  EnvironmentInfo,
   EventObserver,
   EventSubscription,
+  FileIndexResult,
   FileList,
   FilePreview,
+  ForkSessionToRequest,
+  GitFileDiff,
+  GitStatus,
   ModelsView, ModelSyncResult,
   ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
   ProjectInfo,
+  ProjectTrustStatus,
   SessionView,
   SessionResources,
   ResourceResponse,
   ReadResourceRequest,
   AgentMessage,
+  SwitchEnvironmentCommand,
   UploadConflictStrategy,
   UploadResult,
   UploadTargetInspection,
+  WorkerPairingResult,
+  WorktreeCreated,
+  WorktreeList,
 } from "./contracts";
+import { isRemoteEnvironment, normalizeEnvironmentId } from "./environments.ts";
 import { validateUploadFiles } from "./upload-files.ts";
 
 type ErrorBody = {
@@ -114,6 +126,37 @@ function encodeFilePathForAPI(filePath: string): string {
     .filter(Boolean)
     .map(encodeURIComponent)
     .join("/");
+}
+
+function needsQueryFilePath(filePath: string, environmentId?: string): boolean {
+  return isRemoteEnvironment(environmentId) || filePath.includes(":") || filePath.includes("\\");
+}
+
+function buildFileAPIPath(
+  filePath: string,
+  params: Record<string, string | undefined> = {},
+  environmentId?: string,
+): string {
+  const query = new URLSearchParams();
+  const useQueryPath = needsQueryFilePath(filePath, environmentId);
+  if (useQueryPath) {
+    query.set("path", filePath);
+    if (isRemoteEnvironment(environmentId)) {
+      query.set("env", normalizeEnvironmentId(environmentId));
+    }
+  }
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, value);
+  }
+  const suffix = query.toString();
+  const base = useQueryPath ? "/api/v1/files" : `/api/v1/files/${encodeFilePathForAPI(filePath)}`;
+  return suffix ? `${base}?${suffix}` : base;
+}
+
+function appendEnvParam(query: URLSearchParams, environmentId?: string): void {
+  if (isRemoteEnvironment(environmentId)) {
+    query.set("env", normalizeEnvironmentId(environmentId));
+  }
 }
 
 function fileName(filePath: string): string {
@@ -241,10 +284,124 @@ export class RemoteApplicationClient implements ApplicationClient {
   }
 
   createSession(input: CreateSessionRequest): Promise<CreateSessionResult> {
+    const { environmentId, ...rest } = input;
+    const payload = isRemoteEnvironment(environmentId)
+      ? { ...rest, environmentId: normalizeEnvironmentId(environmentId) }
+      : rest;
     return this.request("/api/v1/sessions", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     });
+  }
+
+  async environments(): Promise<EnvironmentInfo[]> {
+    const response = await this.request<{ environments?: EnvironmentInfo[] }>("/api/v1/environments");
+    return response.environments ?? [];
+  }
+
+  async saveEnvironment(config: EnvironmentConfig): Promise<EnvironmentInfo> {
+    const response = await this.request<{ environment: EnvironmentInfo }>("/api/v1/environments", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+    return response.environment;
+  }
+
+  async deleteEnvironment(id: string): Promise<void> {
+    await this.requestVoid(`/api/v1/environments/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async testEnvironment(id: string): Promise<EnvironmentInfo> {
+    const response = await this.request<{ environment: EnvironmentInfo }>(
+      `/api/v1/environments/${encodeURIComponent(id)}/test`,
+      { method: "POST", body: "{}" },
+    );
+    return response.environment;
+  }
+
+  async testEnvironmentConfig(config: EnvironmentConfig): Promise<EnvironmentInfo> {
+    const response = await this.request<{ environment: EnvironmentInfo }>("/api/v1/environments/test", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+    return response.environment;
+  }
+
+  createWorkerPairingToken(config: EnvironmentConfig): Promise<WorkerPairingResult> {
+    return this.request("/api/v1/environments/worker-token", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+  }
+
+  forkSessionTo(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult> {
+    return this.request(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork-to`, {
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  }
+
+  projectTrust(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/system/project-trust?${query.toString()}`);
+  }
+
+  trustProject(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd };
+    return this.request("/api/v1/system/project-trust", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listWorktrees(cwd: string, environmentId?: string): Promise<WorktreeList> {
+    const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/worktrees?${query.toString()}`);
+  }
+
+  addWorktree(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, branch, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd, branch };
+    return this.request("/api/v1/worktrees", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async removeWorktree(cwd: string, path: string, force = false, environmentId?: string): Promise<void> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, path, force, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd, path, force };
+    await this.request("/api/v1/worktrees", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  queryFileIndex(root: string, query = "", environmentId?: string): Promise<FileIndexResult> {
+    const params = new URLSearchParams({ cwd: root });
+    if (query) params.set("q", query);
+    appendEnvParam(params, environmentId);
+    return this.request(`/api/v1/file-index?${params.toString()}`);
+  }
+
+  gitStatus(cwd: string, environmentId?: string): Promise<GitStatus> {
+    const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/git/status?${query.toString()}`);
+  }
+
+  gitDiff(cwd: string, path: string, environmentId?: string): Promise<GitFileDiff> {
+    const query = new URLSearchParams({ cwd, path });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/git/diff?${query.toString()}`);
   }
 
   backends(): Promise<BackendInfo[]> {
@@ -320,26 +477,30 @@ export class RemoteApplicationClient implements ApplicationClient {
     return this.request("/api/v1/models-config/discover", { method: "POST", body: JSON.stringify({ providerName: providerId, provider: definition }) });
   }
 
-  browseDirectories(path = ""): Promise<DirectoryView> {
-    const query = path ? `?path=${encodeURIComponent(path)}` : "";
-    return this.request(`/api/v1/system/cwd/browse${query}`);
+  browseDirectories(path = "", environmentId?: string): Promise<DirectoryView> {
+    const query = new URLSearchParams();
+    if (path) query.set("path", path);
+    appendEnvParam(query, environmentId);
+    const suffix = query.toString();
+    return this.request(`/api/v1/system/cwd/browse${suffix ? `?${suffix}` : ""}`);
   }
 
-  listFiles(path: string): Promise<FileList> {
-    return this.request(`/api/v1/files/${encodeFilePathForAPI(path)}?type=list`);
+  listFiles(path: string, environmentId?: string): Promise<FileList> {
+    return this.request(buildFileAPIPath(path, { type: "list" }, environmentId));
   }
 
-  async previewFile(path: string): Promise<FilePreview> {
+  async previewFile(path: string, environmentId?: string): Promise<FilePreview> {
     if (this.transport.mediaMode === "embedded") {
-      return this.request(this.filePath(path, "embedded-preview"));
+      return this.request(this.filePath(path, "embedded-preview", environmentId));
     }
     const metadata = await this.request<{
       size: number;
       language: string;
       mime: string;
       previewKind?: "pdf" | "docx" | null;
-    }>(this.filePath(path, "meta"));
+    }>(this.filePath(path, "meta", environmentId));
     const base = {
+      ...(isRemoteEnvironment(environmentId) ? { environmentId: normalizeEnvironmentId(environmentId) } : {}),
       path,
       name: fileName(path),
       mimeType: metadata.mime,
@@ -351,21 +512,21 @@ export class RemoteApplicationClient implements ApplicationClient {
       return {
         ...base,
         kind: "docx",
-        content: await this.requestText(this.filePath(path, "preview")),
+        content: await this.requestText(this.filePath(path, "preview", environmentId)),
       };
     }
     if (metadata.previewKind === "pdf") {
-      return { ...base, kind: "pdf", sourceUrl: this.fileURL(path, "read") };
+      return { ...base, kind: "pdf", sourceUrl: this.fileURL(path, "read", environmentId) };
     }
     if (metadata.mime.startsWith("image/")) {
-      return { ...base, kind: "image", sourceUrl: this.fileURL(path, "read") };
+      return { ...base, kind: "image", sourceUrl: this.fileURL(path, "read", environmentId) };
     }
     if (metadata.mime.startsWith("audio/")) {
-      return { ...base, kind: "audio", sourceUrl: this.fileURL(path, "read") };
+      return { ...base, kind: "audio", sourceUrl: this.fileURL(path, "read", environmentId) };
     }
 
     const data = await this.request<{ content: string; language: string; size: number }>(
-      this.filePath(path, "read"),
+      this.filePath(path, "read", environmentId),
     );
     return {
       ...base,
@@ -376,18 +537,23 @@ export class RemoteApplicationClient implements ApplicationClient {
     };
   }
 
-  async deleteFile(path: string): Promise<void> {
-    await this.request<{ ok: boolean }>(`/api/v1/files/${encodeFilePathForAPI(path)}`, {
+  async deleteFile(path: string, environmentId?: string): Promise<void> {
+    await this.request<{ ok: boolean }>(buildFileAPIPath(path, {}, environmentId), {
       method: "DELETE",
     });
   }
 
-  downloadFile(path: string): Promise<void> {
-    return this.transport.download(this.endpoint, this.filePath(path, "download"), this.token, fileName(path));
+  downloadFile(path: string, environmentId?: string): Promise<void> {
+    return this.transport.download(
+      this.endpoint,
+      this.filePath(path, "download", environmentId),
+      this.token,
+      fileName(path),
+    );
   }
 
-  inspectUploadTargets(directory: string, fileNames: string[]): Promise<UploadTargetInspection> {
-    return this.request(`/api/v1/files/${encodeFilePathForAPI(directory)}?type=upload-check`, {
+  inspectUploadTargets(directory: string, fileNames: string[], environmentId?: string): Promise<UploadTargetInspection> {
+    return this.request(buildFileAPIPath(directory, { type: "upload-check" }, environmentId), {
       method: "POST",
       body: JSON.stringify({ fileNames }),
     });
@@ -397,12 +563,12 @@ export class RemoteApplicationClient implements ApplicationClient {
     directory: string,
     files: File[],
     strategy: UploadConflictStrategy,
+    environmentId?: string,
   ): Promise<UploadResult> {
     validateUploadFiles(files);
-    const query = new URLSearchParams({ type: "upload", conflict: strategy });
     const response = await this.transport.upload(
       this.endpoint,
-      `/api/v1/files/${encodeFilePathForAPI(directory)}?${query.toString()}`,
+      buildFileAPIPath(directory, { type: "upload", conflict: strategy }, environmentId),
       this.token,
       files,
     );
@@ -430,18 +596,24 @@ export class RemoteApplicationClient implements ApplicationClient {
     return normalizedUploadResult(body);
   }
 
-  async addProject(path: string): Promise<ProjectInfo> {
+  async addProject(path: string, environmentId?: string): Promise<ProjectInfo> {
+    const body = isRemoteEnvironment(environmentId)
+      ? { path, environmentId: normalizeEnvironmentId(environmentId) }
+      : { path };
     const response = await this.request<{ project: ProjectInfo }>("/api/v1/projects", {
       method: "POST",
-      body: JSON.stringify({ path }),
+      body: JSON.stringify(body),
     });
     return response.project;
   }
 
-  async removeProject(path: string): Promise<void> {
+  async removeProject(path: string, environmentId?: string): Promise<void> {
+    const body = isRemoteEnvironment(environmentId)
+      ? { path, environmentId: normalizeEnvironmentId(environmentId) }
+      : { path };
     await this.request("/api/v1/projects", {
       method: "DELETE",
-      body: JSON.stringify({ path }),
+      body: JSON.stringify(body),
     });
   }
 
@@ -458,7 +630,7 @@ export class RemoteApplicationClient implements ApplicationClient {
     });
   }
 
-  async dispatch<T>(sessionId: string, command: Record<string, unknown>): Promise<T> {
+  async dispatch<T>(sessionId: string, command: Record<string, unknown> | SwitchEnvironmentCommand): Promise<T> {
     const response = await this.request<{ data: T }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/commands`,
       {
@@ -477,14 +649,36 @@ export class RemoteApplicationClient implements ApplicationClient {
     this.transport.close();
   }
 
-  private filePath(path: string, type: "read" | "meta" | "preview" | "embedded-preview" | "download"): string {
-    return `/api/v1/files/${encodeFilePathForAPI(path)}?type=${type}`;
+  private filePath(
+    path: string,
+    type: "read" | "meta" | "preview" | "embedded-preview" | "download",
+    environmentId?: string,
+  ): string {
+    return buildFileAPIPath(path, { type }, environmentId);
   }
 
-  private fileURL(path: string, type: "read"): string {
-    const url = new URL(`${this.endpoint}${this.filePath(path, type)}`);
+  private fileURL(path: string, type: "read", environmentId?: string): string {
+    const url = new URL(`${this.endpoint}${this.filePath(path, type, environmentId)}`);
     if (this.token) url.searchParams.set("token", this.token);
     return url.toString();
+  }
+
+  private async requestVoid(path: string, init: RemoteRequestInit = {}): Promise<void> {
+    const response = await this.transport.request(this.endpoint, path, this.token, init);
+    if (response.status >= 200 && response.status < 300) return;
+    let body: ErrorBody | null = null;
+    if (response.body.trim()) {
+      try {
+        body = JSON.parse(response.body) as ErrorBody;
+      } catch {
+        // Non-JSON error body falls back to HTTP status.
+      }
+    }
+    throw new ApplicationRequestError(
+      body?.error || `HTTP ${response.status}`,
+      response.status,
+      body?.retryAfterMs ?? response.retryAfterMs ?? 0,
+    );
   }
 
   private async requestText(path: string): Promise<string> {

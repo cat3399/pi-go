@@ -14,13 +14,15 @@ import (
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/agentmsg"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
 type modelTestAPI struct{ application.API }
 
-func (modelTestAPI) AgentDir() string   { return "" }
-func (modelTestAPI) DefaultCWD() string { return "/workspace" }
+func (modelTestAPI) AgentDir() string             { return "" }
+func (modelTestAPI) DefaultCWD() string           { return "/workspace" }
+func (modelTestAPI) ListEnvironments() []env.Info { return nil }
 
 func newModelForTest(t *testing.T) *Model {
 	return newModelWithAPIForTest(t, modelTestAPI{})

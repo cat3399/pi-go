@@ -37,6 +37,7 @@ func builtinSlashCommands() []slashCommand {
 		{name: "clone", description: "Clone the session at its current position", source: "builtin"},
 		{name: "model", description: "Open the model selector", argumentHint: "[provider/model or search]", source: "builtin"},
 		{name: "thinking", description: "Choose the reasoning level", argumentHint: "[level]", source: "builtin"},
+		{name: "env", description: "List or switch execution environments", argumentHint: "[env-id] [cwd]", source: "builtin"},
 		{name: "settings", description: "Configure runtime and display settings", source: "builtin"},
 		{name: "export", description: "Export this session as HTML or JSONL", argumentHint: "[path]", source: "builtin"},
 		{name: "import", description: "Replace this session from a JSONL file", argumentHint: "<path.jsonl>", source: "builtin"},

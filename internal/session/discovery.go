@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
@@ -27,6 +29,7 @@ type SessionInfo struct {
 	Path                   string
 	ID                     string
 	Cwd                    string
+	EnvironmentID          string
 	Name                   string
 	HasName                bool
 	ParentSessionPath      string
@@ -77,6 +80,9 @@ func FindMostRecentSession(sessionDir, cwd string) (string, error) {
 			continue
 		}
 		if resolvedCwd != "" {
+			if env.NormalizeID(header.EnvironmentID) != env.LocalID {
+				continue
+			}
 			headerCwd, resolveErr := resolveWorkingDir(header.Cwd)
 			if resolveErr != nil || headerCwd != resolvedCwd {
 				continue
@@ -99,6 +105,7 @@ type discoveryHeader struct {
 	ID            string `json:"id"`
 	Timestamp     string `json:"timestamp"`
 	Cwd           string `json:"cwd"`
+	EnvironmentID string `json:"environmentId,omitempty"`
 	ParentSession string `json:"parentSession"`
 }
 
@@ -130,7 +137,7 @@ func discoverSessionHeader(path string) (discoveryHeader, bool) {
 					return discoveryHeader{}, false
 				}
 				parent, _ := decoded.ParentSession()
-				return discoveryHeader{Type: "session", ID: decoded.ID(), Timestamp: decoded.Timestamp().Format(time.RFC3339Nano), Cwd: decoded.WorkingDir(), ParentSession: parent}, true
+				return discoveryHeader{Type: "session", ID: decoded.ID(), Timestamp: decoded.Timestamp().Format(time.RFC3339Nano), Cwd: decoded.WorkingDir(), EnvironmentID: decoded.EnvironmentID(), ParentSession: parent}, true
 			}
 		}
 		if readErr != nil {
@@ -193,6 +200,53 @@ func SessionDirForAgentDir(cwd, agentDir string) (string, error) {
 		return "", fmt.Errorf("%w: resolve agent directory: %v", ErrInvalidSession, err)
 	}
 	return defaultSessionDirPath(resolvedCwd, filepath.Clean(resolvedAgentDir)), nil
+}
+
+// SessionDirForEnvAgentDir computes the environment- and cwd-scoped session
+// directory under one explicit agentDir without touching Core host paths for
+// non-local environments.
+func SessionDirForEnvAgentDir(envID string, style env.PathStyle, cwd, agentDir string) (string, error) {
+	normalized, _, err := normalizeHeaderEnvID(envID)
+	if err != nil {
+		return "", err
+	}
+	if normalized == env.LocalID {
+		return SessionDirForAgentDir(cwd, agentDir)
+	}
+	resolvedCwd, err := resolveWorkingDirForEnv(normalized, style, cwd)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(agentDir) == "" {
+		return "", fmt.Errorf("%w: agent directory must be non-empty", ErrInvalidSession)
+	}
+	resolvedAgentDir, err := filepath.Abs(agentDir)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve agent directory: %v", ErrInvalidSession, err)
+	}
+	return defaultSessionDirPathForEnv(normalized, style, resolvedCwd, filepath.Clean(resolvedAgentDir)), nil
+}
+
+// ListSessionsInEnvAgentDir discovers one environment+cwd's sessions below an
+// explicit agentDir.
+func ListSessionsInEnvAgentDir(envID string, style env.PathStyle, cwd, agentDir string, progress SessionListProgress) ([]SessionInfo, error) {
+	dir, err := SessionDirForEnvAgentDir(envID, style, cwd, agentDir)
+	if err != nil {
+		return nil, err
+	}
+	values := listSessionsFromDir(dir, progress, 0, 0)
+	sortSessionInfos(values)
+	return values, nil
+}
+
+// FindMostRecentSessionInEnvAgentDir is the environment-scoped counterpart to
+// FindMostRecentSessionInAgentDir. It never creates directories.
+func FindMostRecentSessionInEnvAgentDir(envID string, style env.PathStyle, cwd, agentDir string) (string, error) {
+	dir, err := SessionDirForEnvAgentDir(envID, style, cwd, agentDir)
+	if err != nil {
+		return "", err
+	}
+	return FindMostRecentSession(dir, "")
 }
 
 // ListSessionsInAgentDir discovers one cwd's sessions below an explicit
@@ -404,6 +458,7 @@ func buildSessionInfoProjection(path string, collectAllMessages bool) (SessionIn
 			headerFound = true
 			result.ID = decoded.ID()
 			result.Cwd = decoded.WorkingDir()
+			result.EnvironmentID = decoded.EnvironmentID()
 			result.ParentSessionPath, result.HasParentSession = decoded.ParentSession()
 			result.Created = decoded.Timestamp()
 			continue
@@ -469,6 +524,9 @@ func sessionInfoMessage(entry map[string]json.RawMessage, includeText bool) (tex
 func filterSessionInfosByCwd(values []SessionInfo, cwd string) []SessionInfo {
 	result := make([]SessionInfo, 0, len(values))
 	for _, value := range values {
+		if env.NormalizeID(value.EnvironmentID) != env.LocalID {
+			continue
+		}
 		resolved, err := resolveWorkingDir(value.Cwd)
 		if err == nil && resolved == cwd {
 			result = append(result, value)

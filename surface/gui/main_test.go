@@ -102,3 +102,17 @@ func TestHeadlessRPCUsesStdio(t *testing.T) {
 		t.Fatalf("exit %d, response %s (%v), stderr %s", code, out, err, stderr)
 	}
 }
+
+func TestDesktopProductionConfigOmitsLoopbackAttachSession(t *testing.T) {
+	cfg := desktopProductionConfig(launchOptions{
+		cwd:      "/tmp/project",
+		agentDir: "/tmp/agent",
+		docsDir:  "/tmp/docs",
+	})
+	if cfg.AttachSession != nil {
+		t.Fatal("desktop ProductionConfig must not set loopback AttachSession; native sessions use the in-process pi-go control tool")
+	}
+	if cfg.WorkingDir != "/tmp/project" || cfg.AgentDir != "/tmp/agent" || cfg.DocsDir != "/tmp/docs" {
+		t.Fatalf("unexpected desktop ProductionConfig: %+v", cfg)
+	}
+}

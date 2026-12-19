@@ -1,14 +1,18 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 var (
@@ -86,19 +90,143 @@ type UploadResult struct {
 // ResolveFile resolves an operator-selected file using the host's filesystem
 // permissions. Conversation text is not an authority for file access. The last
 // parameter remains accepted for existing API callers.
-func (s *Service) ResolveFile(ctx context.Context, target, _ string) (FileResource, error) {
-	if err := normalizeContext(ctx).Err(); err != nil {
+func (s *Service) ResolveFile(ctx context.Context, target, ref string) (FileResource, error) {
+	return s.ResolveFileInEnv(ctx, env.LocalID, target, ref)
+}
+
+func (s *Service) ResolveFileInEnv(ctx context.Context, envID, target, _ string) (FileResource, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
 		return FileResource{}, err
 	}
-	target = strings.TrimSpace(target)
-	if target == "" || !filepath.IsAbs(target) {
-		return FileResource{}, ErrResourceAccessDenied
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return FileResource{}, err
+		}
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Clean(target))
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		target = strings.TrimSpace(target)
+		if target == "" || !filepath.IsAbs(target) {
+			return FileResource{}, ErrResourceAccessDenied
+		}
+		resolved, err := filepath.EvalSymlinks(filepath.Clean(target))
+		if err != nil {
+			return FileResource{}, err
+		}
+		return statFileResource(resolved)
+	}
+	if s == nil || s.envs == nil {
+		return FileResource{}, errors.New("environment manager is unavailable")
+	}
+	driver, err := s.envs.Acquire(ctx, normID)
 	if err != nil {
 		return FileResource{}, err
 	}
-	return statFileResource(resolved)
+	fio := driver.FileIO()
+	if fio == nil {
+		return FileResource{}, env.ErrUnsupported
+	}
+	style := driver.PathStyle()
+	target = strings.TrimSpace(target)
+	if target == "" || !env.IsAbsPath(style, target) {
+		return FileResource{}, ErrResourceAccessDenied
+	}
+	cleaned := env.CleanPath(style, target)
+	resolved, err := fio.Realpath(ctx, cleaned)
+	if errors.Is(err, env.ErrUnsupported) {
+		resolved = cleaned
+	} else if err != nil {
+		return FileResource{}, err
+	}
+	resolved = env.CleanPath(style, resolved)
+	info, err := fio.Stat(ctx, resolved)
+	if err != nil {
+		return FileResource{}, err
+	}
+	return fileResourceFromEnv(style, resolved, info), nil
+}
+
+// OpenFileInEnv opens a regular file on envID for reading without exposing host
+// os.Open to callers. For non-local environments it streams via Driver.FileIO().
+func (s *Service) OpenFileInEnv(ctx context.Context, envID, target string) (io.ReadCloser, FileResource, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, FileResource{}, err
+	}
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return nil, FileResource{}, err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		res, err := s.ResolveFileInEnv(ctx, env.LocalID, target, "")
+		if err != nil {
+			return nil, FileResource{}, err
+		}
+		if !res.IsFile {
+			return nil, FileResource{}, ErrNotFile
+		}
+		file, err := os.Open(res.Path)
+		if err != nil {
+			return nil, FileResource{}, err
+		}
+		return file, res, nil
+	}
+	if s == nil || s.envs == nil {
+		return nil, FileResource{}, errors.New("environment manager is unavailable")
+	}
+	driver, err := s.envs.Acquire(ctx, normID)
+	if err != nil {
+		return nil, FileResource{}, err
+	}
+	fio := driver.FileIO()
+	if fio == nil {
+		return nil, FileResource{}, env.ErrUnsupported
+	}
+	style := driver.PathStyle()
+	target = strings.TrimSpace(target)
+	if target == "" || !env.IsAbsPath(style, target) {
+		return nil, FileResource{}, ErrResourceAccessDenied
+	}
+	cleaned := env.CleanPath(style, target)
+	resolved, err := fio.Realpath(ctx, cleaned)
+	if errors.Is(err, env.ErrUnsupported) {
+		resolved = cleaned
+	} else if err != nil {
+		return nil, FileResource{}, err
+	}
+	resolved = env.CleanPath(style, resolved)
+	rc, info, err := fio.OpenRead(ctx, resolved)
+	if err != nil {
+		if errors.Is(err, env.ErrNotRegularFile) {
+			return nil, FileResource{}, ErrNotFile
+		}
+		return nil, FileResource{}, err
+	}
+	if info.IsDir || (!info.IsRegular && info.Mode != 0) {
+		_ = rc.Close()
+		return nil, FileResource{}, ErrNotFile
+	}
+	res := fileResourceFromEnv(style, resolved, info)
+	res.IsFile = true
+	return rc, res, nil
+}
+
+func fileResourceFromEnv(style env.PathStyle, resolved string, info env.FileInfo) FileResource {
+	name := info.Name
+	if name == "" {
+		name = env.BasePath(style, resolved)
+	}
+	return FileResource{
+		Path:     resolved,
+		Name:     name,
+		Size:     info.Size,
+		Modified: info.ModTime,
+		IsFile:   info.IsRegular,
+		IsDir:    info.IsDir,
+	}
 }
 
 // Directory browsing and mutations retain their workspace-root scope.
@@ -125,28 +253,89 @@ func statFileResource(resolved string) (FileResource, error) {
 }
 
 func (s *Service) ListFiles(ctx context.Context, target string) (FileList, error) {
-	resource, err := s.workspaceResource(ctx, target)
+	return s.ListFilesInEnv(ctx, env.LocalID, target)
+}
+
+func (s *Service) ListFilesInEnv(ctx context.Context, envID, target string) (FileList, error) {
+	ctx = normalizeContext(ctx)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return FileList{}, err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		resource, err := s.workspaceResource(ctx, target)
+		if err != nil {
+			return FileList{}, err
+		}
+		if !resource.IsDir {
+			return FileList{}, ErrPathNotDirectory
+		}
+		dirEntries, err := os.ReadDir(resource.Path)
+		if err != nil {
+			return FileList{}, err
+		}
+		entries := make([]FileEntry, 0, len(dirEntries))
+		for _, entry := range dirEntries {
+			if ignoredFileName(entry.Name()) {
+				continue
+			}
+			isDirectory, include := resolveDirectoryEntry(filepath.Join(resource.Path, entry.Name()), entry)
+			if !include {
+				continue
+			}
+			entries = append(entries, FileEntry{Name: entry.Name(), IsDir: isDirectory, Size: 0, Modified: ""})
+		}
+		sortFileEntries(entries)
+		return FileList{Path: resource.Path, Entries: entries}, nil
+	}
+
+	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, target, true)
 	if err != nil {
 		return FileList{}, err
 	}
-	if !resource.IsDir {
+	fio := driver.FileIO()
+	style := driver.PathStyle()
+	info, err := fio.Stat(ctx, resolved)
+	if err != nil {
+		return FileList{}, err
+	}
+	if !info.IsDir {
 		return FileList{}, ErrPathNotDirectory
 	}
-	dirEntries, err := os.ReadDir(resource.Path)
+	// Single bulk ReadDir call: zero N+1 remote Stat calls.
+	dirEntries, err := fio.ReadDir(ctx, resolved)
 	if err != nil {
 		return FileList{}, err
 	}
 	entries := make([]FileEntry, 0, len(dirEntries))
 	for _, entry := range dirEntries {
-		if ignoredFileName(entry.Name()) {
+		if entry.Name == "" || entry.Name == "." || entry.Name == ".." || ignoredFileName(entry.Name) {
 			continue
 		}
-		isDirectory, include := resolveDirectoryEntry(filepath.Join(resource.Path, entry.Name()), entry)
+		isDir := entry.IsDir
+		include := entry.IsDir || entry.IsRegular
+		if !include && entry.IsSymlink {
+			if targetInfo, statErr := fio.Stat(ctx, env.JoinPath(style, resolved, entry.Name)); statErr == nil {
+				isDir = targetInfo.IsDir
+				include = targetInfo.IsDir || targetInfo.IsRegular
+			}
+		}
 		if !include {
 			continue
 		}
-		entries = append(entries, FileEntry{Name: entry.Name(), IsDir: isDirectory, Size: 0, Modified: ""})
+		modified := ""
+		if !entry.ModTime.IsZero() {
+			modified = entry.ModTime.UTC().Format(time.RFC3339)
+		}
+		entries = append(entries, FileEntry{Name: entry.Name, IsDir: isDir, Size: entry.Size, Modified: modified})
 	}
+	sortFileEntries(entries)
+	return FileList{Path: resolved, Entries: entries}, nil
+}
+
+func sortFileEntries(entries []FileEntry) {
 	sort.SliceStable(entries, func(left, right int) bool {
 		if entries[left].IsDir != entries[right].IsDir {
 			return entries[left].IsDir
@@ -157,7 +346,6 @@ func (s *Service) ListFiles(ctx context.Context, target string) (FileList, error
 		}
 		return leftName < rightName
 	})
-	return FileList{Path: resource.Path, Entries: entries}, nil
 }
 
 // DeleteFile removes one file-system entry from an authorized resource root.
@@ -165,52 +353,141 @@ func (s *Service) ListFiles(ctx context.Context, target string) (FileList, error
 // this API. Resolving the parent separately ensures that deleting a symbolic
 // link removes the link itself rather than its target.
 func (s *Service) DeleteFile(ctx context.Context, target string) error {
+	return s.DeleteFileInEnv(ctx, env.LocalID, target)
+}
+
+func (s *Service) DeleteFileInEnv(ctx context.Context, envID, target string) error {
+	ctx = normalizeContext(ctx)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		target = strings.TrimSpace(target)
+		if target == "" || !filepath.IsAbs(target) {
+			return ErrResourceAccessDenied
+		}
+		target = filepath.Clean(target)
+		parent := filepath.Dir(target)
+		if parent == target {
+			return ErrResourceAccessDenied
+		}
+		name := filepath.Base(target)
+		if err := validateUploadFileNames([]string{name}); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		s.resourceMu.Lock()
+		defer s.resourceMu.Unlock()
+		resolvedParent, err := s.authorizeResourcePath(parent, true)
+		if err != nil {
+			return err
+		}
+		parentInfo, err := os.Stat(resolvedParent)
+		if err != nil {
+			return err
+		}
+		if !parentInfo.IsDir() {
+			return ErrPathNotDirectory
+		}
+		destination := filepath.Join(resolvedParent, name)
+		roots, err := s.resourceRoots()
+		if err != nil {
+			return err
+		}
+		for _, root := range roots {
+			if sameResourcePath(root, target) || sameResourcePath(root, destination) {
+				return ErrProtectedResourceRoot
+			}
+		}
+		info, err := os.Lstat(destination)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			entries, readErr := os.ReadDir(destination)
+			if readErr != nil {
+				return readErr
+			}
+			if len(entries) != 0 {
+				return ErrDirectoryNotEmpty
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return os.Remove(destination)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s == nil || s.envs == nil {
+		return errors.New("environment manager is unavailable")
+	}
+	driver, err := s.envs.Acquire(ctx, normID)
+	if err != nil {
+		return err
+	}
+	fio := driver.FileIO()
+	if fio == nil {
+		return env.ErrUnsupported
+	}
+	style := driver.PathStyle()
 	target = strings.TrimSpace(target)
-	if target == "" || !filepath.IsAbs(target) {
+	if target == "" || !env.IsAbsPath(style, target) {
 		return ErrResourceAccessDenied
 	}
-	target = filepath.Clean(target)
-	parent := filepath.Dir(target)
+	target = env.CleanPath(style, target)
+	parent := env.DirPath(style, target)
 	if parent == target {
 		return ErrResourceAccessDenied
 	}
-	name := filepath.Base(target)
+	name := env.BasePath(style, target)
 	if err := validateUploadFileNames([]string{name}); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	resolvedParent, err := s.authorizeResourcePath(parent, true)
+	_, resolvedParent, err := s.authorizeResourcePathInEnv(ctx, normID, parent, true)
 	if err != nil {
 		return err
 	}
-	parentInfo, err := os.Stat(resolvedParent)
+	parentInfo, err := fio.Stat(ctx, resolvedParent)
 	if err != nil {
 		return err
 	}
-	if !parentInfo.IsDir() {
+	if !parentInfo.IsDir {
 		return ErrPathNotDirectory
 	}
-	destination := filepath.Join(resolvedParent, name)
-	roots, err := s.resourceRoots()
+	destination := env.JoinPath(style, resolvedParent, name)
+	roots, err := s.resourceRootsInEnv(normID, style)
 	if err != nil {
 		return err
 	}
+	targetKey := env.PathKey(style, target)
+	destKey := env.PathKey(style, destination)
 	for _, root := range roots {
-		if sameResourcePath(root, target) || sameResourcePath(root, destination) {
+		rootKey := env.PathKey(style, root)
+		if rootKey == targetKey || rootKey == destKey {
 			return ErrProtectedResourceRoot
 		}
 	}
-	info, err := os.Lstat(destination)
+	info, err := fio.Lstat(ctx, destination)
+	if errors.Is(err, env.ErrUnsupported) {
+		info, err = fio.Stat(ctx, destination)
+	}
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		entries, readErr := os.ReadDir(destination)
+	if info.IsDir && !info.IsSymlink {
+		entries, readErr := fio.ReadDir(ctx, destination)
 		if readErr != nil {
 			return readErr
 		}
@@ -221,7 +498,7 @@ func (s *Service) DeleteFile(ctx context.Context, target string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Remove(destination)
+	return fio.Remove(ctx, destination)
 }
 
 func sameResourcePath(left, right string) bool {
@@ -256,20 +533,59 @@ func resolveDirectoryEntry(path string, entry os.DirEntry) (bool, bool) {
 }
 
 func (s *Service) InspectUploadTargets(ctx context.Context, directory string, fileNames []string) (UploadTargetInspection, error) {
-	resource, err := s.workspaceResource(ctx, directory)
+	return s.InspectUploadTargetsInEnv(ctx, env.LocalID, directory, fileNames)
+}
+
+func (s *Service) InspectUploadTargetsInEnv(ctx context.Context, envID, directory string, fileNames []string) (UploadTargetInspection, error) {
+	ctx = normalizeContext(ctx)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return UploadTargetInspection{}, err
+		}
+	}
+	normID := env.NormalizeID(envID)
+	if normID == env.LocalID {
+		resource, err := s.workspaceResource(ctx, directory)
+		if err != nil {
+			return UploadTargetInspection{}, err
+		}
+		if !resource.IsDir {
+			return UploadTargetInspection{}, ErrPathNotDirectory
+		}
+		if err := validateUploadFileNames(fileNames); err != nil {
+			return UploadTargetInspection{}, err
+		}
+		return inspectUploadTargets(resource.Path, fileNames)
+	}
+	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, directory, true)
 	if err != nil {
 		return UploadTargetInspection{}, err
 	}
-	if !resource.IsDir {
+	fio := driver.FileIO()
+	info, err := fio.Stat(ctx, resolved)
+	if err != nil {
+		return UploadTargetInspection{}, err
+	}
+	if !info.IsDir {
 		return UploadTargetInspection{}, ErrPathNotDirectory
 	}
 	if err := validateUploadFileNames(fileNames); err != nil {
 		return UploadTargetInspection{}, err
 	}
-	return inspectUploadTargets(resource.Path, fileNames)
+	return inspectUploadTargetsRemote(ctx, fio, driver.PathStyle(), resolved, fileNames)
 }
 
 func (s *Service) SaveUploads(ctx context.Context, directory string, files []UploadFile, strategy UploadConflictStrategy) (UploadResult, error) {
+	return s.SaveUploadsInEnv(ctx, env.LocalID, directory, files, strategy)
+}
+
+func (s *Service) SaveUploadsInEnv(ctx context.Context, envID, directory string, files []UploadFile, strategy UploadConflictStrategy) (UploadResult, error) {
+	ctx = normalizeContext(ctx)
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return UploadResult{}, err
+		}
+	}
 	if strategy != UploadConflictError && strategy != UploadConflictOverwrite && strategy != UploadConflictSkip {
 		return UploadResult{}, errors.New("invalid conflict strategy")
 	}
@@ -281,16 +597,75 @@ func (s *Service) SaveUploads(ctx context.Context, directory string, files []Upl
 		return UploadResult{}, err
 	}
 
+	normID := env.NormalizeID(envID)
 	s.resourceMu.Lock()
 	defer s.resourceMu.Unlock()
-	resource, err := s.workspaceResource(ctx, directory)
+	if normID == env.LocalID {
+		resource, err := s.workspaceResource(ctx, directory)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		if !resource.IsDir {
+			return UploadResult{}, ErrPathNotDirectory
+		}
+		inspection, err := inspectUploadTargets(resource.Path, fileNames)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		result := UploadResult{
+			Uploaded: []string{}, Skipped: []string{}, Errors: []UploadFileError{}, Inspection: inspection,
+		}
+		if strategy == UploadConflictError && len(inspection.Conflicts) != 0 {
+			return result, ErrUploadConflict
+		}
+		conflicts := stringSet(inspection.Conflicts)
+		nonReplaceable := stringSet(inspection.NonReplaceable)
+		for _, file := range files {
+			destination := filepath.Join(resource.Path, file.Name)
+			if _, exists := conflicts[file.Name]; exists && strategy == UploadConflictSkip {
+				result.Skipped = append(result.Skipped, file.Name)
+				continue
+			}
+			if _, exists := conflicts[file.Name]; exists {
+				if _, blocked := nonReplaceable[file.Name]; blocked {
+					result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: "Cannot replace a directory or symbolic link"})
+					continue
+				}
+				if err := os.Remove(destination); err != nil {
+					result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: err.Error()})
+					continue
+				}
+			}
+			handle, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+			if err == nil {
+				_, err = handle.Write(file.Data)
+				if closeErr := handle.Close(); err == nil {
+					err = closeErr
+				}
+			}
+			if err != nil {
+				result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: err.Error()})
+				continue
+			}
+			result.Uploaded = append(result.Uploaded, file.Name)
+		}
+		return result, nil
+	}
+
+	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, directory, true)
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if !resource.IsDir {
+	fio := driver.FileIO()
+	style := driver.PathStyle()
+	info, err := fio.Stat(ctx, resolved)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if !info.IsDir {
 		return UploadResult{}, ErrPathNotDirectory
 	}
-	inspection, err := inspectUploadTargets(resource.Path, fileNames)
+	inspection, err := inspectUploadTargetsRemote(ctx, fio, style, resolved, fileNames)
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -303,7 +678,7 @@ func (s *Service) SaveUploads(ctx context.Context, directory string, files []Upl
 	conflicts := stringSet(inspection.Conflicts)
 	nonReplaceable := stringSet(inspection.NonReplaceable)
 	for _, file := range files {
-		destination := filepath.Join(resource.Path, file.Name)
+		destination := env.JoinPath(style, resolved, file.Name)
 		if _, exists := conflicts[file.Name]; exists && strategy == UploadConflictSkip {
 			result.Skipped = append(result.Skipped, file.Name)
 			continue
@@ -313,23 +688,43 @@ func (s *Service) SaveUploads(ctx context.Context, directory string, files []Upl
 				result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: "Cannot replace a directory or symbolic link"})
 				continue
 			}
-			if err := os.Remove(destination); err != nil {
-				result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: err.Error()})
-				continue
-			}
 		}
-		handle, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
-		if err == nil {
-			_, err = handle.Write(file.Data)
-			if closeErr := handle.Close(); err == nil {
-				err = closeErr
-			}
-		}
-		if err != nil {
+		if err := fio.WriteAtomic(ctx, destination, bytes.NewReader(file.Data), 0o644); err != nil {
 			result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: err.Error()})
 			continue
 		}
 		result.Uploaded = append(result.Uploaded, file.Name)
+	}
+	return result, nil
+}
+
+func inspectUploadTargetsRemote(ctx context.Context, fio env.FileIO, style env.PathStyle, directory string, fileNames []string) (UploadTargetInspection, error) {
+	result := UploadTargetInspection{Conflicts: []string{}, NonReplaceable: []string{}}
+	entries, err := fio.ReadDir(ctx, directory)
+	if err != nil {
+		return UploadTargetInspection{}, err
+	}
+	byName := make(map[string]env.DirEntry, len(entries))
+	for _, entry := range entries {
+		key := entry.Name
+		if style == env.PathStyleWindows {
+			key = strings.ToLower(key)
+		}
+		byName[key] = entry
+	}
+	for _, name := range fileNames {
+		lookup := name
+		if style == env.PathStyleWindows {
+			lookup = strings.ToLower(lookup)
+		}
+		entry, exists := byName[lookup]
+		if !exists {
+			continue
+		}
+		result.Conflicts = append(result.Conflicts, name)
+		if !entry.IsRegular || entry.IsSymlink {
+			result.NonReplaceable = append(result.NonReplaceable, name)
+		}
 	}
 	return result, nil
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	protocolv1 "github.com/cat3399/pi-go/internal/protocol/v1"
 	"github.com/cat3399/pi-go/internal/session"
 	"github.com/cat3399/pi-go/internal/surfacewire"
@@ -35,6 +36,7 @@ func registerAPIRoutes(mux *http.ServeMux, api application.API) {
 	mux.HandleFunc("GET /api/v1/sessions", handleSessions(api))
 	backendRoutes(mux, api)
 	translationRoutes(mux, api)
+	environmentRoutes(mux, api)
 	mux.HandleFunc("POST /api/v1/sessions", handleCreateSession(api))
 	mux.HandleFunc("GET /api/v1/sessions/running", handleRunningSessions(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", handleSessionView(api))
@@ -43,6 +45,7 @@ func registerAPIRoutes(mux *http.ServeMux, api application.API) {
 	mux.HandleFunc("DELETE /api/v1/sessions/{id}", handleSessionDelete(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/export", handleSessionExport(api))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/auto-name", handleSessionAutoName(api))
+	mux.HandleFunc("POST /api/v1/sessions/{id}/fork-to", handleSessionForkTo(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/context", handleSessionContext(api))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/state", handleSessionState(api))
 	mux.HandleFunc("POST /api/v1/sessions/{id}/commands", handleSessionCommand(api))
@@ -81,13 +84,16 @@ func registerAPIRoutes(mux *http.ServeMux, api application.API) {
 	mux.HandleFunc("POST /api/v1/skills/update", handleSkillUpdate(api))
 	mux.HandleFunc("GET /api/v1/system/home", handleHome)
 	mux.HandleFunc("GET /api/v1/system/cwd/browse", handleDirectoryBrowse(api))
-	mux.HandleFunc("POST /api/v1/system/cwd/validate", handleCWDValidation)
+	mux.HandleFunc("POST /api/v1/system/cwd/validate", handleCWDValidation(api))
 	mux.HandleFunc("POST /api/v1/system/default-cwd", handleDefaultCWD)
 	mux.HandleFunc("GET /api/v1/system/project-trust", handleProjectTrust(api))
 	mux.HandleFunc("POST /api/v1/system/project-trust", handleTrustProject(api))
 	mux.HandleFunc("GET /api/v1/worktrees", handleWorktreeList(api))
 	mux.HandleFunc("POST /api/v1/worktrees", handleWorktreeAdd(api))
 	mux.HandleFunc("DELETE /api/v1/worktrees", handleWorktreeRemove(api))
+	mux.HandleFunc("GET /api/v1/files", handleFileGet(api))
+	mux.HandleFunc("POST /api/v1/files", handleFileUpload(api))
+	mux.HandleFunc("DELETE /api/v1/files", handleFileDelete(api))
 	mux.HandleFunc("GET /api/v1/files/{path...}", handleFileGet(api))
 	mux.HandleFunc("POST /api/v1/files/{path...}", handleFileUpload(api))
 	mux.HandleFunc("DELETE /api/v1/files/{path...}", handleFileDelete(api))
@@ -151,10 +157,70 @@ func handleCreateSession(api application.API) http.HandlerFunc {
 				writeAPIError(writer, http.StatusBadRequest, err)
 				return
 			}
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
 			writeAPIError(writer, http.StatusInternalServerError, err)
 			return
 		}
 		writeJSON(writer, http.StatusCreated, result)
+	}
+}
+
+func handleSessionForkTo(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var input struct {
+			LeafID        string `json:"leafId"`
+			EnvironmentID string `json:"environmentId"`
+			CWD           string `json:"cwd"`
+		}
+		if err := json.Unmarshal(body, &input); err != nil {
+			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+			return
+		}
+		envID, err := resolveEnvID(input.EnvironmentID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		targetCWD := strings.TrimSpace(input.CWD)
+		if targetCWD == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
+		}
+		if envID == env.LocalID {
+			resolved, normErr := normalizeUserCWD(targetCWD)
+			if normErr != nil {
+				writeAPIError(writer, http.StatusBadRequest, normErr)
+				return
+			}
+			targetCWD = resolved
+		}
+		state, err := api.ForkSessionTo(
+			request.Context(),
+			strings.TrimSpace(request.PathValue("id")),
+			strings.TrimSpace(input.LeafID),
+			envID,
+			targetCWD,
+		)
+		if err != nil {
+			writeApplicationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusCreated, map[string]any{
+			"sessionId":     state.SessionID,
+			"environmentId": env.NormalizeID(state.EnvironmentID),
+			"cwd":           state.CWD,
+			"revision":      api.CurrentRevision(),
+			"model":         surfacewire.StateModel(state),
+			"thinkingLevel": state.ThinkingLevel,
+			"state":         protocolv1.EncodeState(state),
+		})
 	}
 }
 
@@ -424,7 +490,12 @@ func handleHome(writer http.ResponseWriter, _ *http.Request) {
 
 func handleDirectoryBrowse(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		result, err := surfacewire.BrowseDirectories(request.Context(), api, request.URL.Query().Get("path"))
+		envID, err := resolveEnvID(queryEnvID(request))
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		result, err := surfacewire.BrowseDirectoriesInEnv(request.Context(), api, envID, request.URL.Query().Get("path"))
 		if err != nil {
 			switch {
 			case errors.Is(err, application.ErrDirectoryNotFound):
@@ -444,25 +515,60 @@ func normalizeUserCWD(value string) (string, error) {
 	return surfacewire.NormalizeUserCWD(value)
 }
 
-func handleCWDValidation(writer http.ResponseWriter, request *http.Request) {
-	body, err := readRequestBody(writer, request)
-	if err != nil {
-		writeRequestBodyError(writer, err)
-		return
+func handleCWDValidation(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var input struct {
+			CWD           string `json:"cwd"`
+			Path          string `json:"path"`
+			EnvironmentID string `json:"environmentId"`
+		}
+		if json.Unmarshal(body, &input) != nil {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd must be a string"))
+			return
+		}
+		target := strings.TrimSpace(input.CWD)
+		if target == "" {
+			target = strings.TrimSpace(input.Path)
+		}
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		if envID == env.LocalID {
+			cwd, err := normalizeUserCWD(target)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
+				return
+			}
+			writeJSON(writer, http.StatusOK, map[string]any{"cwd": cwd, "path": cwd, "environmentId": env.LocalID})
+			return
+		}
+		if target == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
+		}
+		browsed, err := api.BrowseDirectoriesInEnv(request.Context(), envID, target)
+		if err != nil {
+			switch {
+			case errors.Is(err, application.ErrDirectoryNotFound), errors.Is(err, application.ErrPathNotDirectory), errors.Is(err, os.ErrNotExist):
+				writeAPIError(writer, http.StatusBadRequest, err)
+			default:
+				writeEnvironmentError(writer, err)
+			}
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"cwd": browsed.Path, "path": browsed.Path, "environmentId": envID})
 	}
-	var input struct {
-		CWD string `json:"cwd"`
-	}
-	if json.Unmarshal(body, &input) != nil {
-		writeAPIError(writer, http.StatusBadRequest, errors.New("cwd must be a string"))
-		return
-	}
-	cwd, err := normalizeUserCWD(input.CWD)
-	if err != nil {
-		writeAPIError(writer, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(writer, http.StatusOK, map[string]any{"cwd": cwd})
 }
 
 func handleDefaultCWD(writer http.ResponseWriter, request *http.Request) {
@@ -490,6 +596,9 @@ func writeApplicationError(writer http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, session.ErrInvalidReadQuery) || errors.Is(err, surfacewire.ErrInvalidRequest) {
 		writeAPIError(writer, http.StatusBadRequest, err)
+		return
+	}
+	if writeEnvironmentErrorIfMatched(writer, err) {
 		return
 	}
 	if errors.Is(err, session.ErrReadCursorUnavailable) || errors.Is(err, application.ErrSessionChanged) || errors.Is(err, session.ErrReadSourceChanged) {

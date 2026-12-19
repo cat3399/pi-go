@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agent"
 	coreapp "github.com/cat3399/pi-go/internal/app"
 	coreapplication "github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/surfacewire"
 	"github.com/cat3399/pi-go/internal/translation"
 	"github.com/cat3399/pi-go/surface/cli"
@@ -58,6 +60,35 @@ type UploadResponse struct {
 	NonReplaceable []string                          `json:"nonReplaceable,omitempty"`
 }
 
+type WorkerPairingResult struct {
+	Token       string   `json:"token"`
+	Environment env.Info `json:"environment"`
+}
+
+type FileIndexView struct {
+	Files     []string                         `json:"files,omitempty"`
+	Truncated bool                             `json:"truncated,omitempty"`
+	Matches   []coreapplication.FileIndexEntry `json:"matches,omitempty"`
+	HasQuery  bool                             `json:"hasQuery,omitempty"`
+}
+
+type WorktreeListView struct {
+	ProjectRoot string                         `json:"projectRoot"`
+	IsGit       bool                           `json:"isGit"`
+	IsTopLevel  bool                           `json:"isTopLevel"`
+	Worktrees   []coreapplication.WorktreeInfo `json:"worktrees"`
+}
+
+type WorktreeCreatedView struct {
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+}
+
+type ProjectTrustView struct {
+	RequiresTrust bool `json:"requiresTrust"`
+	Trusted       bool `json:"trusted"`
+}
+
 type encodedUploadFile struct {
 	Name string `json:"name"`
 	Data string `json:"data"`
@@ -68,13 +99,13 @@ type GUIBridge struct {
 	defaultRemote string
 	version       string
 
-	mu         sync.RWMutex
-	ctx        context.Context
-	wailsApp   *wails.App
-	local      *coreapplication.Service
-	localError error
-	nextStream uint64
-	streams    map[uint64]*guiEventStream
+	mu                   sync.RWMutex
+	ctx                  context.Context
+	wailsApp             *wails.App
+	local                *coreapplication.Service
+	localError           error
+	nextStream           uint64
+	streams              map[uint64]*guiEventStream
 	downloadMu           sync.Mutex
 	downloads            map[string]*pendingDownload
 	translationMu        sync.Mutex
@@ -199,6 +230,88 @@ func (b *GUIBridge) CreateSession(input surfacewire.CreateSessionRequest) (surfa
 	return surfacewire.CreateSession(b.context(), api, input)
 }
 
+func (b *GUIBridge) ForkSessionTo(sourceID, leafID, envID, cwd string) (surfacewire.CreateSessionResult, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return surfacewire.CreateSessionResult{}, err
+	}
+	targetCWD := strings.TrimSpace(cwd)
+	if env.NormalizeID(envID) == env.LocalID && targetCWD != "" {
+		resolved, normErr := surfacewire.NormalizeUserCWD(targetCWD)
+		if normErr != nil {
+			return surfacewire.CreateSessionResult{}, normErr
+		}
+		targetCWD = resolved
+	}
+	state, err := api.ForkSessionTo(b.context(), sourceID, leafID, envID, targetCWD)
+	if err != nil {
+		return surfacewire.CreateSessionResult{}, err
+	}
+	return surfacewire.CreateSessionResult{
+		SessionID:     state.SessionID,
+		EnvironmentID: env.NormalizeID(state.EnvironmentID),
+		Revision:      api.CurrentRevision(),
+		Model:         surfacewire.StateModel(state),
+		ThinkingLevel: state.ThinkingLevel,
+	}, nil
+}
+
+func (b *GUIBridge) ListEnvironments() ([]env.Info, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	envs := api.ListEnvironments()
+	if envs == nil {
+		return []env.Info{}, nil
+	}
+	return envs, nil
+}
+
+func (b *GUIBridge) SaveEnvironment(cfg env.Config) (env.Info, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return env.Info{}, err
+	}
+	return api.SaveEnvironment(b.context(), cfg)
+}
+
+func (b *GUIBridge) DeleteEnvironment(id string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	return api.DeleteEnvironment(b.context(), id)
+}
+
+func (b *GUIBridge) TestEnvironment(id string) (env.Info, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return env.Info{}, err
+	}
+	return api.TestEnvironment(b.context(), id)
+}
+
+func (b *GUIBridge) TestEnvironmentConfig(cfg env.Config) (env.Info, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return env.Info{}, err
+	}
+	return api.TestEnvironmentConfig(b.context(), cfg)
+}
+
+func (b *GUIBridge) CreateWorkerPairingToken(cfg env.Config) (WorkerPairingResult, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return WorkerPairingResult{}, err
+	}
+	token, info, err := api.CreateWorkerPairingToken(b.context(), cfg)
+	if err != nil {
+		return WorkerPairingResult{}, err
+	}
+	return WorkerPairingResult{Token: token, Environment: info}, nil
+}
+
 func (b *GUIBridge) Models(cwd string) (surfacewire.ModelsView, error) {
 	api, err := b.localAPI()
 	if err != nil {
@@ -316,46 +429,70 @@ func (b *GUIBridge) WriteDraftText(key string, input surfacewire.DraftTextUpdate
 }
 
 func (b *GUIBridge) BrowseDirectories(path string) (surfacewire.DirectoryView, error) {
+	return b.BrowseDirectoriesInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) BrowseDirectoriesInEnv(envID, path string) (surfacewire.DirectoryView, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.DirectoryView{}, err
 	}
-	return surfacewire.BrowseDirectories(b.context(), api, path)
+	return surfacewire.BrowseDirectoriesInEnv(b.context(), api, envID, path)
 }
 
 func (b *GUIBridge) ListFiles(path string) (surfacewire.FileList, error) {
+	return b.ListFilesInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) ListFilesInEnv(envID, path string) (surfacewire.FileList, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.FileList{}, err
 	}
-	return surfacewire.ListFiles(b.context(), api, path)
+	return surfacewire.ListFilesInEnv(b.context(), api, envID, path)
 }
 
 func (b *GUIBridge) PreviewFile(path string) (surfacewire.FilePreview, error) {
+	return b.PreviewFileInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) PreviewFileInEnv(envID, path string) (surfacewire.FilePreview, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.FilePreview{}, err
 	}
-	return surfacewire.PreviewFile(b.context(), api, path)
+	return surfacewire.PreviewFileInEnv(b.context(), api, envID, path)
 }
 
 func (b *GUIBridge) DeleteFile(path string) error {
+	return b.DeleteFileInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) DeleteFileInEnv(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	return api.DeleteFile(b.context(), path)
+	return api.DeleteFileInEnv(b.context(), envID, path)
 }
 
 func (b *GUIBridge) InspectUploadTargets(directory string, fileNames []string) (coreapplication.UploadTargetInspection, error) {
+	return b.InspectUploadTargetsInEnv(env.LocalID, directory, fileNames)
+}
+
+func (b *GUIBridge) InspectUploadTargetsInEnv(envID, directory string, fileNames []string) (coreapplication.UploadTargetInspection, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return coreapplication.UploadTargetInspection{}, err
 	}
-	return api.InspectUploadTargets(b.context(), directory, fileNames)
+	return api.InspectUploadTargetsInEnv(b.context(), envID, directory, fileNames)
 }
 
 func (b *GUIBridge) UploadFiles(directory, filesJSON, strategy string) (UploadResponse, error) {
+	return b.SaveUploadsInEnv(env.LocalID, directory, filesJSON, strategy)
+}
+
+func (b *GUIBridge) SaveUploadsInEnv(envID, directory, filesJSON, strategy string) (UploadResponse, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return UploadResponse{}, err
@@ -364,8 +501,8 @@ func (b *GUIBridge) UploadFiles(directory, filesJSON, strategy string) (UploadRe
 	if err != nil {
 		return UploadResponse{}, err
 	}
-	result, err := api.SaveUploads(
-		b.context(), directory, files, coreapplication.UploadConflictStrategy(strategy),
+	result, err := api.SaveUploadsInEnv(
+		b.context(), envID, directory, files, coreapplication.UploadConflictStrategy(strategy),
 	)
 	response := UploadResponse{
 		Uploaded: result.Uploaded, Skipped: result.Skipped, Errors: result.Errors,
@@ -378,12 +515,158 @@ func (b *GUIBridge) UploadFiles(directory, filesJSON, strategy string) (UploadRe
 	return response, err
 }
 
+func (b *GUIBridge) QueryFileIndex(cwd, query string) (FileIndexView, error) {
+	return b.QueryFileIndexInEnv(env.LocalID, cwd, query)
+}
+
+func (b *GUIBridge) QueryFileIndexInEnv(envID, cwd, query string) (FileIndexView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return FileIndexView{}, err
+	}
+	result, err := api.QueryFileIndexInEnv(b.context(), envID, cwd, query)
+	if err != nil {
+		return FileIndexView{}, err
+	}
+	return FileIndexView{
+		Files:     result.Files,
+		Truncated: result.Truncated,
+		Matches:   result.Matches,
+		HasQuery:  result.HasQuery,
+	}, nil
+}
+
+func (b *GUIBridge) GetGitStatus(cwd string) (coreapplication.GitStatus, error) {
+	return b.GetGitStatusInEnv(env.LocalID, cwd)
+}
+
+func (b *GUIBridge) GetGitStatusInEnv(envID, cwd string) (coreapplication.GitStatus, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.GitStatus{}, err
+	}
+	return api.GetGitStatusInEnv(b.context(), envID, cwd)
+}
+
+func (b *GUIBridge) GetGitFileDiff(cwd, filePath string) (coreapplication.GitFileDiff, error) {
+	return b.GetGitFileDiffInEnv(env.LocalID, cwd, filePath)
+}
+
+func (b *GUIBridge) GetGitFileDiffInEnv(envID, cwd, filePath string) (coreapplication.GitFileDiff, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.GitFileDiff{}, err
+	}
+	return api.GetGitFileDiffInEnv(b.context(), envID, cwd, filePath)
+}
+
+func (b *GUIBridge) ListWorktrees(cwd string) (WorktreeListView, error) {
+	return b.ListWorktreesInEnv(env.LocalID, cwd)
+}
+
+func (b *GUIBridge) ListWorktreesInEnv(envID, cwd string) (WorktreeListView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return WorktreeListView{}, err
+	}
+	result, err := api.ListWorktreesInEnv(b.context(), envID, cwd)
+	if err != nil {
+		return WorktreeListView{}, err
+	}
+	return WorktreeListView{
+		ProjectRoot: result.ProjectRoot,
+		IsGit:       result.IsGit,
+		IsTopLevel:  result.IsTopLevel,
+		Worktrees:   result.Worktrees,
+	}, nil
+}
+
+func (b *GUIBridge) AddWorktree(cwd, branch string) (WorktreeCreatedView, error) {
+	return b.AddWorktreeInEnv(env.LocalID, cwd, branch)
+}
+
+func (b *GUIBridge) AddWorktreeInEnv(envID, cwd, branch string) (WorktreeCreatedView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return WorktreeCreatedView{}, err
+	}
+	result, err := api.AddWorktreeInEnv(b.context(), envID, cwd, branch)
+	if err != nil {
+		return WorktreeCreatedView{}, err
+	}
+	return WorktreeCreatedView{Path: result.Path, Branch: result.Branch}, nil
+}
+
+func (b *GUIBridge) RemoveWorktree(cwd, path string, force bool) error {
+	return b.RemoveWorktreeInEnv(env.LocalID, cwd, path, force)
+}
+
+func (b *GUIBridge) RemoveWorktreeInEnv(envID, cwd, path string, force bool) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	return api.RemoveWorktreeInEnv(b.context(), envID, cwd, path, force)
+}
+
 func (b *GUIBridge) AddProject(path string) (surfacewire.ProjectInfo, error) {
+	return b.AddProjectInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) AddProjectInEnv(envID, path string) (surfacewire.ProjectInfo, error) {
 	api, err := b.localAPI()
 	if err != nil {
 		return surfacewire.ProjectInfo{}, err
 	}
-	return surfacewire.AddProject(b.context(), api, path)
+	return surfacewire.AddProjectInEnv(b.context(), api, envID, path)
+}
+
+func (b *GUIBridge) ProjectTrust(cwd string) (ProjectTrustView, error) {
+	return b.ProjectTrustInEnv(env.LocalID, cwd)
+}
+
+func (b *GUIBridge) ProjectTrustInEnv(envID, cwd string) (ProjectTrustView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	target := strings.TrimSpace(cwd)
+	if env.NormalizeID(envID) == env.LocalID {
+		resolved, normErr := surfacewire.NormalizeUserCWD(target)
+		if normErr != nil {
+			return ProjectTrustView{}, normErr
+		}
+		target = resolved
+	}
+	status, err := api.ProjectTrustInEnv(b.context(), envID, target)
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
+}
+
+func (b *GUIBridge) TrustProject(cwd string) (ProjectTrustView, error) {
+	return b.TrustProjectInEnv(env.LocalID, cwd)
+}
+
+func (b *GUIBridge) TrustProjectInEnv(envID, cwd string) (ProjectTrustView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	target := strings.TrimSpace(cwd)
+	if env.NormalizeID(envID) == env.LocalID {
+		resolved, normErr := surfacewire.NormalizeUserCWD(target)
+		if normErr != nil {
+			return ProjectTrustView{}, normErr
+		}
+		target = resolved
+	}
+	status, err := api.TrustProjectInEnv(b.context(), envID, target)
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
 }
 
 func decodeUploadFiles(payload string) ([]coreapplication.UploadFile, error) {
@@ -413,11 +696,15 @@ func decodeUploadFiles(payload string) ([]coreapplication.UploadFile, error) {
 }
 
 func (b *GUIBridge) RemoveProject(path string) error {
+	return b.RemoveProjectInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) RemoveProjectInEnv(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	return surfacewire.RemoveProject(b.context(), api, path)
+	return surfacewire.RemoveProjectInEnv(b.context(), api, envID, path)
 }
 
 func (b *GUIBridge) RenameSession(sessionID, name string) error {

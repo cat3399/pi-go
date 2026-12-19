@@ -43,7 +43,8 @@ func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
 		entry.compaction = &CompactionRecord{FirstKeptEntryID: entry.compaction.FirstKeptEntryID}
 	}
 	_, handoff := entry.ContextHandoff()
-	if _, label := entry.payload.(LabelPayload); !label && !handoff {
+	_, envChange := entry.EnvironmentChange()
+	if _, label := entry.payload.(LabelPayload); !label && !handoff && !envChange {
 		entry.payload = nil
 	}
 	entry.raw, entry.message, entry.diagnostics = nil, nil, nil
@@ -143,7 +144,7 @@ func entryAssistantUsage(entry Entry) *AssistantUsage {
 // multiple of the file size. Include map/slice slack and all variable strings;
 // this remains a conservative eviction estimate, not a runtime heap metric.
 func readIndexBytes(header Header, entries []Entry, summary sessionInfoSummary, diagnostics []LoadDiagnostic) int64 {
-	total := int64(4096 + cap(entries)*1024 + cap(header.raw) + len(header.id) + len(header.workingDir) + len(header.parentSession) + len(summary.firstMessage) + len(summary.name))
+	total := int64(4096 + cap(entries)*1024 + cap(header.raw) + len(header.id) + len(header.workingDir) + len(header.environmentID) + len(header.parentSession) + len(summary.firstMessage) + len(summary.name))
 	for _, entry := range entries {
 		total += int64(len(entry.id) + len(entry.parentID) + len(entry.typeName) + len(entry.messageRole))
 		total += int64(len(entry.assistant.API) + len(entry.assistant.Provider) + len(entry.assistant.Model))

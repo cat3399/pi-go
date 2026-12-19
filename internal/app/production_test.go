@@ -396,10 +396,10 @@ func TestRunProductionOpenAIMultiToolWorkflowExecutesConcurrentlyAndReplaysSourc
 			t.Fatalf("request %d sent upstream-absent parallel_tool_calls = %#v", requestIndex+1, payload["parallel_tool_calls"])
 		}
 		tools, ok := payload["tools"].([]any)
-		if !ok || len(tools) != 5 {
+		if !ok || len(tools) != 6 {
 			t.Fatalf("request %d tools = %#v", requestIndex+1, payload["tools"])
 		}
-		wantToolNames := []string{"read", "bash", "edit", "write", "terminal"}
+		wantToolNames := []string{"read", "bash", "edit", "write", "terminal", "pi-go"}
 		for toolIndex, raw := range tools {
 			tool, ok := raw.(map[string]any)
 			if !ok || tool["name"] != wantToolNames[toolIndex] || tool["strict"] != false {
@@ -587,8 +587,8 @@ func TestRunProductionReplaysRichMultiToolSessionAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools, ok := snapshot.payload["tools"].([]any)
-	if !ok || len(tools) != 5 {
-		t.Fatalf("tools = %#v, want four coding tools and terminal", snapshot.payload["tools"])
+	if !ok || len(tools) != 6 {
+		t.Fatalf("tools = %#v, want four coding tools, terminal, and pi", snapshot.payload["tools"])
 	}
 	encodedPayload, err := json.Marshal(snapshot.payload)
 	if err != nil {

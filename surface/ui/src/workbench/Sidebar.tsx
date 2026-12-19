@@ -1,6 +1,7 @@
 import { KeyboardEvent, memo, MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Ellipsis, FileText, Folder, FolderOpen, LoaderCircle, MessageSquare, Pencil, Plus, Settings, SquarePen, Trash2, X } from "lucide-react";
-import type { BackendInfo, FileList, ProjectInfo, SessionInfo } from "../contracts";
+import type { BackendInfo, EnvironmentInfo, EnvironmentStatus, FileList, ProjectInfo, SessionInfo } from "../contracts";
+import { environmentDisplayName, isRemoteEnvironment, normalizeEnvironmentId, projectKey } from "../environments";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { BackendIcon } from "../primitives/BackendIcon";
 import { IconAction } from "../primitives/InlineActions";
@@ -16,15 +17,17 @@ interface SidebarProps {
   section: "sessions" | "files";
   projects: ProjectInfo[];
   sessions: SessionInfo[];
+  environments?: EnvironmentInfo[];
   backends?: BackendInfo[];
-  directory(project: string, search?: string): DirectoryWindow | undefined;
-  watchDirectory(project: string, search?: string): () => void;
-  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean): Promise<DirectoryWindow>;
+  directory(project: string, search?: string, environmentId?: string): DirectoryWindow | undefined;
+  watchDirectory(project: string, search?: string, environmentId?: string): () => void;
+  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean, environmentId?: string): Promise<DirectoryWindow>;
   hasMoreProjects: boolean;
   loadProjects(): Promise<void>;
   runningSessionIds: string[];
   unreadSessionIds: string[];
   activeSessionId: string | null;
+  activeEnvironmentId?: string;
   isSessionReadOnly(id: string): boolean;
   sessionHref?(sessionId: string): string;
   activePreviewPath: string;
@@ -39,8 +42,8 @@ interface SidebarProps {
   onSectionChange(section: "sessions" | "files"): void;
   onClose(): void;
   onAddProject(): void;
-  onRemoveProject(path: string): Promise<void>;
-  onNewSession(cwd?: string): void;
+  onRemoveProject(path: string, environmentId?: string): Promise<void>;
+  onNewSession(cwd?: string, environmentId?: string): void;
   onSelect(sessionId: string): void;
   onRename(sessionId: string, name: string): Promise<void>;
   onDelete(sessionId: string): Promise<void>;
@@ -57,10 +60,6 @@ function sessionTitle(session: SessionInfo): string {
 function pathName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || path || "项目";
-}
-
-function projectKey(path: string): string {
-  return path.replace(/\\/g, "/").replace(/\/+$/, "");
 }
 
 function SessionRow({
@@ -239,6 +238,10 @@ function SessionRow({
 }
 
 interface ProjectGroup {
+  key: string;
+  environmentId: string;
+  environmentLabel?: string;
+  environmentStatus?: EnvironmentStatus;
   root: string;
   name: string;
   modified: string;
@@ -253,11 +256,11 @@ function ProjectSessions(props: {
   sessionHref?(sessionId: string): string;
   runningSessionIds: Set<string>;
   unreadSessionIds: Set<string>;
-  directory(project: string, search?: string): DirectoryWindow | undefined;
-  watchDirectory(project: string, search?: string): () => void;
-  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean): Promise<DirectoryWindow>;
-  onNewSession(cwd: string): void;
-  onRemoveProject(path: string): Promise<void>;
+  directory(project: string, search?: string, environmentId?: string): DirectoryWindow | undefined;
+  watchDirectory(project: string, search?: string, environmentId?: string): () => void;
+  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean, environmentId?: string): Promise<DirectoryWindow>;
+  onNewSession(cwd: string, environmentId?: string): void;
+  onRemoveProject(path: string, environmentId?: string): Promise<void>;
   onSelect(sessionId: string): void;
   onRename(sessionId: string, name: string): Promise<void>;
   onDelete(sessionId: string): Promise<void>;
@@ -268,7 +271,7 @@ function ProjectSessions(props: {
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState("");
   const [loading, setLoading] = useState(false);
-  const directory = props.directory(props.project.root);
+  const directory = props.directory(props.project.root, "", props.project.environmentId);
   const sessions = directory?.sessions ?? props.project.sessions;
   const listRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
@@ -279,21 +282,21 @@ function ProjectSessions(props: {
 
   useEffect(() => {
     if (!open) return;
-    const release = props.watchDirectory(props.project.root);
+    const release = props.watchDirectory(props.project.root, "", props.project.environmentId);
     let current = true;
     loadingRef.current = true;
     setLoading(sessions.length === 0);
-    void props.loadDirectory(props.project.root).catch(() => setLoadFailed(true)).finally(() => {
+    void props.loadDirectory(props.project.root, "", false, false, props.project.environmentId).catch(() => setLoadFailed(true)).finally(() => {
       if (current) { loadingRef.current = false; setLoading(false); }
     });
     return () => { current = false; loadingRef.current = false; release(); };
-  }, [open, props.project.root, props.loadDirectory, props.watchDirectory]);
+  }, [open, props.project.root, props.project.environmentId, props.loadDirectory, props.watchDirectory]);
 
   const loadMore = () => {
     if (loadingRef.current) return;
     loadingRef.current = true;
     setLoading(true); setLoadFailed(false);
-    void props.loadDirectory(props.project.root, "", Boolean(directory?.next), loadFailed)
+    void props.loadDirectory(props.project.root, "", Boolean(directory?.next), loadFailed, props.project.environmentId)
       .catch(() => setLoadFailed(true))
       .finally(() => { loadingRef.current = false; setLoading(false); });
   };
@@ -302,12 +305,17 @@ function ProjectSessions(props: {
     setRemoving(true);
     setRemoveError("");
     try {
-      await props.onRemoveProject(props.project.root);
+      await props.onRemoveProject(props.project.root, props.project.environmentId);
     } catch (error) {
       setRemoveError(error instanceof Error ? error.message : String(error));
       setRemoving(false);
     }
   };
+
+  const remote = isRemoteEnvironment(props.project.environmentId);
+  const tooltip = remote
+    ? `${props.project.environmentLabel || props.project.environmentId}:${props.project.root}`
+    : props.project.root;
 
   return (
     <div className={`pi-project ${open ? "is-open" : ""}`}>
@@ -315,18 +323,29 @@ function ProjectSessions(props: {
         <button
           className="pi-project-toggle"
           type="button"
-          title={props.project.root}
+          title={tooltip}
           aria-expanded={open}
           onClick={() => setOpen((value) => !value)}
         >
           {open ? <FolderOpen size={16} /> : <Folder size={16} />}
-          <span>{props.project.name}</span>
+          <span className="pi-project-title-wrap">
+            <span className="pi-project-name">{props.project.name}</span>
+            {remote && (
+              <span
+                className={`pi-env-badge is-${props.project.environmentStatus ?? "offline"}`}
+                title={`执行环境：${props.project.environmentLabel || props.project.environmentId}`}
+              >
+                <span className="pi-env-dot" aria-hidden="true" />
+                <span>{props.project.environmentLabel || props.project.environmentId}</span>
+              </span>
+            )}
+          </span>
         </button>
         <div className="pi-project-actions">
           <IconAction
             className="pi-project-new-session"
             label={`在 ${props.project.name} 中新建对话`}
-            onClick={() => props.onNewSession(props.project.root)}
+            onClick={() => props.onNewSession(props.project.root, props.project.environmentId)}
           >
             <SquarePen size={15} />
           </IconAction>
@@ -431,11 +450,17 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     () => new Map((props.backends ?? []).map((item) => [item.id, item])),
     [props.backends],
   );
+  const environmentsById = useMemo(
+    () => new Map((props.environments ?? []).map((item) => [item.id, item])),
+    [props.environments],
+  );
   const projects = useMemo(() => {
     const groups = new Map<string, SessionInfo[]>();
     for (const session of props.sessions) {
       const root = session.projectRoot || session.cwd;
-      const key = projectKey(root);
+      const envId = normalizeEnvironmentId(session.environmentId);
+      const envInfo = environmentsById.get(envId);
+      const key = projectKey(root, envId, envInfo?.pathStyle);
       const values = groups.get(key) ?? [];
       values.push(session);
       groups.set(key, values);
@@ -443,17 +468,24 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     return (props.projects ?? [])
       .map((project): ProjectGroup => {
         const root = project.path;
-        const sessions = groups.get(projectKey(root)) ?? [];
+        const envId = normalizeEnvironmentId(project.environmentId);
+        const envInfo = environmentsById.get(envId);
+        const key = projectKey(root, envId, envInfo?.pathStyle);
+        const sessions = groups.get(key) ?? [];
         const ordered = [...sessions].sort((left, right) => right.modified.localeCompare(left.modified));
         return {
+          key,
+          environmentId: envId,
+          environmentLabel: isRemoteEnvironment(envId) ? (envInfo?.name?.trim() || envId) : undefined,
+          environmentStatus: envInfo?.status,
           root,
           name: pathName(root),
           modified: project.modified,
           sessions: ordered,
         };
       })
-      .sort((left, right) => right.modified.localeCompare(left.modified));
-  }, [props.projects, props.sessions]);
+      .sort((left, right) => right.modified.localeCompare(left.modified) || left.key.localeCompare(right.key));
+  }, [props.projects, props.sessions, environmentsById]);
   const runningSessionIds = useMemo(() => new Set(props.runningSessionIds), [props.runningSessionIds]);
   const unreadSessionIds = useMemo(() => new Set(props.unreadSessionIds), [props.unreadSessionIds]);
 
@@ -547,7 +579,7 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
                 </div>
                 {projects.map((project) => (
                   <ProjectSessions
-                    key={project.root}
+                    key={project.key}
                     project={project}
                     backendsById={backendsById}
                     activeSessionId={props.activeSessionId}
@@ -577,6 +609,10 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
           ) : (
             <FileTree
               cwd={props.workingDirectory}
+              environmentId={props.activeEnvironmentId}
+              environmentLabel={isRemoteEnvironment(props.activeEnvironmentId)
+                ? environmentDisplayName(props.environments, props.activeEnvironmentId)
+                : undefined}
               refreshKey={props.fileRefreshKey}
               activePreviewPath={props.activePreviewPath}
               listFiles={props.listFiles}

@@ -86,14 +86,24 @@ func (s *Service) BuildSystemPromptForTools(selectedTools []string) (string, Bui
 // ExpandInput applies the current skill-command and prompt-template snapshot
 // in the same order as AgentSession.prompt in the original implementation.
 func (s *Service) ExpandInput(text string) (string, error) {
+	return s.ExpandInputWithContext(context.Background(), text)
+}
+
+// ExpandInputWithContext applies the current skill-command and prompt-template
+// snapshot, reading remote project skills through Config.Env when configured.
+func (s *Service) ExpandInputWithContext(ctx context.Context, text string) (string, error) {
 	if s == nil {
 		return "", ErrUnavailable
 	}
-	snapshot, err := s.Snapshot()
-	if err != nil {
-		return "", err
+	s.mu.RLock()
+	if s.snapshot == nil {
+		s.mu.RUnlock()
+		return "", ErrUnavailable
 	}
-	return ExpandPromptInput(text, snapshot), nil
+	snapshot := s.snapshot.clone()
+	driver := s.config.Env
+	s.mu.RUnlock()
+	return ExpandPromptInputWithEnv(ctx, text, snapshot, driver), nil
 }
 
 // Reload constructs everything off-lock. A failed reload leaves the last
@@ -139,7 +149,9 @@ func (s *Service) reloadWithConfig(ctx context.Context, config Config) error {
 	s.generation++
 	generation := s.generation
 	s.mu.Unlock()
-	decision, err := s.trust.decision(ctx, config.CWD)
+	envID := config.effectiveEnvironmentID()
+	pathStyle := config.effectivePathStyle()
+	decision, err := s.trust.decisionForEnv(ctx, envID, pathStyle, config.CWD)
 	if err != nil {
 		return err
 	}
@@ -149,7 +161,13 @@ func (s *Service) reloadWithConfig(ctx context.Context, config Config) error {
 	// resources as trusted even when an old explicit decision is present. Keep
 	// the stored decision for final publication validation; it becomes effective
 	// again if a gated resource is later added.
-	if !HasTrustRequiringProjectResources(config.CWD) {
+	var hasGated bool
+	if config.isRemoteEnv() {
+		hasGated = HasTrustRequiringProjectResourcesForEnv(ctx, config.Env, config.CWD)
+	} else {
+		hasGated = HasTrustRequiringProjectResources(config.CWD)
+	}
+	if !hasGated {
 		effectiveDecision = trustDecision{Trusted: true, Known: true, Root: config.CWD}
 	}
 	next, err := load(ctx, config, effectiveDecision)
@@ -162,7 +180,7 @@ func (s *Service) reloadWithConfig(ctx context.Context, config Config) error {
 	// confirmDecision holds the trust-store serialization token from the final
 	// durable re-read through publication. The service mutex then makes the
 	// generation comparison and assignment one indivisible state transition.
-	return s.trust.confirmDecision(ctx, config.CWD, admission, func() error {
+	return s.trust.confirmDecisionForEnv(ctx, envID, pathStyle, config.CWD, admission, func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if generation != s.generation {
@@ -247,7 +265,11 @@ func load(ctx context.Context, c Config, decision trustDecision) (Snapshot, erro
 	out := Snapshot{Trusted: trusted}
 	var err error
 	if !c.NoContextFiles {
-		out.Instructions, err = loadAllInstructions(ctx, c.CWD, c.AgentDir, c.MaxFileBytes)
+		if c.isRemoteEnv() {
+			out.Instructions, err = loadAllInstructionsRemote(ctx, c)
+		} else {
+			out.Instructions, err = loadAllInstructions(ctx, c.CWD, c.AgentDir, c.MaxFileBytes)
+		}
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -415,6 +437,9 @@ func findShadowedContextFile(ctx context.Context, cwd string, max int64) (string
 }
 
 func discoverSystemPrompt(ctx context.Context, c Config, trusted bool) (string, error) {
+	if c.isRemoteEnv() {
+		return discoverSystemPromptRemote(ctx, c, trusted)
+	}
 	if c.SystemPromptSource != "" {
 		return resolvePromptInput(ctx, c.SystemPromptSource, c.CWD, c.MaxFileBytes)
 	}
@@ -459,6 +484,9 @@ func LoadAppendSystemPrompt(ctx context.Context, cwd, agentDir string) (string, 
 }
 
 func discoverAppendSystemPrompts(ctx context.Context, c Config, trusted bool) ([]string, error) {
+	if c.isRemoteEnv() {
+		return discoverAppendSystemPromptsRemote(ctx, c, trusted)
+	}
 	if c.AppendSystemPromptSources != nil {
 		out := make([]string, 0, len(c.AppendSystemPromptSources))
 		for _, source := range c.AppendSystemPromptSources {
@@ -619,6 +647,9 @@ func collisionDiagnostic(resource, name string, winner, loser Source) Diagnostic
 }
 
 func discoverTemplates(ctx context.Context, c Config, trusted bool, diagnostics []Diagnostic) ([]Template, []Diagnostic) {
+	if c.isRemoteEnv() {
+		return discoverTemplatesRemote(ctx, c, trusted, diagnostics)
+	}
 	var candidates []Template
 	var roots []resourceRoot
 	rootSet := newCanonicalResourceRootSet()
@@ -687,6 +718,10 @@ func loadTemplateFile(ctx context.Context, path string, source Source, max int64
 	if err != nil || !exists {
 		return Template{}, nil
 	}
+	return parseTemplateContent(raw, strings.TrimSuffix(filepath.Base(path), ".md"), source)
+}
+
+func parseTemplateContent(raw, name string, source Source) (Template, []Diagnostic) {
 	front, body, err := parseFrontmatter(raw)
 	if err != nil {
 		return Template{}, []Diagnostic{warningDiagnostic("template", source, err.Error())}
@@ -714,10 +749,13 @@ func loadTemplateFile(ctx context.Context, path string, source Source, max int64
 	if err != nil {
 		return Template{}, []Diagnostic{warningDiagnostic("template", source, err.Error())}
 	}
-	return Template{Source: source, Name: strings.TrimSuffix(filepath.Base(path), ".md"), Description: description, ArgumentHint: argumentHint, Content: body}, nil
+	return Template{Source: source, Name: name, Description: description, ArgumentHint: argumentHint, Content: body}, nil
 }
 
 func discoverSkills(ctx context.Context, c Config, trusted bool, diagnostics []Diagnostic) ([]Skill, []Diagnostic) {
+	if c.isRemoteEnv() {
+		return discoverSkillsRemote(ctx, c, trusted, diagnostics)
+	}
 	type skillRoot struct {
 		path             string
 		source           Source
@@ -870,6 +908,10 @@ func loadSkillFile(ctx context.Context, path string, source Source, max int64) (
 	if err != nil {
 		return Skill{}, []Diagnostic{warningDiagnostic("skill", source, err.Error())}
 	}
+	return parseSkillContent(raw, filepath.Base(filepath.Dir(path)), filepath.Dir(path), "", source)
+}
+
+func parseSkillContent(raw, defaultName, baseDir, envID string, source Source) (Skill, []Diagnostic) {
 	front, _, err := parseFrontmatter(raw)
 	if err != nil {
 		return Skill{}, []Diagnostic{warningDiagnostic("skill", source, err.Error())}
@@ -886,7 +928,7 @@ func loadSkillFile(ctx context.Context, path string, source Source, max int64) (
 		return Skill{}, []Diagnostic{warningDiagnostic("skill", source, err.Error())}
 	}
 	if name == "" {
-		name = filepath.Base(filepath.Dir(path))
+		name = defaultName
 	}
 	var diagnostics []Diagnostic
 	if description == "" || strings.TrimFunc(description, isECMAScriptWhitespace) == "" {
@@ -907,7 +949,7 @@ func loadSkillFile(ctx context.Context, path string, source Source, max int64) (
 			return Skill{}, append(diagnostics, warningDiagnostic("skill", source, "frontmatter field \"disable-model-invocation\" must be a boolean"))
 		}
 	}
-	return Skill{Source: source, Name: name, Description: description, BaseDir: filepath.Dir(path), DisableModelInvocation: disable}, diagnostics
+	return Skill{Source: source, Name: name, Description: description, BaseDir: baseDir, EnvironmentID: envID, DisableModelInvocation: disable}, diagnostics
 }
 
 func validateSkillName(name string) []string {
@@ -1044,30 +1086,34 @@ func (m *resourceIgnoreMatcher) addDirectory(directory, root string) {
 		if err != nil {
 			continue
 		}
-		for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
-			trimmed := strings.TrimFunc(raw, isECMAScriptWhitespace)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, `\#`) {
-				continue
-			}
-			line := trimResourceIgnoreTrailingSpaces(raw)
-			escapedNegation := strings.HasPrefix(line, `\!`)
-			if strings.HasPrefix(line, `\#`) || escapedNegation {
-				line = line[1:]
-			}
-			rule := resourceIgnoreRule{base: root, negate: !escapedNegation && strings.HasPrefix(line, "!")}
-			if rule.negate {
-				line = line[1:]
-			}
-			rule.directory = strings.HasSuffix(line, "/")
-			line = strings.TrimSuffix(strings.TrimPrefix(line, "/"), "/")
-			if line == "" {
-				continue
-			}
-			rule.pattern = prefix + line
-			rule.basename = prefix == "" && !strings.Contains(line, "/")
-			rule.match = compileResourceGlob(rule.pattern)
-			m.rules = append(m.rules, rule)
+		m.addRulesFromContent(prefix, root, data)
+	}
+}
+
+func (m *resourceIgnoreMatcher) addRulesFromContent(prefix, root string, data []byte) {
+	for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimFunc(raw, isECMAScriptWhitespace)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") && !strings.HasPrefix(trimmed, `\#`) {
+			continue
 		}
+		line := trimResourceIgnoreTrailingSpaces(raw)
+		escapedNegation := strings.HasPrefix(line, `\!`)
+		if strings.HasPrefix(line, `\#`) || escapedNegation {
+			line = line[1:]
+		}
+		rule := resourceIgnoreRule{base: root, negate: !escapedNegation && strings.HasPrefix(line, "!")}
+		if rule.negate {
+			line = line[1:]
+		}
+		rule.directory = strings.HasSuffix(line, "/")
+		line = strings.TrimSuffix(strings.TrimPrefix(line, "/"), "/")
+		if line == "" {
+			continue
+		}
+		rule.pattern = prefix + line
+		rule.basename = prefix == "" && !strings.Contains(line, "/")
+		rule.match = compileResourceGlob(rule.pattern)
+		m.rules = append(m.rules, rule)
 	}
 }
 
@@ -1076,7 +1122,10 @@ func (m *resourceIgnoreMatcher) ignored(path string, directory bool, root string
 	if err != nil {
 		return false
 	}
-	relative = filepath.ToSlash(relative)
+	return m.ignoredRelative(filepath.ToSlash(relative), directory)
+}
+
+func (m *resourceIgnoreMatcher) ignoredRelative(relative string, directory bool) bool {
 	ignored := false
 	for _, rule := range m.rules {
 		if rule.directory && !directory {
@@ -1084,7 +1133,11 @@ func (m *resourceIgnoreMatcher) ignored(path string, directory bool, root string
 		}
 		candidate := relative
 		if rule.basename {
-			candidate = filepath.Base(relative)
+			if idx := strings.LastIndexByte(relative, '/'); idx >= 0 {
+				candidate = relative[idx+1:]
+			} else {
+				candidate = relative
+			}
 		}
 		if rule.match(candidate) {
 			ignored = !rule.negate

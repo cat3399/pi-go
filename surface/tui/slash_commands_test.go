@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -151,5 +152,50 @@ func TestRequestCommandsDropsPreviousDynamicCommandsWhileLoading(t *testing.T) {
 	model.slashPalette.Update("/old")
 	if model.slashPalette.Visible() {
 		t.Fatalf("old dynamic command remained during refresh: %#v", model.slashPalette.matches)
+	}
+}
+
+type envListTestAPI struct {
+	modelTestAPI
+	envs []env.Info
+}
+
+func (a *envListTestAPI) ListEnvironments() []env.Info {
+	return append([]env.Info(nil), a.envs...)
+}
+
+func TestSlashPaletteIncludesEnvCommandAndCompletesEnvironments(t *testing.T) {
+	api := &envListTestAPI{
+		envs: []env.Info{
+			{ID: "local", Driver: env.DriverLocal, Status: env.StatusOnline, DefaultCWD: "/workspace"},
+			{ID: "prod-ssh", Driver: env.DriverSSH, Status: env.StatusOnline, DefaultCWD: "/srv/app", Description: "Production box"},
+			{ID: "gpu-worker", Driver: env.DriverWorker, Status: env.StatusOffline, DefaultCWD: "/data/ml"},
+		},
+	}
+	model := newModelWithAPIForTest(t, api)
+	model.composer.SetDraft("/en", nil)
+	model.updateSlashPalette()
+	if !model.slashPalette.Visible() {
+		t.Fatal("/en did not open slash palette")
+	}
+	foundEnv := false
+	for _, cmd := range model.slashPalette.matches {
+		if cmd.name == "env" && cmd.argumentHint == "[env-id] [cwd]" {
+			foundEnv = true
+			break
+		}
+	}
+	if !foundEnv {
+		t.Fatalf("/env command with argumentHint missing: %#v", model.slashPalette.matches)
+	}
+
+	model.composer.SetDraft("/env pr", nil)
+	model.updateSlashPalette()
+	if !model.slashPalette.Visible() || !model.slashPalette.argumentMode {
+		t.Fatalf("expected /env argument completion palette: %#v", model.slashPalette)
+	}
+	value, ok := model.slashPalette.Accept()
+	if !ok || value != "/env prod-ssh" {
+		t.Fatalf("env completion = %q, %t", value, ok)
 	}
 }

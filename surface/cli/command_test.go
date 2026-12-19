@@ -17,7 +17,7 @@ func TestUnifiedCommandShowsAvailableSurfaces(t *testing.T) {
 	if code := terminalCLI.Run(nil, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("exit code = %d", code)
 	}
-	for _, command := range []string{"run", "tui", "web", "rpc", "models", "session", "update", "version", "help"} {
+	for _, command := range []string{"run", "tui", "web", "rpc", "env", "worker", "models", "session", "update", "version", "help"} {
 		if !strings.Contains(stdout.String(), "  "+command) {
 			t.Fatalf("usage does not contain %q: %s", command, stdout.String())
 		}
@@ -75,6 +75,35 @@ func TestWebHelpDoesNotRequireEmbeddedAssets(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := terminalCLI.Run([]string{"web", "--help"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+}
+
+func TestProductionConfigDoesNotMountLoopbackAttachSession(t *testing.T) {
+	cfg := terminalCLI.productionConfig()
+	if cfg.AttachSession != nil {
+		t.Fatal("productionConfig unexpectedly mounted AttachSession for native sessions")
+	}
+}
+
+func TestEnvAndWorkerHelpDoNotInitializeUserData(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv(product.AgentDirectoryEnvironment, "")
+	t.Setenv("PI_SESSION_AGENT_DIR", "")
+	t.Setenv("PI_SESSION_ENDPOINT", "")
+	t.Setenv("PI_SESSION_TOKEN", "")
+	for _, args := range [][]string{{"env", "--help"}, {"env", "add", "--help"}, {"worker", "--help"}} {
+		var stdout, stderr bytes.Buffer
+		if code := terminalCLI.Run(args, strings.NewReader(""), &stdout, &stderr); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, stderr.String())
+		}
+		if stdout.Len() == 0 {
+			t.Fatalf("%v: expected help output on stdout", args)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, product.DirectoryName)); !os.IsNotExist(err) {
+		t.Fatalf("env/worker help should leave user data absent: stat error = %v", err)
 	}
 }
 

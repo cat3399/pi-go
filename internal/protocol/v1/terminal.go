@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/terminal"
 )
 
@@ -41,8 +42,11 @@ func decodeTerminal(data []byte) (application.TerminalCommand, error) {
 }
 
 func terminalInfoWire(info terminal.Info) map[string]any {
-	result := map[string]any{"id": info.ID, "title": info.Title, "cwd": info.CWD, "shell": info.Shell, "state": info.State,
-		"logPath": info.LogPath, "createdAt": info.CreatedAt, "cols": info.Cols, "rows": info.Rows}
+	result := map[string]any{
+		"id": info.ID, "environmentId": env.NormalizeID(info.EnvironmentID),
+		"title": info.Title, "cwd": info.CWD, "shell": info.Shell, "state": info.State,
+		"logPath": info.LogPath, "createdAt": info.CreatedAt, "cols": info.Cols, "rows": info.Rows,
+	}
 	if info.ExitCode != nil {
 		result["exitCode"] = *info.ExitCode
 	}

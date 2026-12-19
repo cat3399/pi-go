@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
@@ -32,6 +33,7 @@ const (
 	inputActionTreeSelector
 	inputActionForkSelector
 	inputActionClone
+	inputActionEnvList
 )
 
 type inputAction struct {
@@ -135,6 +137,18 @@ func planRichInput(text string, images []llm.ImageBlock, state application.State
 				return inputAction{}, fmt.Errorf("invalid thinking level %q", argument)
 			}
 			return inputAction{kind: inputActionDispatch, command: application.SetThinkingLevelCommand{Level: level}}, nil
+		case "env":
+			if argument == "" {
+				return inputAction{kind: inputActionEnvList}, nil
+			}
+			envID, cwd, envErr := parseSlashEnvArgs(argument)
+			if envErr != nil {
+				return inputAction{}, envErr
+			}
+			return inputAction{kind: inputActionDispatch, command: application.SwitchEnvironmentCommand{
+				EnvironmentID: envID,
+				CWD:           cwd,
+			}}, nil
 		case "settings":
 			if argument != "" {
 				return inputAction{}, errors.New("usage: /settings")
@@ -193,6 +207,26 @@ func slashPathArgument(value string) (string, error) {
 		return "", errors.New("path has an unmatched quote")
 	}
 	return value[1 : len(value)-1], nil
+}
+
+func parseSlashEnvArgs(argument string) (envID, cwd string, err error) {
+	argument = strings.TrimSpace(argument)
+	if argument == "" {
+		return "", "", errors.New("usage: /env [env-id] [cwd]")
+	}
+	space := strings.IndexFunc(argument, unicode.IsSpace)
+	if space < 0 {
+		return argument, "", nil
+	}
+	envID = strings.TrimSpace(argument[:space])
+	if envID == "" {
+		return "", "", errors.New("usage: /env [env-id] [cwd]")
+	}
+	cwd, err = slashPathArgument(argument[space:])
+	if err != nil {
+		return "", "", err
+	}
+	return envID, cwd, nil
 }
 
 func promptInputAction(text string, images []llm.ImageBlock, state application.State, followUp bool) inputAction {

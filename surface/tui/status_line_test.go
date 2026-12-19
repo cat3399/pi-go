@@ -176,3 +176,38 @@ func TestRestoreQueuedMessagesRejectsDuplicateRequest(t *testing.T) {
 		t.Fatalf("duplicate restore status = %q", model.status.text)
 	}
 }
+
+func TestStateLineDisplaysNonLocalEnvironmentTagAndActiveCWD(t *testing.T) {
+	model := newModelForTest(t)
+	model.width, model.height = 100, 16
+	model.composer.SetWidth(100)
+
+	// Local (empty or "local") MUST NOT render [env:...].
+	model.state.ActiveEnvironmentID = ""
+	if line := StripTerminalSequences(model.renderStateLine(100)); strings.Contains(line, "[env:") {
+		t.Fatalf("empty env unexpectedly rendered env tag: %q", line)
+	}
+	model.state.ActiveEnvironmentID = "local"
+	if line := StripTerminalSequences(model.renderStateLine(100)); strings.Contains(line, "[env:") {
+		t.Fatalf("local env unexpectedly rendered env tag: %q", line)
+	}
+
+	// Non-local environment displays [env:<id>] and active remote CWD.
+	model.state.ActiveEnvironmentID = "prod-ssh"
+	model.state.ActiveCWD = "/srv/payments"
+	line := StripTerminalSequences(model.renderStateLine(100))
+	if !strings.Contains(line, "[env:prod-ssh]") {
+		t.Fatalf("non-local status line missing [env:prod-ssh]: %q", line)
+	}
+	if !strings.Contains(line, "/srv/payments") {
+		t.Fatalf("non-local status line missing active cwd /srv/payments: %q", line)
+	}
+
+	// Still visible while busy and while status toast is active!
+	model.state.IsPromptRunning = true
+	model.setStatus("Running tool on prod-ssh", statusInfo)
+	busyLine := StripTerminalSequences(model.renderStateLine(100))
+	if !strings.Contains(busyLine, "[env:prod-ssh]") {
+		t.Fatalf("busy status line omitted [env:prod-ssh]: %q", busyLine)
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/control"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/resource"
@@ -73,6 +75,10 @@ type Dependencies struct {
 
 type runtimeDependencies struct {
 	workingDir         string
+	hostWorkingDir     string
+	environmentID      string
+	pathStyle          env.PathStyle
+	envManager         *env.Manager
 	agentDir           string
 	defaultSessionPath SessionPathFactory
 	sessionID          string
@@ -144,7 +150,7 @@ func validateDependencies(deps Dependencies) (runtimeDependencies, error) {
 	factory := func(ctx context.Context, options agentruntime.CreateOptions) (agentruntime.CreateResult, error) {
 		toolOptions := bashOptions
 		toolOptions.WorkingDir = options.SessionManager.Cwd()
-		terminals := terminal.New(terminal.Options{CWD: toolOptions.WorkingDir, Shell: toolOptions.ShellPath, Environment: toolOptions.Environment})
+		terminals := terminal.New(terminal.Options{CWD: toolOptions.WorkingDir, Shell: toolOptions.ShellPath, Environment: toolOptions.Environment, ArtifactDir: toolOptions.ArtifactDirectory})
 		executor, definitions, resourceTools, standaloneBash, err := buildProductionToolRuntime(productionToolRuntimeOptions{
 			Bash: toolOptions, Filesystem: tool.FilesystemOptions{WorkingDir: toolOptions.WorkingDir}, Terminals: terminals,
 		})
@@ -224,9 +230,10 @@ func resolveWorkingDirectory(path string) (string, error) {
 }
 
 type productionToolRuntimeOptions struct {
-	Bash       tool.BashOptions
-	Filesystem tool.FilesystemOptions
-	Terminals  *terminal.Service
+	Bash        tool.BashOptions
+	Filesystem  tool.FilesystemOptions
+	Terminals   *terminal.Service
+	ControlTool *controlToolBundle
 }
 
 func buildProductionToolRuntime(options productionToolRuntimeOptions) (agent.ToolExecutor, []provider.ToolDefinition, []resource.Tool, agent.StandaloneBashExecutor, error) {
@@ -246,13 +253,14 @@ func buildProductionToolRuntime(options productionToolRuntimeOptions) (agent.Too
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	executor, err := agent.NewRegistryExecutor(registry)
+	registryExecutor, err := agent.NewRegistryExecutor(registry)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	var executor agent.ToolExecutor = registryExecutor
 	specifications := registry.Specifications()
-	definitions := make([]provider.ToolDefinition, len(specifications))
-	resourceTools := make([]resource.Tool, len(specifications))
+	definitions := make([]provider.ToolDefinition, len(specifications), len(specifications)+1)
+	resourceTools := make([]resource.Tool, len(specifications), len(specifications)+1)
 	for index, specification := range specifications {
 		definition, err := provider.NewToolDefinition(
 			specification.Name(), specification.Description(), specification.Strict(), specification.ParametersJSON(),
@@ -264,6 +272,14 @@ func buildProductionToolRuntime(options productionToolRuntimeOptions) (agent.Too
 		resourceTools[index] = resource.Tool{
 			Name: specification.Name(), Snippet: specification.PromptSnippet(), PromptGuidelines: specification.PromptGuidelines(),
 		}
+	}
+	if options.ControlTool != nil && options.ControlTool.executor != nil {
+		executor = &compositeToolExecutor{
+			primary: registryExecutor,
+			extra:   options.ControlTool.executor,
+		}
+		definitions = append(definitions, options.ControlTool.definition)
+		resourceTools = append(resourceTools, options.ControlTool.resourceTool)
 	}
 	return executor, definitions, resourceTools, standaloneBash, nil
 }
@@ -283,7 +299,7 @@ func productionToolMetadata(tools []resource.Tool) map[string]agent.ToolMetadata
 }
 
 func defaultActiveToolNames() []string {
-	return []string{tool.ReadToolName, tool.BashToolName, tool.EditToolName, tool.WriteToolName, tool.TerminalToolName}
+	return []string{tool.ReadToolName, tool.BashToolName, tool.EditToolName, tool.WriteToolName, tool.TerminalToolName, control.ToolName}
 }
 
 func selectProductionToolDefinitions(all []provider.ToolDefinition, names []string) []provider.ToolDefinition {

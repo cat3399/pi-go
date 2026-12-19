@@ -6,6 +6,7 @@ import type {
   ApplicationEventEnvelope,
   ApplicationSnapshot,
   DirectoryView,
+  EnvironmentInfo,
   ImageAttachment,
   ModelsView,
   ProjectInfo,
@@ -18,7 +19,18 @@ import type {
   ReadResourceRequest,
   LiveSnapshot,
   SlashCommandInfo,
+  SwitchEnvironmentCommand,
+  SwitchEnvironmentResult,
 } from "../contracts";
+import {
+  LOCAL_ENVIRONMENT_ID,
+  isRemoteEnvironment,
+  normalizeEnvironmentId,
+  resolveNewSessionCreateCwd,
+  resolveNewSessionCwdForSwitch,
+  sameProject,
+  sortEnvironments,
+} from "../environments";
 import {
   getPresetFromTools,
   getToolNamesForPreset,
@@ -35,6 +47,9 @@ export type SendBehavior = "prompt" | "steer" | "follow_up";
 
 interface WorkbenchSession {
   sessionId: string;
+  environmentId: string;
+  activeEnvironmentId: string;
+  activeCwd: string;
   filePath: string;
   info: SessionInfo;
   leafId: string | null;
@@ -49,15 +64,17 @@ export interface ApplicationController {
   toolProgress: LiveSnapshot["toolsRunning"];
   loadHistory(direction: "older" | "newer" | "latest", aroundId?: string): Promise<void>;
   loadNodes(query?: ReadResourceRequest): Promise<NodesPage>;
-  directory(project: string, search?: string): DirectoryWindow | undefined;
-  watchDirectory(project: string, search?: string): () => void;
-  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean): Promise<DirectoryWindow>;
+  directory(project: string, search?: string, environmentId?: string): DirectoryWindow | undefined;
+  watchDirectory(project: string, search?: string, environmentId?: string): () => void;
+  loadDirectory(project: string, search?: string, more?: boolean, force?: boolean, environmentId?: string): Promise<DirectoryWindow>;
   hasMoreProjects: boolean;
   loadProjects(): Promise<void>;
   imageCache: SessionImageCache;
   status: ControllerStatus;
   error: string;
   snapshot: ApplicationSnapshot | null;
+  environments: EnvironmentInfo[];
+  refreshEnvironments(): Promise<EnvironmentInfo[]>;
   models: ModelsView | null;
   backend: string;
   backends: BackendInfo[];
@@ -68,6 +85,8 @@ export interface ApplicationController {
   sessionRefreshing: boolean;
   runtimeState: SessionRuntimeState | null;
   activeSessionId: string | null;
+  activeEnvironmentId: string;
+  sessionEnvironmentId: string;
   workingDirectory: string;
   selectedModel: SelectedModel | null;
   thinkingLevel: string;
@@ -84,17 +103,18 @@ export interface ApplicationController {
   busy: boolean;
   login(password: string): Promise<void>;
   selectSession(sessionId: string): Promise<void>;
-  beginNewSession(cwd?: string): void;
-  addProject(path: string): Promise<ProjectInfo>;
-  removeProject(path: string): Promise<void>;
+  beginNewSession(cwd?: string, environmentId?: string): void;
+  addProject(path: string, environmentId?: string): Promise<ProjectInfo>;
+  removeProject(path: string, environmentId?: string): Promise<void>;
   send(text: string, behavior?: SendBehavior, images?: ImageAttachment[], onSessionCreated?: (sessionId: string) => void): Promise<void>;
   abort(): Promise<void>;
   clearQueue(): Promise<string[]>;
   setModel(model: SelectedModel): Promise<void>;
   setThinkingLevel(level: string): Promise<void>;
   setToolPreset(preset: ToolPreset): Promise<void>;
-  browseDirectories(path?: string): Promise<DirectoryView>;
-  setWorkingDirectory(path: string): Promise<void>;
+  browseDirectories(path?: string, environmentId?: string): Promise<DirectoryView>;
+  setWorkingDirectory(path: string, environmentId?: string): Promise<void>;
+  switchEnvironment(environmentId: string, cwd?: string): Promise<void>;
   compact(customInstructions?: string): Promise<void>;
   reload(): Promise<void>;
   copyLastAssistant(): Promise<void>;
@@ -126,10 +146,7 @@ function defaultModel(models: ModelsView | null): SelectedModel | null {
   return first ? { provider: first.provider, modelId: first.id } : null;
 }
 
-function sameProjectPath(left: string, right: string): boolean {
-  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "");
-  return normalize(left) === normalize(right);
-}
+const emptyEnvironments: EnvironmentInfo[] = [];
 
 export function useApplicationController(client: ApplicationClient): ApplicationController {
   const data = useMemo(() => applicationDataFor(client), [client]);
@@ -146,7 +163,13 @@ export function useApplicationController(client: ApplicationClient): Application
   const [sessionRefreshing, setSessionRefreshing] = useState(false);
   const [runtimeState, setRuntimeState] = useState<SessionRuntimeState | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [newSessionEnvironmentId, setNewSessionEnvironmentId] = useState(LOCAL_ENVIRONMENT_ID);
   const [newSessionCwd, setNewSessionCwd] = useState("");
+  const [fallbackEnvironments, setFallbackEnvironments] = useState<EnvironmentInfo[]>(emptyEnvironments);
+  const environments = useMemo(
+    () => sortEnvironments(snapshot?.environments ?? fallbackEnvironments),
+    [snapshot?.environments, fallbackEnvironments],
+  );
   const [modelOverride, setModelOverride] = useState<SelectedModel | null>(null);
   const [backends, setBackends] = useState<BackendInfo[]>([]);
   const [draftBackend, setDraftBackend] = useState("");
@@ -231,14 +254,36 @@ export function useApplicationController(client: ApplicationClient): Application
     return () => { current = false; };
   }, [client, draftBackend, activeSessionId, configRevision]);
 
-  const loadModels = useCallback(async (cwd: string, generation = generationRef.current) => {
+  useEffect(() => {
+    if (status !== "ready" || snapshot?.environments || !client.environments) return;
+    let current = true;
+    void client.environments().then((items) => {
+      if (!current) return;
+      setFallbackEnvironments(items);
+      data.setEnvironments(items);
+    }).catch(() => {
+      if (current) setFallbackEnvironments(emptyEnvironments);
+    });
+    return () => { current = false; };
+  }, [client, data, snapshot?.environments, status]);
+
+  const modelsCwdFor = useCallback((cwd: string, environmentId?: string) => {
+    if (isRemoteEnvironment(environmentId)) {
+      return data.snapshot?.defaultCwd || snapshot?.defaultCwd || "";
+    }
+    return cwd || data.snapshot?.defaultCwd || snapshot?.defaultCwd || "";
+  }, [data, snapshot?.defaultCwd]);
+
+  const loadModels = useCallback(async (cwd: string, generation = generationRef.current, environmentId?: string) => {
+    const resolvedCwd = modelsCwdFor(cwd, environmentId);
+    if (!resolvedCwd) return null;
     const request = ++modelsRequestRef.current;
-    modelsCwdRef.current = cwd;
-    const value = await data.cached("models", cwd, () => client.models(cwd));
+    modelsCwdRef.current = resolvedCwd;
+    const value = await data.cached("models", resolvedCwd, () => client.models(resolvedCwd));
     if (generation !== generationRef.current || request !== modelsRequestRef.current) return null;
     setModels(value);
     return value;
-  }, [client, data]);
+  }, [client, data, modelsCwdFor]);
 
   const loadSlashCommands = useCallback(async (
     sessionId: string,
@@ -335,6 +380,9 @@ export function useApplicationController(client: ApplicationClient): Application
     }
     const state = live.state;
     const leafId = live.active && live.history ? live.history.leafId : metadata.leafId;
+    const environmentId = normalizeEnvironmentId(state?.environmentId ?? metadata.environmentId ?? metadata.info.environmentId);
+    const activeEnvironmentId = normalizeEnvironmentId(state?.activeEnvironmentId ?? metadata.activeEnvironmentId ?? environmentId);
+    const activeCwd = state?.activeCwd || metadata.activeCwd || metadata.info.cwd || state?.cwd || "";
     const view: WorkbenchSession = (
       sameMessages
       && prev
@@ -345,7 +393,12 @@ export function useApplicationController(client: ApplicationClient): Application
     )
       ? prev.view
       : {
-          sessionId, filePath: metadata.filePath, info: metadata.info,
+          sessionId,
+          environmentId,
+          activeEnvironmentId,
+          activeCwd,
+          filePath: metadata.filePath,
+          info: metadata.info,
           leafId,
           context: { messages: loaded, entryIds, thinkingLevel: state?.thinkingLevel ?? "off",
             model: state?.model ? { provider: state.model.provider, modelId: state.model.id } : null },
@@ -388,6 +441,21 @@ export function useApplicationController(client: ApplicationClient): Application
     await loadSessionStats(sessionId, generation);
   }, [data, loadSessionStats]);
 
+  const refreshEnvironments = useCallback(async () => {
+    if (client.environments) {
+      try {
+        const items = await client.environments();
+        setFallbackEnvironments(items);
+        data.setEnvironments(items);
+        return sortEnvironments(items);
+      } catch {
+        // Fall through to overview refresh.
+      }
+    }
+    const value = await refreshSnapshot();
+    return sortEnvironments(value?.environments ?? []);
+  }, [client, data, refreshSnapshot]);
+
   useEffect(() => data.observe(() => {
     setDataRevision(data.version);
     setSnapshot(data.snapshot);
@@ -407,9 +475,11 @@ export function useApplicationController(client: ApplicationClient): Application
     if (configurationRevisionRef.current !== data.configurationVersion) {
       configurationRevisionRef.current = data.configurationVersion;
       const id = activeSessionRef.current;
-      const cwd = id ? data.session(id)?.metadata.info.cwd : modelsCwdRef.current;
+      const sessionMeta = id ? data.session(id)?.metadata : undefined;
+      const cwd = id ? sessionMeta?.info.cwd : modelsCwdRef.current;
+      const envId = id ? (sessionMeta?.environmentId ?? sessionMeta?.info.environmentId) : LOCAL_ENVIRONMENT_ID;
       const work: Promise<unknown>[] = [];
-      if (cwd && (!id || !data.session(id)?.metadata.info.backend)) work.push(loadModels(cwd));
+      if (cwd && (!id || !sessionMeta?.info.backend)) work.push(loadModels(cwd, generationRef.current, envId));
       if (id) work.push(loadSessionCapabilities(id));
       void Promise.allSettled(work).then((results) => {
         const failure = results.find((result) => result.status === "rejected");
@@ -478,7 +548,9 @@ export function useApplicationController(client: ApplicationClient): Application
     setDraftBackend("");
     setBackends([]);
     setSuggestions([]);
+    setNewSessionEnvironmentId(LOCAL_ENVIRONMENT_ID);
     setNewSessionCwd("");
+    setFallbackEnvironments(emptyEnvironments);
     setModelOverride(null);
     setThinkingOverride("");
     setToolPresetState("default");
@@ -567,7 +639,7 @@ export function useApplicationController(client: ApplicationClient): Application
       if (view) {
         setSessionLoading(false);
         const capabilities = await Promise.allSettled([
-          view.info.backend ? undefined : loadModels(view.info.cwd),
+          view.info.backend ? undefined : loadModels(view.info.cwd, generationRef.current, view.environmentId),
           loadSessionCapabilities(sessionId, true),
         ]);
         if (activeSessionRef.current === sessionId) {
@@ -588,9 +660,30 @@ export function useApplicationController(client: ApplicationClient): Application
     }
   }, [data, scopeOwner, applyCachedSession, loadModels, loadSession, loadSessionCapabilities]);
 
-  const beginNewSession = useCallback((cwd?: string) => {
+  const beginNewSession = useCallback((cwd?: string, environmentId?: string) => {
     selectionRef.current += 1;
-    const nextCwd = cwd?.trim() || sessionView?.info.cwd || newSessionCwd || snapshot?.defaultCwd || "";
+    const currentEnvId = activeSessionRef.current
+      ? normalizeEnvironmentId(
+          runtimeState?.activeEnvironmentId
+          ?? sessionView?.activeEnvironmentId
+          ?? sessionView?.environmentId
+          ?? sessionView?.info.environmentId,
+        )
+      : normalizeEnvironmentId(newSessionEnvironmentId);
+    const nextEnvId = environmentId !== undefined
+      ? normalizeEnvironmentId(environmentId)
+      : currentEnvId;
+    const currentCwd = activeSessionRef.current
+      ? (runtimeState?.activeCwd || sessionView?.activeCwd || sessionView?.info.cwd || "")
+      : newSessionCwd;
+    const nextCwd = resolveNewSessionCwdForSwitch({
+      currentEnvironmentId: currentEnvId,
+      currentCwd: resolveNewSessionCreateCwd(currentCwd, currentEnvId, snapshot?.defaultCwd),
+      targetEnvironmentId: nextEnvId,
+      targetCwd: cwd,
+      localDefaultCwd: snapshot?.defaultCwd,
+      environments,
+    });
     activeSessionRef.current = null;
     data.select(scopeOwner, null);
     setHistoryWindow(null);
@@ -605,6 +698,7 @@ export function useApplicationController(client: ApplicationClient): Application
     setSessionStatsOpen(false);
     setDraftBackend("");
     setSuggestions([]);
+    setNewSessionEnvironmentId(nextEnvId);
     setNewSessionCwd(nextCwd);
     setModelOverride(null);
     setThinkingOverride("");
@@ -613,12 +707,27 @@ export function useApplicationController(client: ApplicationClient): Application
     appliedSessionRef.current = null; setHasStreaming(false);
     setBusy(false);
     setError("");
-    if (nextCwd) {
-      void loadModels(nextCwd).catch((modelsError) => {
+    if (nextCwd || isRemoteEnvironment(nextEnvId)) {
+      void loadModels(nextCwd, generationRef.current, nextEnvId).catch((modelsError) => {
         if (activeSessionRef.current === null) setError(errorMessage(modelsError));
       });
     }
-  }, [data, scopeOwner, loadModels, models, newSessionCwd, sessionView?.info.cwd, snapshot?.defaultCwd]);
+  }, [
+    data,
+    environments,
+    scopeOwner,
+    loadModels,
+    newSessionCwd,
+    newSessionEnvironmentId,
+    runtimeState?.activeCwd,
+    runtimeState?.activeEnvironmentId,
+    sessionView?.activeCwd,
+    sessionView?.activeEnvironmentId,
+    sessionView?.environmentId,
+    sessionView?.info.cwd,
+    sessionView?.info.environmentId,
+    snapshot?.defaultCwd,
+  ]);
 
   const runCompact = useCallback(async (sessionId: string, customInstructions = "") => {
     const finishActivity = data.beginLocalActivity(sessionId);
@@ -640,7 +749,7 @@ export function useApplicationController(client: ApplicationClient): Application
     const view = await loadSession(sessionId);
     if (!view) return;
     const capabilities = await Promise.allSettled([
-      loadModels(view.info.cwd),
+      loadModels(view.info.cwd, generationRef.current, view.environmentId),
       loadSessionCapabilities(sessionId),
     ]);
     const failure = capabilities.find((result) => result.status === "rejected");
@@ -763,8 +872,11 @@ export function useApplicationController(client: ApplicationClient): Application
 
       if (!sessionID) {
         if (behavior !== "prompt") throw new Error("请先打开会话");
+        const targetEnvId = normalizeEnvironmentId(newSessionEnvironmentId);
+        const targetCwd = resolveNewSessionCreateCwd(newSessionCwd, targetEnvId, snapshot.defaultCwd);
         const created = await client.createSession({
-          cwd: newSessionCwd || snapshot.defaultCwd,
+          cwd: targetCwd,
+          ...(isRemoteEnvironment(targetEnvId) ? { environmentId: targetEnvId } : {}),
           ...(newSessionModel ? {
             provider: newSessionModel.provider,
             modelId: newSessionModel.modelId,
@@ -779,8 +891,13 @@ export function useApplicationController(client: ApplicationClient): Application
           activeSessionRef.current = sessionID;
           data.select(scopeOwner, sessionID);
           setActiveSessionId(sessionID);
+          const resolvedEnvId = normalizeEnvironmentId(created.environmentId ?? targetEnvId);
           setRuntimeState({
             sessionId: sessionID,
+            environmentId: resolvedEnvId,
+            activeEnvironmentId: resolvedEnvId,
+            activeCwd: targetCwd,
+            cwd: targetCwd,
             backend: backend || undefined,
             thinkingLevel: created.thinkingLevel,
             model: created.model ? {
@@ -870,6 +987,7 @@ export function useApplicationController(client: ApplicationClient): Application
     backend,
     runtimeState?.backendCapabilities?.steer,
     newSessionCwd,
+    newSessionEnvironmentId,
     draftThinking.requested,
     handleBuiltinSlashCommand,
     loadSession,
@@ -988,14 +1106,14 @@ export function useApplicationController(client: ApplicationClient): Application
     }
   }, [client, data]);
 
-  const browseDirectories = useCallback((path = "") => {
-    return client.browseDirectories(path);
-  }, [client, data]);
+  const browseDirectories = useCallback((path = "", environmentId?: string) => {
+    return client.browseDirectories(path, environmentId);
+  }, [client]);
 
-  const addProject = useCallback(async (path: string) => {
+  const addProject = useCallback(async (path: string, environmentId?: string) => {
     setError("");
     try {
-      const project = await client.addProject(path);
+      const project = await client.addProject(path, environmentId);
       await refreshSnapshot();
       return project;
     } catch (projectError) {
@@ -1004,33 +1122,99 @@ export function useApplicationController(client: ApplicationClient): Application
     }
   }, [client, refreshSnapshot]);
 
-  const removeProject = useCallback(async (path: string) => {
+  const removeProject = useCallback(async (path: string, environmentId?: string) => {
     setError("");
     try {
-      await client.removeProject(path);
+      await client.removeProject(path, environmentId);
       const value = await refreshSnapshot();
-      if (!activeSessionRef.current && sameProjectPath(newSessionCwd, path)) {
-        const fallback = value?.projects[0]?.path || value?.defaultCwd || "";
-        setNewSessionCwd(fallback);
-        if (fallback) await loadModels(fallback);
+      if (!activeSessionRef.current && sameProject(newSessionCwd, newSessionEnvironmentId, path, environmentId)) {
+        const fallbackProject = value?.projects[0];
+        const fallbackEnv = normalizeEnvironmentId(fallbackProject?.environmentId);
+        const fallbackPath = resolveNewSessionCreateCwd(fallbackProject?.path || "", fallbackEnv, value?.defaultCwd);
+        setNewSessionEnvironmentId(fallbackEnv);
+        setNewSessionCwd(fallbackPath);
+        if (fallbackPath || isRemoteEnvironment(fallbackEnv)) await loadModels(fallbackPath, generationRef.current, fallbackEnv);
       }
     } catch (projectError) {
       setError(errorMessage(projectError));
       throw projectError;
     }
-  }, [client, loadModels, newSessionCwd, refreshSnapshot]);
+  }, [client, loadModels, newSessionCwd, newSessionEnvironmentId, refreshSnapshot]);
 
-  const changeWorkingDirectory = useCallback(async (path: string) => {
+  const changeWorkingDirectory = useCallback(async (path: string, environmentId?: string) => {
     if (activeSessionRef.current) return;
     setError("");
+    const nextEnvId = environmentId !== undefined
+      ? normalizeEnvironmentId(environmentId)
+      : normalizeEnvironmentId(newSessionEnvironmentId);
+    setNewSessionEnvironmentId(nextEnvId);
     setNewSessionCwd(path);
     try {
-      await loadModels(path);
+      await loadModels(path, generationRef.current, nextEnvId);
     } catch (directoryError) {
       setError(errorMessage(directoryError));
       throw directoryError;
     }
-  }, [loadModels]);
+  }, [loadModels, newSessionEnvironmentId]);
+
+  const switchEnvironment = useCallback(async (environmentId: string, cwd?: string) => {
+    setError("");
+    const targetEnvId = normalizeEnvironmentId(environmentId);
+    const targetCwd = cwd?.trim() || "";
+    const sessionID = activeSessionRef.current;
+    if (!sessionID) {
+      const nextCwd = resolveNewSessionCwdForSwitch({
+        currentEnvironmentId: newSessionEnvironmentId,
+        currentCwd: newSessionCwd,
+        targetEnvironmentId: targetEnvId,
+        targetCwd,
+        localDefaultCwd: snapshot?.defaultCwd,
+        environments,
+      });
+      setNewSessionEnvironmentId(targetEnvId);
+      setNewSessionCwd(nextCwd);
+      try {
+        await loadModels(nextCwd, generationRef.current, targetEnvId);
+      } catch (modelsError) {
+        setError(errorMessage(modelsError));
+        throw modelsError;
+      }
+      return;
+    }
+    if (backend) {
+      const err = new Error("外部 Agent 会话不支持切换执行环境");
+      setError(err.message);
+      throw err;
+    }
+    if (busy) {
+      const err = new Error("当前任务正在运行，请等待空闲后再切换执行环境");
+      setError(err.message);
+      throw err;
+    }
+    try {
+      const command: SwitchEnvironmentCommand = {
+        type: "switch_environment",
+        environmentId: targetEnvId,
+        ...(targetCwd ? { cwd: targetCwd } : {}),
+      };
+      const result = await client.dispatch<SwitchEnvironmentResult>(sessionID, command);
+      if (result?.error) {
+        throw new Error(result.error);
+      }
+      const nextEnvId = normalizeEnvironmentId(result?.environmentId || targetEnvId);
+      const nextCwd = result?.cwd || targetCwd;
+      setRuntimeState((current) => ({
+        ...current,
+        activeEnvironmentId: nextEnvId,
+        ...(nextCwd ? { activeCwd: nextCwd } : {}),
+      }));
+      data.invalidateSession(sessionID, true);
+      await loadSession(sessionID, generationRef.current, "", true);
+    } catch (switchError) {
+      setError(errorMessage(switchError));
+      throw switchError;
+    }
+  }, [backend, busy, client, data, environments, loadModels, loadSession, newSessionCwd, newSessionEnvironmentId, snapshot?.defaultCwd]);
 
   const compact = useCallback(async (customInstructions?: string) => {
     const sessionID = activeSessionRef.current;
@@ -1225,8 +1409,8 @@ export function useApplicationController(client: ApplicationClient): Application
     if (!id) return Promise.reject(new Error("请选择会话"));
     return data.nodes(id, query);
   }, [data]);
-  const loadDirectory = useCallback(async (project: string, search = "", more = false, force = false) => {
-    try { return await data.loadDirectory(project, search, more, force); }
+  const loadDirectory = useCallback(async (project: string, search = "", more = false, force = false, environmentId?: string) => {
+    try { return await data.loadDirectory(project, search, more, force, environmentId); }
     catch (error) { setError(errorMessage(error)); throw error; }
   }, [data]);
 
@@ -1234,8 +1418,24 @@ export function useApplicationController(client: ApplicationClient): Application
     try { await data.loadProjects(); }
     catch (error) { setError(errorMessage(error)); throw error; }
   }, [data]);
-  const directory = useCallback((project: string, search = "") => data.directory(project, search), [data]);
-  const watchDirectory = useCallback((project: string, search = "") => data.watchDirectory(project, search), [data]);
+  const directory = useCallback((project: string, search = "", environmentId?: string) => data.directory(project, search, environmentId), [data]);
+  const watchDirectory = useCallback((project: string, search = "", environmentId?: string) => data.watchDirectory(project, search, environmentId), [data]);
+
+  const sessionEnvironmentId = activeSessionId
+    ? normalizeEnvironmentId(sessionView?.environmentId ?? sessionView?.info.environmentId ?? runtimeState?.environmentId)
+    : normalizeEnvironmentId(newSessionEnvironmentId);
+  const activeEnvironmentId = activeSessionId
+    ? normalizeEnvironmentId(
+        runtimeState?.activeEnvironmentId
+        ?? sessionView?.activeEnvironmentId
+        ?? runtimeState?.environmentId
+        ?? sessionView?.environmentId
+        ?? sessionView?.info.environmentId,
+      )
+    : normalizeEnvironmentId(newSessionEnvironmentId);
+  const workingDirectory = activeSessionId
+    ? runtimeState?.activeCwd || sessionView?.activeCwd || sessionView?.info.cwd || runtimeState?.cwd || ""
+    : newSessionCwd;
 
   return {
     data,
@@ -1252,15 +1452,17 @@ export function useApplicationController(client: ApplicationClient): Application
     status,
     error: error || (backend && activeSessionId ? data.session(activeSessionId)?.live.errorMessage || "" : ""),
     snapshot,
+    environments,
+    refreshEnvironments,
     models, backend, backends, chooseBackend, backendLoading,
     sessionView,
     sessionLoading,
     sessionRefreshing,
     runtimeState,
     activeSessionId,
-    workingDirectory: activeSessionId
-      ? sessionView?.info.cwd ?? runtimeState?.cwd ?? ""
-      : newSessionCwd,
+    activeEnvironmentId,
+    sessionEnvironmentId,
+    workingDirectory,
     selectedModel,
     thinkingLevel,
     toolPreset,
@@ -1287,6 +1489,7 @@ export function useApplicationController(client: ApplicationClient): Application
     setToolPreset: changeToolPreset,
     browseDirectories,
     setWorkingDirectory: changeWorkingDirectory,
+    switchEnvironment,
     compact,
     reload,
     copyLastAssistant,

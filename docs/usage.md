@@ -28,6 +28,7 @@ TUI 常用命令：
 | 命令 | 用途 |
 |---|---|
 | `/model`、`/thinking` | 选择模型与推理级别 |
+| `/env` | 查看可用执行环境或切换当前会话的活跃环境与工作目录 |
 | `/login`、`/logout` | 管理 Provider 凭据 |
 | `/new`、`/resume` | 新建或打开会话 |
 | `/tree`、`/fork`、`/clone` | 浏览和派生会话 |
@@ -47,12 +48,12 @@ TUI 常用命令：
 Web、桌面和移动端默认使用原生 pi-go，也可通过 ACP 接入 Antigravity 或 OpenCode。
 移动端只连接远程主机。TUI 和 JSONL RPC 仅支持原生 Agent。
 
-1. 在主机上安装所选 CLI。Antigravity 用 `agy acp --login` 登录，OpenCode 用 `opencode auth login`。已有登录可复用。
+1. 在运行 Core 的主机上安装并登录一次所选 CLI（远端执行环境无需安装）。Antigravity 用 `agy acp --login` 登录，OpenCode 用 `opencode auth login`。已有登录可复用。
 2. 在「设置 → 外部 Agent」勾选「用于新对话」，检测连接，按需设置默认模型。
 3. 在新对话的模型菜单里选择后端和模型。首次发送即锁定后端，之后仍可切换该后端支持的模型和推理强度。
 
 关闭「用于新对话」不影响已有会话。完整对话由外部 Agent 保存，pi-go 只保存会话索引和统计。
-启动外部 Agent 时，pi-go 会通过追加指令提供宿主说明、本地文档路径与受信任的 `APPEND_SYSTEM.md`（不覆盖基础提示，也不重复注入项目 `AGENTS.md`）；变量与实时状态查询见[版本、运行状态与本地源码](self-knowledge.md)。
+启动外部 Agent 时，pi-go 会通过追加指令提供宿主说明、本地文档路径、多环境入口指引与受信任的 `APPEND_SYSTEM.md`（不覆盖基础提示，也不重复注入项目 `AGENTS.md`）；当会话指向远端执行环境时，外部 Agent 在控制面本地隔离 scratch 目录启动，通过 `"$PI_EXECUTABLE" env ...` 跨环境操作目标机器。变量与实时状态查询见[版本、运行状态与本地源码](self-knowledge.md)和[执行环境与多机协作](environments.md)。
 删除会话时，若外部 Agent 握手声明支持 `session/delete`（如 OpenCode），会同步删除远端会话；否则界面显示“从 pi-go 移除”，仅删除本地绑定。
 运行期间继续发送消息遵循「设置 → 输入 → 任务运行时发送」的设置：支持运行中插话的外部 Agent（如 Antigravity 1.5+、OpenCode 2.4+）可直接插入当前运行，否则自动排入 Follow-up 队列在当前轮结束后顺序发送（支持 `/clear-queue` 清空等待队列）。
 外部会话在对话末尾且服务端声明 `session/fork` 时支持直接分支（含 `/clone`），不支持从历史消息中间分支。
@@ -67,6 +68,18 @@ pi-go run --backend opencode --model "$MODEL_ID" -p "检查项目结构"
 pi-go run --resume "$SESSION_ID" -p "继续修复"
 ```
 
+## 执行环境与多机命令
+
+```sh
+pi-go env list
+pi-go env add --id dev-linux --driver ssh --host dev.example.com --user ubuntu --cwd /srv/app
+pi-go env exec dev-linux -- uname -a
+pi-go env cp local:./README.md dev-linux:/tmp/README.md
+pi-go worker --hub https://hub.example.com --token "$PI_WORKER_TOKEN" --id mac-box
+```
+
+完整的多机接入、零预装 SSH/Docker 驱动、反向 Worker 配对及单会话跨环境切换见[执行环境与多机协作](environments.md)。
+
 ## 上下文与历史
 
 ```sh
@@ -76,8 +89,7 @@ pi-go session --id <session-id> history read --view dialogue
 pi-go session --file /path/to/session.jsonl history search '关键词'
 ```
 
-模型也可从 bash 使用 `"$PI_EXECUTABLE" session` 查询当前会话、提交短交接后换窗，或请求
-当前 Agent 准备并提交交接。新窗口保留最新交接和未处理输入，原始历史仍可按 entry ID 读取。
+原生会话中的模型通过内置 `pi-go` 控制工具查询当前会话、提交短交接后换窗，或请求当前 Agent 准备并提交交接（外部 ACP 会话通过 `"$PI_EXECUTABLE" session`）。新窗口保留最新交接和未处理输入，原始历史仍可按 entry ID 读取。
 运行中的请求先返回 accepted，交接提交在工具批次落盘后生效；通过 `context status` 检查结果。完整命令与语义见
 [上下文管理与历史读取](context-management.md)。
 

@@ -1,0 +1,207 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
+)
+
+func environmentRoutes(mux *http.ServeMux, api application.API) {
+	mux.HandleFunc("GET /api/v1/environments", handleEnvironmentsList(api))
+	mux.HandleFunc("POST /api/v1/environments", handleEnvironmentSave(api))
+	mux.HandleFunc("PUT /api/v1/environments/{id}", handleEnvironmentSave(api))
+	mux.HandleFunc("DELETE /api/v1/environments/{id}", handleEnvironmentDelete(api))
+	mux.HandleFunc("POST /api/v1/environments/{id}/test", handleEnvironmentTestByID(api))
+	mux.HandleFunc("POST /api/v1/environments/test", handleEnvironmentTestConfig(api))
+	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api))
+	mux.HandleFunc("GET /api/v1/environments/worker-ws", handleWorkerWebSocket(api))
+}
+
+func handleEnvironmentsList(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, _ *http.Request) {
+		envs := api.ListEnvironments()
+		if envs == nil {
+			envs = []env.Info{}
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"environments": envs})
+	}
+}
+
+func handleEnvironmentSave(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var cfg env.Config
+		if err := json.Unmarshal(body, &cfg); err != nil {
+			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+			return
+		}
+		pathID := strings.TrimSpace(request.PathValue("id"))
+		if pathID != "" {
+			if strings.TrimSpace(cfg.ID) == "" {
+				cfg.ID = pathID
+			} else if strings.TrimSpace(cfg.ID) != pathID {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("environment id in path does not match body"))
+				return
+			}
+		}
+		info, err := api.SaveEnvironment(request.Context(), cfg)
+		if err != nil {
+			writeEnvironmentError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"environment": info})
+	}
+}
+
+func handleEnvironmentDelete(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		id := strings.TrimSpace(request.PathValue("id"))
+		if err := api.DeleteEnvironment(request.Context(), id); err != nil {
+			writeEnvironmentError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"deleted": true})
+	}
+}
+
+func handleEnvironmentTestByID(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		id := strings.TrimSpace(request.PathValue("id"))
+		info, err := api.TestEnvironment(request.Context(), id)
+		if err != nil {
+			writeEnvironmentTestError(writer, info, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"environment": info})
+	}
+}
+
+func handleEnvironmentTestConfig(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var cfg env.Config
+		if err := json.Unmarshal(body, &cfg); err != nil {
+			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+			return
+		}
+		info, err := api.TestEnvironmentConfig(request.Context(), cfg)
+		if err != nil {
+			writeEnvironmentTestError(writer, info, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"environment": info})
+	}
+}
+
+func handleWorkerPairingToken(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var cfg env.Config
+		if err := json.Unmarshal(body, &cfg); err != nil {
+			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
+			return
+		}
+		token, info, err := api.CreateWorkerPairingToken(request.Context(), cfg)
+		if err != nil {
+			writeEnvironmentError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"token": token, "environment": info})
+	}
+}
+
+func handleWorkerWebSocket(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		api.AcceptWorkerWebSocket(writer, request)
+	}
+}
+
+func queryEnvID(request *http.Request) string {
+	query := request.URL.Query()
+	if value := strings.TrimSpace(query.Get("env")); value != "" {
+		return value
+	}
+	return strings.TrimSpace(query.Get("environmentId"))
+}
+
+func resolveEnvID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return env.LocalID, nil
+	}
+	if err := env.ValidateID(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+func writeEnvironmentErrorIfMatched(writer http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, env.ErrInvalidConfig), errors.Is(err, env.ErrUnsupported):
+		writeAPIError(writer, http.StatusBadRequest, err)
+		return true
+	case errors.Is(err, env.ErrNotFound):
+		writeAPIError(writer, http.StatusNotFound, err)
+		return true
+	case errors.Is(err, env.ErrAccessDenied):
+		writeAPIError(writer, http.StatusForbidden, err)
+		return true
+	case errors.Is(err, env.ErrOffline):
+		writeAPIError(writer, http.StatusServiceUnavailable, err)
+		return true
+	default:
+		return false
+	}
+}
+
+func writeEnvironmentError(writer http.ResponseWriter, err error) {
+	if writeEnvironmentErrorIfMatched(writer, err) {
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeAPIError(writer, http.StatusNotFound, err)
+		return
+	}
+	writeAPIError(writer, http.StatusInternalServerError, err)
+}
+
+func writeEnvironmentTestError(writer http.ResponseWriter, info env.Info, err error) {
+	switch {
+	case errors.Is(err, env.ErrInvalidConfig), errors.Is(err, env.ErrUnsupported):
+		writeAPIError(writer, http.StatusBadRequest, err)
+	case errors.Is(err, env.ErrNotFound):
+		writeAPIError(writer, http.StatusNotFound, err)
+	case errors.Is(err, env.ErrAccessDenied):
+		writeAPIError(writer, http.StatusForbidden, err)
+	case errors.Is(err, env.ErrOffline):
+		if info.ID != "" {
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]any{"error": err.Error(), "environment": info})
+			return
+		}
+		writeAPIError(writer, http.StatusServiceUnavailable, err)
+	default:
+		if info.ID != "" {
+			writeJSON(writer, http.StatusBadGateway, map[string]any{"error": err.Error(), "environment": info})
+			return
+		}
+		writeAPIError(writer, http.StatusBadGateway, err)
+	}
+}

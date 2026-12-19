@@ -5,19 +5,22 @@ import (
 	"encoding/json"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 type ApplicationReadRequest struct {
-	Project      string `json:"project,omitempty"`
-	Search       string `json:"search,omitempty"`
-	Cursor       string `json:"cursor,omitempty"`
-	Limit        int    `json:"limit,omitempty"`
-	SessionLimit int    `json:"sessionLimit,omitempty"`
+	EnvironmentID string `json:"environmentId,omitempty"`
+	Project       string `json:"project,omitempty"`
+	Search        string `json:"search,omitempty"`
+	Cursor        string `json:"cursor,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	SessionLimit  int    `json:"sessionLimit,omitempty"`
 }
 
 type Overview struct {
 	AgentDir          string               `json:"agentDir"`
 	DefaultCWD        string               `json:"defaultCwd"`
+	Environments      []env.Info           `json:"environments,omitempty"`
 	Projects          []ProjectInfo        `json:"projects"`
 	SessionCount      int                  `json:"sessionCount"`
 	RunningSessionIDs []string             `json:"runningSessionIds"`
@@ -53,7 +56,8 @@ func ReadApplicationResource(api application.API, kind string, query Application
 			return ResourceResponse{}, err
 		}
 		result, err := resourceResponse(Overview{AgentDir: value.AgentDir, DefaultCWD: value.DefaultCWD,
-			Projects: projectsFromApplication(value.Projects), SessionCount: value.SessionCount, RunningSessionIDs: value.RunningSessionIDs,
+			Environments: value.Environments,
+			Projects:     projectsFromApplication(value.Projects), SessionCount: value.SessionCount, RunningSessionIDs: value.RunningSessionIDs,
 			Directory: projectDirectoryPage(value.Directory)}, known)
 		// This is a synchronization anchor, independent of the validated data.
 		result.Cursor = EncodeEventCursor(value.Cursor)
@@ -69,7 +73,7 @@ func ReadApplicationResource(api application.API, kind string, query Application
 				return ResourceResponse{}, ErrInvalidRequest
 			}
 		}
-		value, err := api.ReadProjectDirectory(application.ProjectDirectoryQuery{Cursor: cursor, Limit: query.Limit, SessionLimit: query.SessionLimit})
+		value, err := api.ReadProjectDirectory(application.ProjectDirectoryQuery{EnvironmentID: query.EnvironmentID, Cursor: cursor, Limit: query.Limit, SessionLimit: query.SessionLimit})
 		if err != nil {
 			return ResourceResponse{}, err
 		}
@@ -85,7 +89,7 @@ func ReadApplicationResource(api application.API, kind string, query Application
 				return ResourceResponse{}, ErrInvalidRequest
 			}
 		}
-		value, err := api.ReadSessionDirectory(application.SessionDirectoryQuery{Project: query.Project, Search: query.Search, Cursor: cursor, Limit: query.Limit})
+		value, err := api.ReadSessionDirectory(application.SessionDirectoryQuery{EnvironmentID: query.EnvironmentID, Project: query.Project, Search: query.Search, Cursor: cursor, Limit: query.Limit})
 		if err != nil {
 			return ResourceResponse{}, err
 		}

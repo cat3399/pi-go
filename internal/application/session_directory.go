@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -22,10 +23,11 @@ type SessionDirectoryCursor struct {
 }
 
 type SessionDirectoryQuery struct {
-	Project string
-	Search  string
-	Cursor  *SessionDirectoryCursor
-	Limit   int
+	EnvironmentID string
+	Project       string
+	Search        string
+	Cursor        *SessionDirectoryCursor
+	Limit         int
 }
 
 type SessionDirectoryPage struct {
@@ -42,6 +44,7 @@ type Overview struct {
 	Cursor            EventCursor
 	AgentDir          string
 	DefaultCWD        string
+	Environments      []env.Info
 	Projects          []ProjectInfo
 	SessionCount      int
 	RunningSessionIDs []string
@@ -58,7 +61,7 @@ func (s *Service) ReadOverview() (Overview, error) {
 	if err != nil {
 		return Overview{}, err
 	}
-	index, err := s.projectDirectoryIndex(projects, sessions)
+	index, err := s.projectDirectoryIndex("", projects, sessions)
 	if err != nil {
 		return Overview{}, err
 	}
@@ -66,18 +69,22 @@ func (s *Service) ReadOverview() (Overview, error) {
 	if err != nil {
 		return Overview{}, err
 	}
-	return Overview{Cursor: cursor, AgentDir: s.AgentDir(), DefaultCWD: s.DefaultCWD(), Projects: projects[:len(directory.Projects)],
-		SessionCount: len(sessions), RunningSessionIDs: s.RunningIDs(), Directory: directory}, nil
+	return Overview{
+		Cursor: cursor, AgentDir: s.AgentDir(), DefaultCWD: s.DefaultCWD(),
+		Environments: s.ListEnvironments(),
+		Projects:     projects[:len(directory.Projects)],
+		SessionCount: len(sessions), RunningSessionIDs: s.RunningIDs(), Directory: directory,
+	}, nil
 }
 
 type directoryIndex struct {
-	project, search, version string
-	sessions                 []SessionInfo
-	bytes                    int64
-	expires                  time.Time
-	used                     uint64
-	projectIndex             bool
-	projects                 []ProjectInfo
+	envID, project, search, version string
+	sessions                        []SessionInfo
+	bytes                           int64
+	expires                         time.Time
+	used                            uint64
+	projectIndex                    bool
+	projects                        []ProjectInfo
 }
 
 type directoryCache struct {
@@ -94,9 +101,19 @@ func (s *Service) ReadSessionDirectory(query SessionDirectoryQuery) (SessionDire
 	if query.Limit == 0 {
 		query.Limit = 50
 	}
+	envFilter := strings.TrimSpace(query.EnvironmentID)
+	if envFilter != "" {
+		if err := env.ValidateID(envFilter); err != nil {
+			return SessionDirectoryPage{}, session.ErrInvalidReadQuery
+		}
+		envFilter = env.NormalizeID(envFilter)
+	}
 	project, search := "", strings.ToLower(strings.TrimSpace(query.Search))
 	if query.Project != "" {
-		project = projectPathKey(cleanPathKey(query.Project))
+		if envFilter == "" {
+			envFilter = env.LocalID
+		}
+		project = s.projectKeyInEnv(envFilter, "", query.Project)
 	}
 	var index *directoryIndex
 	if query.Cursor != nil {
@@ -112,7 +129,7 @@ func (s *Service) ReadSessionDirectory(query SessionDirectoryQuery) (SessionDire
 			index = nil
 		}
 		s.directoryCache.mu.Unlock()
-		if index != nil && (index.projectIndex || index.project != project || index.search != search) {
+		if index != nil && (index.projectIndex || index.envID != envFilter || index.project != project || index.search != search) {
 			return SessionDirectoryPage{}, session.ErrInvalidReadQuery
 		}
 	}
@@ -123,7 +140,11 @@ func (s *Service) ReadSessionDirectory(query SessionDirectoryQuery) (SessionDire
 		}
 		filtered := make([]SessionInfo, 0, len(values))
 		for _, value := range values {
-			if project != "" && projectPathKey(cleanPathKey(value.CWD)) != project {
+			valueEnv := env.NormalizeID(value.EnvironmentID)
+			if envFilter != "" && valueEnv != envFilter {
+				continue
+			}
+			if project != "" && s.projectKeyInEnv(valueEnv, "", value.CWD) != project {
 				continue
 			}
 			if search != "" && !strings.Contains(strings.ToLower(value.Name+"\n"+value.FirstMessage+"\n"+value.ID), search) {
@@ -131,23 +152,23 @@ func (s *Service) ReadSessionDirectory(query SessionDirectoryQuery) (SessionDire
 			}
 			filtered = append(filtered, value)
 		}
-		index = &directoryIndex{project: project, search: search, sessions: filtered, expires: time.Now().Add(directoryIndexLifetime)}
+		index = &directoryIndex{envID: envFilter, project: project, search: search, sessions: filtered, expires: time.Now().Add(directoryIndexLifetime)}
 		hash := sha256.New()
 		// Struct encoding is deterministic. Include query identity even when two
 		// filters happen to select the same rows.
 		if err := json.NewEncoder(hash).Encode(struct {
-			Project, Search string
-			Sessions        []SessionInfo
-		}{project, search, filtered}); err != nil {
+			EnvID, Project, Search string
+			Sessions               []SessionInfo
+		}{envFilter, project, search, filtered}); err != nil {
 			return SessionDirectoryPage{}, err
 		}
 		index.version = hex.EncodeToString(hash.Sum(nil))
 		if query.Cursor != nil && index.version != query.Cursor.Index {
 			return SessionDirectoryPage{}, session.ErrReadCursorUnavailable
 		}
-		index.bytes = 256 + int64(len(project)+len(search)+cap(filtered)*160)
+		index.bytes = 256 + int64(len(envFilter)+len(project)+len(search)+cap(filtered)*160)
 		for _, value := range filtered {
-			index.bytes += int64(len(value.Path) + len(value.ID) + len(value.CWD) + len(value.Name) + len(value.FirstMessage) + len(value.ParentSessionID))
+			index.bytes += int64(len(value.EnvironmentID) + len(value.Path) + len(value.ID) + len(value.CWD) + len(value.Name) + len(value.FirstMessage) + len(value.ParentSessionID))
 		}
 		s.directoryCache.retain(index)
 	}

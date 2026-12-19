@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	protocolv1 "github.com/cat3399/pi-go/internal/protocol/v1"
 	"github.com/cat3399/pi-go/internal/session"
 )
@@ -271,7 +272,20 @@ func ReadSessionResource(ctx context.Context, api application.API, id, kind stri
 		if err != nil {
 			return ResourceResponse{}, err
 		}
-		return resourceResponse(map[string]any{"sessionId": id, "version": sessionVersion(value.Version), "info": SessionInfoFromApplication(value.Info), "filePath": value.FilePath, "leafId": value.LeafID, "latestUsage": usage}, known)
+		envID := env.NormalizeID(value.Info.EnvironmentID)
+		activeEnvID := envID
+		if value.ActiveEnvironmentID != "" {
+			activeEnvID = env.NormalizeID(value.ActiveEnvironmentID)
+		}
+		activeCWD := value.ActiveCWD
+		if activeCWD == "" {
+			activeCWD = value.Info.CWD
+		}
+		return resourceResponse(map[string]any{
+			"sessionId": id, "environmentId": envID, "activeEnvironmentId": activeEnvID, "activeCwd": activeCWD,
+			"version": sessionVersion(value.Version), "info": SessionInfoFromApplication(value.Info),
+			"filePath": value.FilePath, "leafId": value.LeafID, "latestUsage": usage,
+		}, known)
 	case "live":
 		value, active, err := api.ReadLiveSession(id)
 		if err != nil {

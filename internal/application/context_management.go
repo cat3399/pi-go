@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/control"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -43,13 +44,38 @@ type SessionControlTarget interface {
 	Dispatch(ctx context.Context, command Command) (CommandResult, error)
 }
 
+// SessionControlExecutor is an optional capability interface implemented by
+// SessionControlTarget implementations to execute in-process control commands
+// (such as `env`, `session`, `docs`, `skill`, `artifact`) directly against
+// Core's pooled *env.Manager and live session state.
+type SessionControlExecutor interface {
+	ExecuteControl(ctx context.Context, args []string, stdin string, report func(string)) (string, error)
+}
+
+var (
+	_ SessionControlTarget   = SessionContextAccess{}
+	_ SessionControlExecutor = SessionContextAccess{}
+	_ SessionControlTarget   = externalControlAccess{}
+	_ SessionControlExecutor = externalControlAccess{}
+)
+
 // SessionContextAccess is a borrowed typed view of one already-owned session.
 // It does not create a Runtime, hold a second transcript, or control lifecycle.
 // The CLI's local connection uses the same commands as ApplicationSession.
-type SessionContextAccess struct{ current *agent.AgentSession }
+type SessionContextAccess struct {
+	current        *agent.AgentSession
+	executeControl func(ctx context.Context, args []string, stdin string, report func(string)) (string, error)
+}
 
 func BorrowSessionContext(current *agent.AgentSession) SessionContextAccess {
 	return SessionContextAccess{current: current}
+}
+
+func BorrowSessionContextWithControl(
+	current *agent.AgentSession,
+	executeControl func(ctx context.Context, args []string, stdin string, report func(string)) (string, error),
+) SessionContextAccess {
+	return SessionContextAccess{current: current, executeControl: executeControl}
 }
 
 func (a SessionContextAccess) SessionID() string { return a.current.SessionManager().SessionID() }
@@ -70,9 +96,21 @@ func (a SessionContextAccess) Dispatch(ctx context.Context, command Command) (Co
 	case ContextStatusCommand:
 		status, err := a.current.ContextStatus()
 		return ContextStatusResult{Status: status}, err
+	case SwitchEnvironmentCommand:
+		result, err := a.current.SwitchEnvironment(ctx, value.EnvironmentID, value.CWD)
+		return SwitchEnvironmentResult{Result: result}, err
 	default:
 		return nil, fmt.Errorf("%w: unsupported context command", ErrInvalidCommand)
 	}
+}
+
+func (a SessionContextAccess) ExecuteControl(ctx context.Context, args []string, stdin string, report func(string)) (string, error) {
+	if a.executeControl != nil {
+		return a.executeControl(ctx, args, stdin, report)
+	}
+	return control.Execute(normalizeContext(ctx), control.Deps{
+		Session: &serviceNativeControlSession{current: a.current},
+	}, args, stdin, report)
 }
 
 func (s *Service) ReadHistoryView(id string, query session.HistoryViewQuery) (session.HistoryView, error) {

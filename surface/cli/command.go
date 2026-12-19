@@ -41,6 +41,10 @@ func (c CommandLine) Run(args []string, stdin io.Reader, stdout, stderr io.Write
 		return c.runTask(ctx, args[1:], stdout, stderr)
 	case "models":
 		return c.runModels(ctx, args[1:], stdout, stderr)
+	case "env":
+		return c.runEnv(ctx, args[1:], stdin, stdout, stderr)
+	case "worker":
+		return c.runWorker(ctx, args[1:], stdout, stderr)
 	case "session":
 		return c.runSession(ctx, args[1:], stdin, stdout, stderr)
 	case "tui":
@@ -57,7 +61,7 @@ func (c CommandLine) Run(args []string, stdin io.Reader, stdout, stderr io.Write
 }
 
 func (c CommandLine) productionConfig() app.ProductionConfig {
-	return app.ProductionConfig{AttachSession: AttachSession, SourceBundles: c.SourceBundles}
+	return app.ProductionConfig{SourceBundles: c.SourceBundles}
 }
 
 func commandName(build product.BuildInfo) string {
@@ -75,6 +79,8 @@ Commands:
   tui      Run the interactive terminal surface
   web      Serve the WebUI and application API
   rpc      Run the JSONL automation adapter
+  env      Manage and operate across execution environments
+  worker   Connect this host as a reverse-tunneled worker environment
   session  Read history and manage the current context
   models   Update installed built-in model data
   update   Update this installation's surface

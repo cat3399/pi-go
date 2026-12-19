@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
@@ -24,14 +24,15 @@ const (
 var ErrPreviewTooLarge = errors.New("file too large for preview")
 
 type FilePreview struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	MIMEType  string `json:"mimeType"`
-	Language  string `json:"language"`
-	Size      int64  `json:"size"`
-	Content   string `json:"content,omitempty"`
-	SourceURL string `json:"sourceUrl,omitempty"`
+	EnvironmentID string `json:"environmentId,omitempty"`
+	Path          string `json:"path"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	MIMEType      string `json:"mimeType"`
+	Language      string `json:"language"`
+	Size          int64  `json:"size"`
+	Content       string `json:"content,omitempty"`
+	SourceURL     string `json:"sourceUrl,omitempty"`
 }
 
 var fileLanguageByExtension = map[string]string{
@@ -99,13 +100,24 @@ var downloadMIMEByExtension = map[string]string{
 	"apk":   "application/vnd.android.package-archive",
 }
 
+func fileBaseName(p string) string {
+	trimmed := strings.TrimRight(p, `/\`)
+	if trimmed == "" {
+		return filepath.Base(p)
+	}
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
 func FileExtension(path string) string {
-	base := strings.ToLower(filepath.Base(path))
+	base := strings.ToLower(fileBaseName(path))
 	return strings.TrimPrefix(filepath.Ext(base), ".")
 }
 
 func FileLanguage(path string) string {
-	base := strings.ToLower(filepath.Base(path))
+	base := strings.ToLower(fileBaseName(path))
 	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
 		return "dockerfile"
 	}
@@ -153,19 +165,28 @@ func FileMIME(path string) string {
 }
 
 func PreviewFile(ctx context.Context, api application.API, requested string) (FilePreview, error) {
+	return PreviewFileInEnv(ctx, api, env.LocalID, requested)
+}
+
+// PreviewFileInEnv previews a file on envID by streaming via api.OpenFileInEnv
+// without ever opening host paths directly.
+func PreviewFileInEnv(ctx context.Context, api application.API, envID, requested string) (FilePreview, error) {
 	if api == nil {
 		return FilePreview{}, errors.New("application API is required")
 	}
-	resource, err := api.ResolveFile(ctx, requested, "")
+	normEnv := env.NormalizeID(envID)
+	reader, resource, err := api.OpenFileInEnv(ctx, normEnv, requested)
 	if err != nil {
 		return FilePreview{}, err
 	}
+	defer reader.Close()
 	if !resource.IsFile {
 		return FilePreview{}, application.ErrNotFile
 	}
 
 	preview := FilePreview{
-		Path: resource.Path, Name: resource.Name, Language: FileLanguage(resource.Path),
+		EnvironmentID: normEnv,
+		Path:          resource.Path, Name: resource.Name, Language: FileLanguage(resource.Path),
 		MIMEType: FileMIME(resource.Path), Size: resource.Size,
 	}
 	switch {
@@ -173,25 +194,33 @@ func PreviewFile(ctx context.Context, api application.API, requested string) (Fi
 		if resource.Size > DOCXPreviewMaxBytes {
 			return FilePreview{}, errors.New("DOCX too large for preview (>10MB)")
 		}
+		data, readErr := readLimitedPreviewBytes(reader, DOCXPreviewMaxBytes)
+		if readErr != nil {
+			if errors.Is(readErr, ErrPreviewTooLarge) {
+				return FilePreview{}, errors.New("DOCX too large for preview (>10MB)")
+			}
+			return FilePreview{}, readErr
+		}
 		preview.Kind = "docx"
-		preview.Content, err = RenderDOCXPreview(resource.Path, resource.Name)
+		preview.Size = int64(len(data))
+		preview.Content, err = RenderDOCXPreviewBytes(data, resource.Name)
 		return preview, err
 	case DocumentMIME(resource.Path) == "application/pdf":
 		preview.Kind = "pdf"
-		preview.SourceURL, err = previewDataURL(resource.Path, preview.MIMEType, EmbeddedPreviewMaxBytes)
+		preview.SourceURL, err = previewDataURLFromReader(reader, preview.MIMEType, EmbeddedPreviewMaxBytes)
 		return preview, err
 	case ImageMIME(resource.Path) != "":
 		preview.Kind = "image"
-		preview.SourceURL, err = previewDataURL(resource.Path, preview.MIMEType, ImagePreviewMaxBytes)
+		preview.SourceURL, err = previewDataURLFromReader(reader, preview.MIMEType, ImagePreviewMaxBytes)
 		return preview, err
 	case AudioMIME(resource.Path) != "":
 		preview.Kind = "audio"
-		preview.SourceURL, err = previewDataURL(resource.Path, preview.MIMEType, EmbeddedPreviewMaxBytes)
+		preview.SourceURL, err = previewDataURLFromReader(reader, preview.MIMEType, EmbeddedPreviewMaxBytes)
 		return preview, err
 	default:
 		preview.Kind = "text"
 		preview.MIMEType = "text/plain"
-		data, readErr := ReadTextPreview(resource.Path)
+		data, readErr := readLimitedPreviewBytes(reader, TextPreviewMaxBytes)
 		if readErr != nil {
 			return FilePreview{}, readErr
 		}
@@ -201,27 +230,16 @@ func PreviewFile(ctx context.Context, api application.API, requested string) (Fi
 	}
 }
 
-// ReadTextPreview applies the same byte limit to HTTP and native previews,
-// including files that grow between metadata lookup and the actual read.
-func ReadTextPreview(path string) ([]byte, error) {
-	return readPreviewBytes(path, TextPreviewMaxBytes)
-}
-
-func previewDataURL(path, mimeType string, limit int64) (string, error) {
-	data, err := readPreviewBytes(path, limit)
+func previewDataURLFromReader(r io.Reader, mimeType string, limit int64) (string, error) {
+	data, err := readLimitedPreviewBytes(r, limit)
 	if err != nil {
 		return "", err
 	}
 	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
-func readPreviewBytes(path string, limit int64) ([]byte, error) {
-	handle, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer handle.Close()
-	data, err := io.ReadAll(io.LimitReader(handle, limit+1))
+func readLimitedPreviewBytes(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return nil, err
 	}

@@ -11,12 +11,13 @@ type fileCompletionTestAPI struct {
 	modelTestAPI
 	result application.FileIndexResult
 	err    error
+	envID  string
 	cwd    string
 	query  string
 }
 
-func (a *fileCompletionTestAPI) QueryFileIndex(_ context.Context, cwd, query string) (application.FileIndexResult, error) {
-	a.cwd, a.query = cwd, query
+func (a *fileCompletionTestAPI) QueryFileIndexInEnv(_ context.Context, envID, cwd, query string) (application.FileIndexResult, error) {
+	a.envID, a.cwd, a.query = envID, cwd, query
 	return a.result, a.err
 }
 
@@ -35,8 +36,8 @@ func TestAtFileCompletionQueriesProjectIndexAndAppliesSelection(t *testing.T) {
 		t.Fatal("@ reference did not start file completion")
 	}
 	message, ok := command().(fileCompletionsLoadedMsg)
-	if !ok || message.err != nil || api.cwd != "/workspace" || api.query != "src/ma" {
-		t.Fatalf("completion query = %#v / %q / %q", message, api.cwd, api.query)
+	if !ok || message.err != nil || api.envID != "local" || api.cwd != "/workspace" || api.query != "src/ma" {
+		t.Fatalf("completion query = %#v / %q / %q / %q", message, api.envID, api.cwd, api.query)
 	}
 	model.handleFileCompletionLoaded(message)
 	if !model.fileCompletion.Active() || len(model.fileCompletion.items) != 2 {

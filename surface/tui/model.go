@@ -12,6 +12,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -120,9 +121,24 @@ func newModel(ctx context.Context, options Options, snapshot application.Session
 			themeSetting = ThemeDark
 		}
 	}
-	state := application.State{SessionID: snapshot.SessionID, CWD: snapshot.Info.CWD}
+	state := application.State{
+		SessionID:           snapshot.SessionID,
+		EnvironmentID:       snapshot.Info.EnvironmentID,
+		CWD:                 snapshot.Info.CWD,
+		ActiveEnvironmentID: snapshot.ActiveEnvironmentID,
+		ActiveCWD:           snapshot.ActiveCWD,
+	}
 	if snapshot.LiveState != nil {
 		state = *snapshot.LiveState
+	}
+	if strings.TrimSpace(state.ActiveEnvironmentID) == "" {
+		state.ActiveEnvironmentID = snapshot.ActiveEnvironmentID
+	}
+	if strings.TrimSpace(state.ActiveEnvironmentID) == "" {
+		state.ActiveEnvironmentID = state.EnvironmentID
+	}
+	if strings.TrimSpace(state.ActiveCWD) == "" {
+		state.ActiveCWD = snapshot.ActiveCWD
 	}
 	keybindings, _ := loadAppKeybindings(options.Application.AgentDir())
 	model := &Model{
@@ -512,7 +528,7 @@ func (m *Model) handleKey(message tea.KeyPressMsg) (bool, tea.Cmd) {
 		return true, readClipboardImageCmd(m.ctx, m.readClipboardImage)
 	case matches(keyExternalEditor):
 		command, path, err := prepareExternalEditor(
-			m.environment, m.state.CWD, m.composer.Value(),
+			m.environment, m.localSettingsCWD(), m.composer.Value(),
 		)
 		if err != nil {
 			m.setStatus("External editor failed: "+err.Error(), statusError)
@@ -646,14 +662,14 @@ func (m *Model) submit(followUp bool) tea.Cmd {
 	case inputActionExport:
 		m.composer.Reset()
 		m.setStatus("Exporting session…", statusInfo)
-		return exportSessionCmd(m.ctx, m.api, m.sessionID, m.state.CWD, action.path)
+		return exportSessionCmd(m.ctx, m.api, m.sessionID, m.localSettingsCWD(), action.path)
 	case inputActionImport:
 		m.composer.Reset()
 		return m.openImportConfirm(action.path)
 	case inputActionTrust:
 		m.composer.Reset()
 		m.setStatus("Checking project trust…", statusInfo)
-		return projectTrustStatusCmd(m.ctx, m.api, m.state.CWD)
+		return projectTrustStatusCmd(m.ctx, m.api, env.NormalizeID(m.state.EnvironmentID), m.state.CWD)
 	case inputActionLogin:
 		m.composer.Reset()
 		return m.openLoginSelector(action.query)
@@ -669,6 +685,10 @@ func (m *Model) submit(followUp bool) tea.Cmd {
 	case inputActionClone:
 		m.composer.Reset()
 		return m.cloneCurrentSession()
+	case inputActionEnvList:
+		m.composer.Reset()
+		m.showEnvironmentsNotice()
+		return nil
 	case inputActionDispatch:
 		if _, abort := action.command.(application.AbortCommand); abort {
 			m.composer.Reset()
@@ -839,7 +859,104 @@ func (m *Model) slashArgumentCompletions() map[string][]slashCommand {
 			})
 		}
 	}
+	if m.api != nil {
+		envs := m.api.ListEnvironments()
+		if len(envs) > 0 {
+			envArgs := make([]slashCommand, 0, len(envs))
+			for _, info := range envs {
+				descParts := []string{string(info.Driver), string(info.Status)}
+				if info.DefaultCWD != "" {
+					descParts = append(descParts, info.DefaultCWD)
+				}
+				if info.Description != "" {
+					descParts = append(descParts, info.Description)
+				}
+				envArgs = append(envArgs, slashCommand{
+					name:        info.ID,
+					description: strings.Join(descParts, " · "),
+					source:      "argument",
+				})
+			}
+			arguments["env"] = envArgs
+		}
+	}
 	return arguments
+}
+
+func localSettingsCWD(api application.API, envID, sessionCWD string) string {
+	if env.NormalizeID(envID) == env.LocalID {
+		if cwd := strings.TrimSpace(sessionCWD); cwd != "" {
+			return cwd
+		}
+	}
+	if api == nil {
+		return ""
+	}
+	return strings.TrimSpace(api.DefaultCWD())
+}
+
+func (m *Model) localSettingsCWD() string {
+	return localSettingsCWD(m.api, m.state.EnvironmentID, m.state.CWD)
+}
+
+func (m *Model) activeEnvironmentID() string {
+	if envID := strings.TrimSpace(m.state.ActiveEnvironmentID); envID != "" {
+		return envID
+	}
+	if envID := strings.TrimSpace(m.state.EnvironmentID); envID != "" {
+		return envID
+	}
+	return ""
+}
+
+func (m *Model) activeEnvironment() (envID, cwd string) {
+	envID = env.NormalizeID(m.activeEnvironmentID())
+	cwd = strings.TrimSpace(m.state.ActiveCWD)
+	if cwd == "" && envID == env.NormalizeID(m.state.EnvironmentID) {
+		cwd = strings.TrimSpace(m.state.CWD)
+	}
+	if cwd == "" && envID == env.LocalID && m.api != nil {
+		cwd = strings.TrimSpace(m.api.DefaultCWD())
+	}
+	return envID, cwd
+}
+
+func (m *Model) showEnvironmentsNotice() {
+	activeEnvID, activeCWD := m.activeEnvironment()
+	var infos []env.Info
+	if m.api != nil {
+		infos = m.api.ListEnvironments()
+	}
+	lines := make([]string, 0, len(infos)+2)
+	activeLine := "active: " + activeEnvID
+	if activeCWD != "" {
+		activeLine += " (cwd: " + activeCWD + ")"
+	}
+	lines = append(lines, activeLine)
+	if len(infos) == 0 {
+		lines = append(lines, "(no environments configured)")
+	} else {
+		for _, info := range infos {
+			marker := "○"
+			if info.ID == activeEnvID {
+				marker = "●"
+			}
+			parts := []string{
+				marker + " " + info.ID,
+				"driver=" + string(info.Driver),
+				"status=" + string(info.Status),
+			}
+			if info.DefaultCWD != "" {
+				parts = append(parts, "defaultCwd="+info.DefaultCWD)
+			}
+			if info.Description != "" {
+				parts = append(parts, "description="+info.Description)
+			}
+			lines = append(lines, strings.Join(parts, " · "))
+		}
+	}
+	m.appendLocalNotice("Environments", strings.Join(lines, "\n"))
+	m.setStatus(fmt.Sprintf("Active environment: %s (%d available)", activeEnvID, len(infos)), statusInfo)
 }
 
 func (m *Model) setStatus(text string, level statusLevel) {
@@ -926,6 +1043,12 @@ func (m *Model) handleSnapshot(message snapshotLoadedMsg) []tea.Cmd {
 	if message.snapshot.LiveState != nil {
 		selectorRefresh = m.replaceState(*message.snapshot.LiveState)
 	} else {
+		if strings.TrimSpace(message.snapshot.ActiveEnvironmentID) != "" {
+			m.state.ActiveEnvironmentID = message.snapshot.ActiveEnvironmentID
+		}
+		if strings.TrimSpace(message.snapshot.ActiveCWD) != "" {
+			m.state.ActiveCWD = message.snapshot.ActiveCWD
+		}
 		m.syncComposerState()
 	}
 	m.revision = message.snapshot.Revision
@@ -963,6 +1086,15 @@ func (m *Model) handleSessionOpened(message sessionOpenedMsg) []tea.Cmd {
 	m.snapshotInFlight = 0
 	m.sessionID = message.state.SessionID
 	m.state = message.state
+	if strings.TrimSpace(m.state.ActiveEnvironmentID) == "" {
+		m.state.ActiveEnvironmentID = message.snapshot.ActiveEnvironmentID
+	}
+	if strings.TrimSpace(m.state.ActiveEnvironmentID) == "" {
+		m.state.ActiveEnvironmentID = m.state.EnvironmentID
+	}
+	if strings.TrimSpace(m.state.ActiveCWD) == "" {
+		m.state.ActiveCWD = message.snapshot.ActiveCWD
+	}
 	m.revision = message.snapshot.Revision
 	m.transcript.SetItems(contentItemsFromSnapshot(message.snapshot))
 	m.snapshotLeafID = cloneString(message.snapshot.LeafID)
@@ -1077,6 +1209,7 @@ func (m *Model) renderHelp(width, height int) string {
 		"/clone             clone the current branch",
 		"/model [p/id]      select or switch model",
 		"/thinking [level]  select reasoning level",
+		"/env [id] [cwd]    list or switch execution environments",
 		"/settings          configure runtime and display settings",
 		"/export [path]     export HTML, or JSONL when path ends in .jsonl",
 		"/import <path>     replace the current session from JSONL",
@@ -1124,6 +1257,8 @@ func commandPendingText(command application.Command) string {
 		return "Reloading…"
 	case application.CommandGetLastAssistantText:
 		return "Copying last assistant reply…"
+	case application.CommandSwitchEnvironment:
+		return "Switching environment…"
 	default:
 		return strings.ReplaceAll(string(command.Type()), "_", " ") + "…"
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	protocolv1 "github.com/cat3399/pi-go/internal/protocol/v1"
 	"github.com/cat3399/pi-go/internal/session"
 )
@@ -21,6 +22,7 @@ type SelectedModel struct {
 
 type SessionInfo struct {
 	Backend                string `json:"backend,omitempty"`
+	EnvironmentID          string `json:"environmentId"`
 	Path                   string `json:"path"`
 	ID                     string `json:"id"`
 	CWD                    string `json:"cwd"`
@@ -49,15 +51,18 @@ type TreeNode struct {
 }
 
 type SessionView struct {
-	Revision  uint64         `json:"revision"`
-	SessionID string         `json:"sessionId"`
-	FilePath  string         `json:"filePath"`
-	Info      SessionInfo    `json:"info"`
-	LeafID    *string        `json:"leafId"`
-	Tree      []*TreeNode    `json:"tree"`
-	Context   SessionContext `json:"context"`
-	Running   bool           `json:"running"`
-	State     map[string]any `json:"state,omitempty"`
+	Revision            uint64         `json:"revision"`
+	SessionID           string         `json:"sessionId"`
+	EnvironmentID       string         `json:"environmentId"`
+	ActiveEnvironmentID string         `json:"activeEnvironmentId,omitempty"`
+	ActiveCWD           string         `json:"activeCwd,omitempty"`
+	FilePath            string         `json:"filePath"`
+	Info                SessionInfo    `json:"info"`
+	LeafID              *string        `json:"leafId"`
+	Tree                []*TreeNode    `json:"tree"`
+	Context             SessionContext `json:"context"`
+	Running             bool           `json:"running"`
+	State               map[string]any `json:"state,omitempty"`
 }
 
 func ListSessions(api application.API) ([]SessionInfo, error) {
@@ -74,7 +79,8 @@ func ListSessions(api application.API) ([]SessionInfo, error) {
 
 func SessionInfoFromApplication(info application.SessionInfo) SessionInfo {
 	return SessionInfo{
-		Backend: info.Backend, Path: info.Path, ID: info.ID, CWD: info.CWD, Name: info.Name,
+		Backend: info.Backend, EnvironmentID: env.NormalizeID(info.EnvironmentID),
+		Path: info.Path, ID: info.ID, CWD: info.CWD, Name: info.Name,
 		Created: formatWebTime(info.Created), Modified: formatWebTime(info.Modified),
 		MessageCount: info.MessageCount, FirstMessage: info.FirstMessage,
 		ParentSessionID: info.ParentSessionID, ProjectRoot: info.CWD,
@@ -102,12 +108,29 @@ func SessionViewFor(api application.API, id, leafID string, deferThinking, defer
 	if err != nil {
 		return SessionView{}, err
 	}
+	envID := env.NormalizeID(snapshot.Info.EnvironmentID)
+	activeEnvID := envID
+	if snapshot.ActiveEnvironmentID != "" {
+		activeEnvID = env.NormalizeID(snapshot.ActiveEnvironmentID)
+	}
+	activeCWD := snapshot.ActiveCWD
+	if activeCWD == "" {
+		activeCWD = snapshot.Info.CWD
+	}
 	result := SessionView{
-		Revision: snapshot.Revision, SessionID: id, FilePath: snapshot.FilePath,
-		Info: SessionInfoFromApplication(snapshot.Info), LeafID: snapshot.LeafID,
+		Revision: snapshot.Revision, SessionID: id,
+		EnvironmentID: envID, ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD,
+		FilePath: snapshot.FilePath,
+		Info:     SessionInfoFromApplication(snapshot.Info), LeafID: snapshot.LeafID,
 		Tree: tree, Context: contextValue, Running: snapshot.LiveState != nil,
 	}
 	if snapshot.LiveState != nil {
+		if snapshot.LiveState.ActiveEnvironmentID != "" {
+			result.ActiveEnvironmentID = env.NormalizeID(snapshot.LiveState.ActiveEnvironmentID)
+		}
+		if snapshot.LiveState.ActiveCWD != "" {
+			result.ActiveCWD = snapshot.LiveState.ActiveCWD
+		}
 		result.State = protocolv1.EncodeState(*snapshot.LiveState)
 	}
 	return result, nil

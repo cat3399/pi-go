@@ -381,7 +381,11 @@ func extractWithStorage(ctx context.Context, storage sessionStorage, sourcePath 
 			releaseSessionWriter(claim)
 		}
 	}()
-	workingDir, err := resolveWorkingDir(options.WorkingDir)
+	envID, wireEnvID, err := normalizeHeaderEnvID(options.EnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	workingDir, err := resolveWorkingDirForEnv(envID, options.PathStyle, options.WorkingDir)
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +404,7 @@ func extractWithStorage(ctx context.Context, storage sessionStorage, sourcePath 
 	if err := ValidateSessionID(sessionID); err != nil {
 		return nil, err
 	}
-	headerRaw, err := json.Marshal(newHeaderWire{Type: "session", Version: 3, ID: sessionID, Timestamp: formatISOTime(timestamp), WorkingDir: workingDir, ParentSession: sourcePath})
+	headerRaw, err := json.Marshal(newHeaderWire{Type: "session", Version: 3, ID: sessionID, Timestamp: formatISOTime(timestamp), WorkingDir: workingDir, EnvironmentID: wireEnvID, ParentSession: sourcePath})
 	if err != nil {
 		return nil, fmt.Errorf("%w: encode extraction header: %w", ErrInvalidSession, err)
 	}

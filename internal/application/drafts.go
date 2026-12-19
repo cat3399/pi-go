@@ -10,9 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/filelock"
 )
 
@@ -47,10 +49,51 @@ type storedDraftText struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// DraftKeyForProject returns the canonical new-session draft key scoped to
+// (envID, path). Local environments use the legacy "new:<path>" key format for
+// backward compatibility; non-local environments use "new:env:<envId>:<path>"
+// with lexical path cleaning.
+func DraftKeyForProject(envID string, pathStyle env.PathStyle, path string) string {
+	normID := env.NormalizeID(envID)
+	trimmed := strings.TrimSpace(path)
+	if normID == env.LocalID {
+		return "new:" + trimmed
+	}
+	if pathStyle == "" {
+		if looksLikeWindowsPath(trimmed) {
+			pathStyle = env.PathStyleWindows
+		} else {
+			pathStyle = env.PathStylePOSIX
+		}
+	}
+	cleaned := env.CleanPath(pathStyle, trimmed)
+	return "new:env:" + normID + ":" + cleaned
+}
+
+func (s *Service) normalizeDraftKey(key string) string {
+	if strings.HasPrefix(key, "new:env:") {
+		rest := key[len("new:env:"):]
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			candidateEnv := rest[:idx]
+			candidatePath := rest[idx+1:]
+			if env.ValidateID(candidateEnv) == nil && candidatePath != "" {
+				normID := env.NormalizeID(candidateEnv)
+				if normID == env.LocalID {
+					return "new:" + candidatePath
+				}
+				style := s.envPathStyleNoIO(normID, candidatePath)
+				return "new:env:" + normID + ":" + env.CleanPath(style, candidatePath)
+			}
+		}
+	}
+	return key
+}
+
 func (s *Service) draftPath(key string) (string, error) {
 	if s == nil {
 		return "", ErrClosed
 	}
+	key = s.normalizeDraftKey(key)
 	if key == "" || len(key) > 16<<10 || !utf8.ValidString(key) {
 		return "", fmt.Errorf("%w: draft key is required and must be valid UTF-8", ErrInvalidDraft)
 	}
@@ -88,6 +131,7 @@ func (s *Service) ReadDraftText(ctx context.Context, key string) (DraftText, err
 	if err := normalizeContext(ctx).Err(); err != nil {
 		return DraftText{}, err
 	}
+	key = s.normalizeDraftKey(key)
 	path, err := s.draftPath(key)
 	if err != nil {
 		return DraftText{}, err
@@ -100,6 +144,7 @@ func (s *Service) ReadDraftText(ctx context.Context, key string) (DraftText, err
 // an acknowledged-or-lost request with the same revision is idempotent.
 func (s *Service) WriteDraftText(ctx context.Context, key string, update DraftTextUpdate) (DraftTextWriteResult, error) {
 	ctx = normalizeContext(ctx)
+	key = s.normalizeDraftKey(key)
 	path, err := s.draftPath(key)
 	if err != nil {
 		return DraftTextWriteResult{}, err

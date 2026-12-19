@@ -13,11 +13,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
-	// v4 adds the last assistant entry identity to the rebuildable summary.
-	sessionCatalogSnapshotVersion  = 4
+	// v5 adds environmentId to the rebuildable session catalog snapshot.
+	sessionCatalogSnapshotVersion  = 5
 	maxSessionCatalogSnapshotBytes = 64 << 20
 )
 
@@ -78,6 +80,7 @@ type catalogSnapshotEntry struct {
 type catalogSnapshotInfo struct {
 	ID                     string    `json:"id"`
 	CWD                    string    `json:"cwd"`
+	EnvironmentID          string    `json:"environmentId,omitempty"`
 	Name                   string    `json:"name,omitempty"`
 	HasName                bool      `json:"hasName,omitempty"`
 	ParentSessionPath      string    `json:"parentSessionPath,omitempty"`
@@ -300,7 +303,7 @@ func decodeCatalogSnapshot(agentDir string, data []byte) (map[string]catalogReco
 
 func (info catalogSnapshotInfo) sessionInfo(path string) SessionInfo {
 	return SessionInfo{
-		Path: path, ID: info.ID, Cwd: info.CWD, Name: info.Name, HasName: info.HasName,
+		Path: path, ID: info.ID, Cwd: info.CWD, EnvironmentID: env.NormalizeID(info.EnvironmentID), Name: info.Name, HasName: info.HasName,
 		ParentSessionPath: info.ParentSessionPath, HasParentSession: info.HasParentSession,
 		Created: info.Created, Modified: info.Modified, MessageCount: info.MessageCount,
 		FirstMessage: info.FirstMessage, LastAssistantMessageID: info.LastAssistantMessageID,
@@ -346,6 +349,7 @@ func (c *Catalog) ListAllWithSummaries(summaries []SessionInfo) ([]SessionInfo, 
 		present[file.path] = struct{}{}
 		if info, ok := provided[file.path]; ok {
 			info.Path, info.AllMessagesText = file.path, ""
+			info.EnvironmentID = env.NormalizeID(info.EnvironmentID)
 			overrides[file.path] = info
 			continue
 		}
@@ -493,7 +497,7 @@ func encodeCatalogSnapshot(agentDir string, records map[string]catalogRecord) ([
 
 func newCatalogSnapshotInfo(info SessionInfo) *catalogSnapshotInfo {
 	return &catalogSnapshotInfo{
-		ID: info.ID, CWD: info.Cwd, Name: info.Name, HasName: info.HasName,
+		ID: info.ID, CWD: info.Cwd, EnvironmentID: env.NormalizeID(info.EnvironmentID), Name: info.Name, HasName: info.HasName,
 		ParentSessionPath: info.ParentSessionPath, HasParentSession: info.HasParentSession,
 		Created: info.Created, Modified: info.Modified, MessageCount: info.MessageCount,
 		FirstMessage: info.FirstMessage, LastAssistantMessageID: info.LastAssistantMessageID,

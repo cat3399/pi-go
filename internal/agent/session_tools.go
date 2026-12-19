@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
@@ -48,17 +49,27 @@ func (t *sessionToolExecutor) ExecuteNamed(ctx context.Context, id, name string,
 }
 func (t *sessionToolExecutor) executionContext(ctx context.Context) context.Context {
 	s := t.session
+	activeEnvID, _ := s.ActiveEnvironment()
+	isRemote := activeEnvID != env.LocalID
 	s.selectionMu.RLock()
 	state := s.loop.State()
 	metadata := tool.BashSessionEnvironment{SessionID: s.sessionManager.SessionID(), ReasoningLevel: string(state.ThinkingLevel())}
-	metadata.SessionFile, _ = s.sessionManager.SessionFile()
+	if !isRemote {
+		metadata.SessionFile, _ = s.sessionManager.SessionFile()
+	}
 	if state.HasModel() {
 		metadata.Provider = state.Model().Provider()
 		metadata.Model = state.Model().ID()
 	}
 	s.selectionMu.RUnlock()
-	metadata.Executable, _ = os.Executable()
-	_, environment := s.contextAccessSnapshot()
+	if !isRemote {
+		metadata.Executable, _ = os.Executable()
+		_, environment := s.contextAccessSnapshot()
+		ctx = tool.WithBashSessionEnvironment(ctx, metadata)
+		return tool.WithAdditionalBashEnvironment(ctx, environment)
+	}
 	ctx = tool.WithBashSessionEnvironment(ctx, metadata)
-	return tool.WithAdditionalBashEnvironment(ctx, environment)
+	return tool.WithAdditionalBashEnvironment(ctx, map[string]string{
+		"PI_ENVIRONMENT_ID": activeEnvID,
+	})
 }

@@ -95,7 +95,7 @@ func (m *SessionManager) summaryLocked(store *Session) SessionInfo {
 	m.summary.entries = len(store.entries)
 	header := store.header
 	return m.summary.value.apply(SessionInfo{
-		Path: m.sessionFile, ID: header.id, Cwd: m.cwd, Created: header.timestamp,
+		Path: m.sessionFile, ID: header.id, Cwd: m.cwd, EnvironmentID: header.EnvironmentID(), Created: header.timestamp,
 		ParentSessionPath: header.parentSession, HasParentSession: header.hasParentSession,
 	})
 }

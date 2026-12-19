@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/env"
 	agentruntime "github.com/cat3399/pi-go/internal/runtime"
 )
 
@@ -63,7 +64,7 @@ type ApplicationSession struct {
 }
 
 type sessionIdentity struct {
-	id, cwd, file string
+	id, envID, cwd, file string
 }
 
 func (s *ApplicationSession) identity() (sessionIdentity, error) {
@@ -73,7 +74,12 @@ func (s *ApplicationSession) identity() (sessionIdentity, error) {
 			return sessionIdentity{}, err
 		}
 		location := current.SessionManager().Location()
-		identity := sessionIdentity{id: location.ID, cwd: location.Cwd, file: location.Path}
+		identity := sessionIdentity{
+			id:    location.ID,
+			envID: env.NormalizeID(location.EnvironmentID),
+			cwd:   location.Cwd,
+			file:  location.Path,
+		}
 		if s.sameBinding(current, generation) {
 			return identity, nil
 		}
@@ -279,6 +285,9 @@ func cloneEventValue(value EventValue) EventValue {
 	case SessionCatalogEvent:
 		return value
 	case ProjectCatalogEvent:
+		return value
+	case EnvironmentChangedEvent:
+		value.Info.Config = value.Info.Config.Clone()
 		return value
 	case ConfigurationResourceEvent:
 		return value

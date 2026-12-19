@@ -3,6 +3,7 @@ package protocolv1
 import (
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -15,8 +16,22 @@ func EncodeLiveSnapshot(value application.LiveSnapshot, active bool) (map[string
 		return result, nil
 	}
 	read, history, activity := value.State.Agent, value.State.History, value.State.Activity
+	envID := env.NormalizeID(history.Info.EnvironmentID)
+	if value.EnvironmentID != "" {
+		envID = env.NormalizeID(value.EnvironmentID)
+	}
+	activeEnvID := envID
+	if value.ActiveEnvironmentID != "" {
+		activeEnvID = env.NormalizeID(value.ActiveEnvironmentID)
+	}
+	activeCWD := history.Info.Cwd
+	if value.ActiveCWD != "" {
+		activeCWD = value.ActiveCWD
+	}
 	state := application.State{
-		SessionID: value.SessionID, CWD: history.Info.Cwd, Model: read.Model, HasModel: read.HasModel,
+		SessionID: value.SessionID, EnvironmentID: envID, CWD: history.Info.Cwd,
+		ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD,
+		Model: read.Model, HasModel: read.HasModel,
 		ThinkingLevel: read.ThinkingLevel, SystemPrompt: read.SystemPrompt, Phase: activity.Phase,
 		IsStreaming: activity.IsStreaming, IsPromptRunning: value.PromptRunning, IsBashRunning: value.State.BashRunning,
 		IsCompacting: activity.IsCompacting, RetryAttempt: activity.RetryAttempt, RetryWaiting: activity.RetryWaiting,

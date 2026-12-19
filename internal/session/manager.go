@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/product"
 )
@@ -23,6 +24,8 @@ import (
 type SessionManager struct {
 	mu              sync.RWMutex
 	cwd             string
+	envID           string
+	pathStyle       env.PathStyle
 	sessionDir      string
 	sessionFile     string
 	persist         bool
@@ -40,6 +43,28 @@ type SessionManager struct {
 
 var managerLineBreakPattern = regexp.MustCompile(`[\r\n]+`)
 
+func effectiveManagerEnv(options ManagerOptions) (string, env.PathStyle, NewSessionOptions, error) {
+	rawEnvID := options.EnvironmentID
+	if strings.TrimSpace(rawEnvID) == "" {
+		rawEnvID = options.NewSession.EnvironmentID
+	}
+	envID, _, err := normalizeHeaderEnvID(rawEnvID)
+	if err != nil {
+		return "", "", NewSessionOptions{}, err
+	}
+	style := options.PathStyle
+	if style == "" {
+		style = options.NewSession.PathStyle
+	}
+	if style != "" && style != env.PathStylePOSIX && style != env.PathStyleWindows {
+		return "", "", NewSessionOptions{}, fmt.Errorf("%w: unsupported path style %q", ErrInvalidSession, style)
+	}
+	newOpts := options.NewSession
+	newOpts.EnvironmentID = envID
+	newOpts.PathStyle = style
+	return envID, style, newOpts, nil
+}
+
 // CreateSessionManager creates a persistent manager. Like pi, it reserves a
 // path but delays creating the JSONL until the first assistant message.
 func CreateSessionManager(cwd, sessionDir string, options NewSessionOptions) (*SessionManager, error) {
@@ -47,16 +72,20 @@ func CreateSessionManager(cwd, sessionDir string, options NewSessionOptions) (*S
 }
 
 func CreateSessionManagerWithOptions(cwd, sessionDir string, options ManagerOptions) (*SessionManager, error) {
-	resolvedCwd, err := resolveWorkingDir(cwd)
+	envID, pathStyle, newOpts, err := effectiveManagerEnv(options)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := resolveManagerSessionDir(resolvedCwd, sessionDir, true)
+	resolvedCwd, err := resolveWorkingDirForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return nil, err
 	}
-	m := &SessionManager{cwd: resolvedCwd, sessionDir: dir, persist: true, runtime: normalizeRuntime(options.Now, options.NewEntryID)}
-	if err := m.startNew(options.NewSession); err != nil {
+	dir, err := resolveManagerSessionDirForEnv(envID, pathStyle, resolvedCwd, sessionDir, true)
+	if err != nil {
+		return nil, err
+	}
+	m := &SessionManager{cwd: resolvedCwd, envID: envID, pathStyle: pathStyle, sessionDir: dir, persist: true, runtime: normalizeRuntime(options.Now, options.NewEntryID)}
+	if err := m.startNew(newOpts); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -89,36 +118,44 @@ func OpenSessionManagerWithOptions(path, sessionDir, cwdOverride string, options
 		return nil, fmt.Errorf("%w: stat %s: %v", ErrStorage, resolvedPath, statErr)
 	}
 	if errors.Is(statErr, os.ErrNotExist) {
+		envID, pathStyle, newOpts, envErr := effectiveManagerEnv(options)
+		if envErr != nil {
+			return nil, envErr
+		}
 		cwd := cwdOverride
-		if cwd == "" {
+		if cwd == "" && envID == env.LocalID {
 			cwd, err = os.Getwd()
 			if err != nil {
 				return nil, err
 			}
 		}
-		cwd, err = resolveWorkingDir(cwd)
+		cwd, err = resolveWorkingDirForEnv(envID, pathStyle, cwd)
 		if err != nil {
 			return nil, err
 		}
-		header, err := newManagerHeader(cwd, options.NewSession, runtime)
+		header, err := newManagerHeader(cwd, newOpts, runtime)
 		if err != nil {
 			return nil, err
 		}
-		return &SessionManager{cwd: cwd, sessionDir: dir, sessionFile: resolvedPath, persist: true, runtime: runtime, store: newVolatileSession(header, nil, runtime)}, nil
+		return &SessionManager{cwd: cwd, envID: header.EnvironmentID(), pathStyle: pathStyle, sessionDir: dir, sessionFile: resolvedPath, persist: true, runtime: runtime, store: newVolatileSession(header, nil, runtime)}, nil
 	}
 	if info.Size() == 0 {
+		envID, pathStyle, newOpts, envErr := effectiveManagerEnv(options)
+		if envErr != nil {
+			return nil, envErr
+		}
 		cwd := cwdOverride
-		if cwd == "" {
+		if cwd == "" && envID == env.LocalID {
 			cwd, err = os.Getwd()
 			if err != nil {
 				return nil, err
 			}
 		}
-		resolvedCwd, err := resolveWorkingDir(cwd)
+		resolvedCwd, err := resolveWorkingDirForEnv(envID, pathStyle, cwd)
 		if err != nil {
 			return nil, err
 		}
-		header, err := newManagerHeader(resolvedCwd, options.NewSession, runtime)
+		header, err := newManagerHeader(resolvedCwd, newOpts, runtime)
 		if err != nil {
 			return nil, err
 		}
@@ -126,21 +163,27 @@ func OpenSessionManagerWithOptions(path, sessionDir, cwdOverride string, options
 		if err != nil {
 			return nil, err
 		}
-		return &SessionManager{cwd: s.Header().WorkingDir(), sessionDir: dir, sessionFile: resolvedPath, persist: true, flushed: true, runtime: runtime, store: s}, nil
+		return &SessionManager{cwd: s.Header().WorkingDir(), envID: s.Header().EnvironmentID(), pathStyle: pathStyle, sessionDir: dir, sessionFile: resolvedPath, persist: true, flushed: true, runtime: runtime, store: s}, nil
 	}
 	s, err := Open(resolvedPath, OpenOptions{Now: runtime.now, NewEntryID: runtime.newEntryID})
 	if err != nil {
 		return nil, fmt.Errorf("session file is not a valid pi session: %s: %w", resolvedPath, err)
 	}
-	cwd := s.Header().WorkingDir()
+	header := s.Header()
+	envID := header.EnvironmentID()
+	pathStyle := options.PathStyle
+	if pathStyle == "" {
+		pathStyle = options.NewSession.PathStyle
+	}
+	cwd := header.WorkingDir()
 	if cwdOverride != "" {
-		cwd, err = resolveWorkingDir(cwdOverride)
+		cwd, err = resolveWorkingDirForEnv(envID, pathStyle, cwdOverride)
 		if err != nil {
 			s.Close()
 			return nil, err
 		}
 	}
-	return &SessionManager{cwd: cwd, sessionDir: dir, sessionFile: resolvedPath, persist: true, flushed: true, runtime: runtime, store: s}, nil
+	return &SessionManager{cwd: cwd, envID: envID, pathStyle: pathStyle, sessionDir: dir, sessionFile: resolvedPath, persist: true, flushed: true, runtime: runtime, store: s}, nil
 }
 
 // InMemorySessionManager creates a manager with all normal tree/context
@@ -150,23 +193,26 @@ func InMemorySessionManager(cwd string, options NewSessionOptions) (*SessionMana
 }
 
 func InMemorySessionManagerWithOptions(cwd string, options ManagerOptions) (*SessionManager, error) {
-	if cwd == "" {
-		var err error
+	envID, pathStyle, newOpts, err := effectiveManagerEnv(options)
+	if err != nil {
+		return nil, err
+	}
+	if cwd == "" && envID == env.LocalID {
 		cwd, err = os.Getwd()
 		if err != nil {
 			return nil, err
 		}
 	}
-	resolvedCwd, err := resolveWorkingDir(cwd)
+	resolvedCwd, err := resolveWorkingDirForEnv(envID, pathStyle, cwd)
 	if err != nil {
 		return nil, err
 	}
 	runtime := normalizeRuntime(options.Now, options.NewEntryID)
-	header, err := newManagerHeader(resolvedCwd, options.NewSession, runtime)
+	header, err := newManagerHeader(resolvedCwd, newOpts, runtime)
 	if err != nil {
 		return nil, err
 	}
-	return &SessionManager{cwd: resolvedCwd, persist: false, runtime: runtime, store: newVolatileSession(header, nil, runtime)}, nil
+	return &SessionManager{cwd: resolvedCwd, envID: header.EnvironmentID(), pathStyle: pathStyle, persist: false, runtime: runtime, store: newVolatileSession(header, nil, runtime)}, nil
 }
 
 // ContinueRecentSession opens the newest compatible session, or starts a new
@@ -237,7 +283,14 @@ func (m *SessionManager) SessionFile() (string, bool) {
 func (m *SessionManager) UsesDefaultSessionDir() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.persist && m.sessionDir == defaultSessionDirPath(m.cwd, "")
+	return m.persist && m.sessionDir == defaultSessionDirPathForEnv(m.envIDLocked(), m.pathStyle, m.cwd, "")
+}
+
+func (m *SessionManager) envIDLocked() string {
+	if m.store != nil {
+		return m.store.Header().EnvironmentID()
+	}
+	return env.NormalizeID(m.envID)
 }
 
 func (m *SessionManager) Close() error {
@@ -267,12 +320,15 @@ func (m *SessionManager) SetSessionFile(path string) error {
 	if !m.persist {
 		return m.setVolatileSessionFile(resolved)
 	}
-	next, err := OpenSessionManagerWithOptions(resolved, m.sessionDir, m.cwd, ManagerOptions{Now: m.runtime.now, NewEntryID: m.runtime.newEntryID})
+	next, err := OpenSessionManagerWithOptions(resolved, m.sessionDir, m.cwd, ManagerOptions{
+		EnvironmentID: m.envIDLocked(), PathStyle: m.pathStyle,
+		Now: m.runtime.now, NewEntryID: m.runtime.newEntryID,
+	})
 	if err != nil {
 		return err
 	}
 	old := m.store
-	m.cwd, m.sessionDir, m.sessionFile = next.cwd, next.sessionDir, next.sessionFile
+	m.cwd, m.envID, m.pathStyle, m.sessionDir, m.sessionFile = next.cwd, next.envID, next.pathStyle, next.sessionDir, next.sessionFile
 	m.persist, m.flushed, m.runtime = next.persist, next.flushed, next.runtime
 	m.setStore(next.store)
 	return old.Close()
@@ -293,7 +349,7 @@ func (m *SessionManager) setVolatileSessionFile(path string) error {
 		}
 		flushed = true
 	} else {
-		header, err := newManagerHeader(m.cwd, NewSessionOptions{}, m.runtime)
+		header, err := newManagerHeader(m.cwd, NewSessionOptions{EnvironmentID: m.envIDLocked(), PathStyle: m.pathStyle}, m.runtime)
 		if err != nil {
 			return err
 		}
@@ -301,6 +357,7 @@ func (m *SessionManager) setVolatileSessionFile(path string) error {
 		flushed = statErr == nil
 	}
 	old := m.store
+	m.envID = next.Header().EnvironmentID()
 	m.setStore(next)
 	m.sessionFile = path
 	m.flushed = flushed
@@ -318,6 +375,12 @@ func (m *SessionManager) NewSession(options NewSessionOptions) (string, bool, er
 }
 
 func (m *SessionManager) startNew(options NewSessionOptions) error {
+	if strings.TrimSpace(options.EnvironmentID) == "" {
+		options.EnvironmentID = m.envIDLocked()
+	}
+	if options.PathStyle == "" {
+		options.PathStyle = m.pathStyle
+	}
 	header, err := newManagerHeader(m.cwd, options, m.runtime)
 	if err != nil {
 		return err
@@ -325,6 +388,10 @@ func (m *SessionManager) startNew(options NewSessionOptions) error {
 	next := newVolatileSession(header, nil, m.runtime)
 	if m.store != nil {
 		_ = m.store.Close()
+	}
+	m.envID = header.EnvironmentID()
+	if options.PathStyle != "" {
+		m.pathStyle = options.PathStyle
 	}
 	m.setStore(next)
 	m.flushed = false
@@ -705,7 +772,7 @@ func (m *SessionManager) CreateBranchedSession(ctx context.Context, leafID strin
 		return "", false, err
 	}
 	old := m.store
-	m.cwd, m.sessionDir, m.sessionFile = next.cwd, next.sessionDir, next.sessionFile
+	m.cwd, m.envID, m.pathStyle, m.sessionDir, m.sessionFile = next.cwd, next.envID, next.pathStyle, next.sessionDir, next.sessionFile
 	m.persist, m.flushed, m.runtime = next.persist, next.flushed, next.runtime
 	m.setStore(next.store)
 	_ = old.Close()
@@ -757,7 +824,7 @@ func (m *SessionManager) cloneBranchedManagerLocked(ctx context.Context, leafID 
 	if m.persist {
 		parentSession = previousFile
 	}
-	header, err := newManagerHeader(m.cwd, NewSessionOptions{ParentSession: parentSession}, m.runtime)
+	header, err := newManagerHeader(m.cwd, NewSessionOptions{ParentSession: parentSession, EnvironmentID: m.envIDLocked(), PathStyle: m.pathStyle}, m.runtime)
 	if err != nil {
 		return nil, err
 	}
@@ -799,7 +866,7 @@ func (m *SessionManager) cloneBranchedManagerLocked(ctx context.Context, leafID 
 		}
 	}
 	return &SessionManager{
-		cwd: m.cwd, sessionDir: m.sessionDir, sessionFile: newFile,
+		cwd: m.cwd, envID: m.envIDLocked(), pathStyle: m.pathStyle, sessionDir: m.sessionDir, sessionFile: newFile,
 		persist: m.persist, flushed: m.persist && managerHasAssistant(retained),
 		runtime: m.runtime, store: next,
 	}, nil
@@ -876,11 +943,15 @@ func nextManagerEntryID(runtime runtimeConfig, existing map[string]struct{}) (st
 // ForkSessionFrom copies the complete source forest into a new persisted
 // session. Unlike CreateBranchedSession it intentionally retains all branches.
 func ForkSessionFrom(ctx context.Context, sourcePath, targetCwd, sessionDir string, options NewSessionOptions) (*SessionManager, error) {
-	resolvedCwd, err := resolveWorkingDir(targetCwd)
+	envID, _, err := normalizeHeaderEnvID(options.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := resolveManagerSessionDir(resolvedCwd, sessionDir, true)
+	resolvedCwd, err := resolveWorkingDirForEnv(envID, options.PathStyle, targetCwd)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := resolveManagerSessionDirForEnv(envID, options.PathStyle, resolvedCwd, sessionDir, true)
 	if err != nil {
 		return nil, err
 	}
@@ -897,17 +968,21 @@ func ForkSessionFrom(ctx context.Context, sourcePath, targetCwd, sessionDir stri
 		return nil, err
 	}
 	target := filepath.Join(dir, managerSessionFilename(timestamp, id))
-	store, err := ForkFrom(ctx, sourcePath, ExtractOptions{TargetPath: target, ID: id, WorkingDir: resolvedCwd, Now: func() time.Time { return timestamp }, NewEntryID: runtime.newEntryID})
+	store, err := ForkFrom(ctx, sourcePath, ExtractOptions{TargetPath: target, ID: id, WorkingDir: resolvedCwd, EnvironmentID: envID, PathStyle: options.PathStyle, Now: func() time.Time { return timestamp }, NewEntryID: runtime.newEntryID})
 	if err != nil {
 		return nil, err
 	}
-	return &SessionManager{cwd: resolvedCwd, sessionDir: dir, sessionFile: target, persist: true, flushed: true, runtime: runtime, store: store}, nil
+	return &SessionManager{cwd: resolvedCwd, envID: envID, pathStyle: options.PathStyle, sessionDir: dir, sessionFile: target, persist: true, flushed: true, runtime: runtime, store: store}, nil
 }
 
 func resolveManagerSessionDir(cwd, sessionDir string, create bool) (string, error) {
+	return resolveManagerSessionDirForEnv(env.LocalID, env.LocalPathStyle(), cwd, sessionDir, create)
+}
+
+func resolveManagerSessionDirForEnv(envID string, style env.PathStyle, cwd, sessionDir string, create bool) (string, error) {
 	dir := sessionDir
 	if dir == "" {
-		dir = defaultSessionDirPath(cwd, "")
+		dir = defaultSessionDirPathForEnv(envID, style, cwd, "")
 	}
 	resolved, err := filepath.Abs(dir)
 	if err != nil {
@@ -933,6 +1008,17 @@ func defaultSessionDirPath(cwd, agentDir string) string {
 	}
 	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-")
 	return filepath.Join(agentDir, "sessions", "--"+replacer.Replace(trimmed)+"--")
+}
+
+func defaultSessionDirPathForEnv(envID string, style env.PathStyle, cwd, agentDir string) string {
+	normalized := env.NormalizeID(envID)
+	if normalized == env.LocalID {
+		return defaultSessionDirPath(cwd, agentDir)
+	}
+	if agentDir == "" {
+		agentDir = defaultAgentDir()
+	}
+	return filepath.Join(agentDir, "sessions", env.EncodePathBucket(normalized, style, cwd))
 }
 
 func defaultAgentDir() string {

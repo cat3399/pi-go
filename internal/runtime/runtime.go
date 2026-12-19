@@ -17,6 +17,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/auth"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -38,12 +39,20 @@ type Diagnostic struct {
 	Message string
 }
 
+// EnvironmentAcquirer resolves a live execution environment driver by ID.
+// *env.Manager satisfies this interface directly.
+type EnvironmentAcquirer interface {
+	Acquire(ctx context.Context, id string) (env.Driver, error)
+}
+
 // Services is the cwd-bound service set replaced together with AgentSession.
 // The concrete fields correspond to the Go product services that currently
 // exist; hosts may leave a service nil when their assembly does not use it.
 type Services struct {
 	CWD             string
+	EnvironmentID   string
 	AgentDir        string
+	Envs            EnvironmentAcquirer
 	ModelRuntime    *model.Runtime
 	ResourceService *resource.Service
 	// ResolveResourcePaths samples the current effective settings arrays during
@@ -56,6 +65,7 @@ type Services struct {
 	Tools                []provider.ToolDefinition
 	StandaloneBash       agent.StandaloneBashExecutor
 	Terminals            *terminal.Service
+	EnvironmentSwitcher  agent.EnvironmentSwitcher
 	ReloadTools          func(context.Context) (agent.ToolRuntime, error)
 }
 
@@ -78,6 +88,7 @@ type Factory func(context.Context, CreateOptions) (CreateResult, error)
 type InitialOptions struct {
 	CWD               string
 	AgentDir          string
+	Envs              EnvironmentAcquirer
 	SessionManager    *session.SessionManager
 	SessionStartEvent *agent.SessionStartHookEvent
 }
@@ -95,6 +106,8 @@ type SwitchOptions struct {
 
 type NewOptions struct {
 	ParentSession string
+	EnvironmentID string
+	PathStyle     env.PathStyle
 	Setup         func(context.Context, *session.SessionManager) error
 	WithSession   WithSession
 }
@@ -110,9 +123,10 @@ type ForkResult struct {
 }
 
 type SessionCwdIssue struct {
-	SessionFile string
-	SessionCWD  string
-	FallbackCWD string
+	SessionFile   string
+	SessionCWD    string
+	FallbackCWD   string
+	EnvironmentID string
 }
 
 type MissingSessionCwdError struct{ Issue SessionCwdIssue }
@@ -122,7 +136,11 @@ func (e *MissingSessionCwdError) Error() string {
 	if e.Issue.SessionFile != "" {
 		sessionFile = "\nSession file: " + e.Issue.SessionFile
 	}
-	return fmt.Sprintf("Stored session working directory does not exist: %s%s\nCurrent working directory: %s", e.Issue.SessionCWD, sessionFile, e.Issue.FallbackCWD)
+	envLine := ""
+	if e.Issue.EnvironmentID != "" && env.NormalizeID(e.Issue.EnvironmentID) != env.LocalID {
+		envLine = "\nEnvironment: " + env.NormalizeID(e.Issue.EnvironmentID)
+	}
+	return fmt.Sprintf("Stored session working directory does not exist: %s%s%s\nCurrent working directory: %s", e.Issue.SessionCWD, envLine, sessionFile, e.Issue.FallbackCWD)
 }
 
 type SessionImportFileNotFoundError struct{ FilePath string }
@@ -150,7 +168,7 @@ func Create(ctx context.Context, factory Factory, options InitialOptions) (*Runt
 	if options.SessionManager == nil {
 		return nil, errors.New("session manager is required")
 	}
-	if err := AssertSessionCwdExists(options.SessionManager, options.CWD); err != nil {
+	if err := AssertSessionWorkspaceExists(normalizeContext(ctx), options.SessionManager, options.Envs, options.CWD); err != nil {
 		return nil, err
 	}
 	result, err := factory(normalizeContext(ctx), CreateOptions{
@@ -267,7 +285,7 @@ func (r *Runtime) SwitchSession(ctx context.Context, sessionPath string, options
 			_ = nextManager.Close()
 		}
 	}()
-	if err := AssertSessionCwdExists(nextManager, services.CWD); err != nil {
+	if err := AssertSessionWorkspaceExists(ctx, nextManager, services.Envs, services.CWD); err != nil {
 		return ReplacementResult{}, err
 	}
 	if err := r.teardownCurrent(ctx, agent.ShutdownResume, managerFile(nextManager)); err != nil {
@@ -310,11 +328,24 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 	}
 	previous := managerFile(current.SessionManager())
 	manager := current.SessionManager()
+	envID := manager.EnvironmentID()
+	if strings.TrimSpace(options.EnvironmentID) != "" {
+		envID = env.NormalizeID(options.EnvironmentID)
+	}
+	pathStyle := options.PathStyle
+	if pathStyle == "" {
+		pathStyle = primarySessionPathStyle(manager, envID)
+	}
+	newSessionOpts := session.NewSessionOptions{
+		ParentSession: options.ParentSession,
+		EnvironmentID: envID,
+		PathStyle:     pathStyle,
+	}
 	var nextManager *session.SessionManager
 	if manager.IsPersisted() {
-		nextManager, err = session.CreateSessionManager(services.CWD, manager.SessionDir(), session.NewSessionOptions{})
+		nextManager, err = session.CreateSessionManager(services.CWD, manager.SessionDir(), newSessionOpts)
 	} else {
-		nextManager, err = session.InMemorySessionManager(services.CWD, session.NewSessionOptions{})
+		nextManager, err = session.InMemorySessionManager(services.CWD, newSessionOpts)
 	}
 	if err != nil {
 		return ReplacementResult{}, err
@@ -325,11 +356,6 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 			_ = nextManager.Close()
 		}
 	}()
-	if options.ParentSession != "" {
-		if _, _, err := nextManager.NewSession(session.NewSessionOptions{ParentSession: options.ParentSession}); err != nil {
-			return ReplacementResult{}, err
-		}
-	}
 	if err := r.teardownCurrent(ctx, agent.ShutdownNew, managerFile(nextManager)); err != nil {
 		return ReplacementResult{}, err
 	}
@@ -411,7 +437,7 @@ func (r *Runtime) CreateFork(ctx context.Context, entryID string, options ForkOp
 		return nil, prepared.result, err
 	}
 	next, err := Create(ctx, r.factory, InitialOptions{
-		CWD: prepared.manager.Cwd(), AgentDir: prepared.services.AgentDir, SessionManager: prepared.manager,
+		CWD: prepared.manager.Cwd(), AgentDir: prepared.services.AgentDir, Envs: prepared.services.Envs, SessionManager: prepared.manager,
 		SessionStartEvent: startEvent(agent.SessionFork, prepared.previous),
 	})
 	if err != nil {
@@ -482,16 +508,16 @@ func (r *Runtime) prepareFork(ctx context.Context, entryID string, requestedPosi
 		if previous != nil {
 			parent = *previous
 		}
-		if manager.IsPersisted() {
-			nextManager, err = session.CreateSessionManager(services.CWD, manager.SessionDir(), session.NewSessionOptions{})
-		} else {
-			nextManager, err = session.InMemorySessionManager(services.CWD, session.NewSessionOptions{})
+		envID := manager.EnvironmentID()
+		forkOpts := session.NewSessionOptions{
+			ParentSession: parent,
+			EnvironmentID: envID,
+			PathStyle:     primarySessionPathStyle(manager, envID),
 		}
-		if err == nil {
-			_, _, err = nextManager.NewSession(session.NewSessionOptions{ParentSession: parent})
-			if err != nil {
-				_ = nextManager.Close()
-			}
+		if manager.IsPersisted() {
+			nextManager, err = session.CreateSessionManager(services.CWD, manager.SessionDir(), forkOpts)
+		} else {
+			nextManager, err = session.InMemorySessionManager(services.CWD, forkOpts)
 		}
 	} else {
 		if manager.IsPersisted() {
@@ -564,7 +590,7 @@ func (r *Runtime) ImportFromJSONL(ctx context.Context, inputPath, cwdOverride st
 			_ = nextManager.Close()
 		}
 	}()
-	if err := AssertSessionCwdExists(nextManager, services.CWD); err != nil {
+	if err := AssertSessionWorkspaceExists(ctx, nextManager, services.Envs, services.CWD); err != nil {
 		return ReplacementResult{}, err
 	}
 	if err := r.teardownCurrent(ctx, agent.ShutdownResume, managerFile(nextManager)); err != nil {
@@ -665,7 +691,18 @@ func (r *Runtime) beforeInvalidateCallback() func() {
 	return r.beforeInvalidate
 }
 
+// AssertSessionCwdExists verifies that a local persisted session's working
+// directory exists on Core host disk. Non-local sessions never call host
+// os.Stat; use AssertSessionWorkspaceExists when an EnvironmentAcquirer is
+// available to verify remote workspaces.
 func AssertSessionCwdExists(manager *session.SessionManager, fallbackCWD string) error {
+	return AssertSessionWorkspaceExists(context.Background(), manager, nil, fallbackCWD)
+}
+
+// AssertSessionWorkspaceExists verifies that a persisted session's primary
+// workspace exists on its owning execution environment without ever calling
+// host os.Stat on non-local paths.
+func AssertSessionWorkspaceExists(ctx context.Context, manager *session.SessionManager, envs EnvironmentAcquirer, fallbackCWD string) error {
 	if manager == nil {
 		return errors.New("session manager is required")
 	}
@@ -677,12 +714,47 @@ func AssertSessionCwdExists(manager *session.SessionManager, fallbackCWD string)
 	if sessionCWD == "" {
 		return nil
 	}
-	if _, err := os.Stat(sessionCWD); err == nil {
+	envID := env.NormalizeID(manager.EnvironmentID())
+	if envID == env.LocalID {
+		if _, err := os.Stat(sessionCWD); err == nil {
+			return nil
+		}
+		return &MissingSessionCwdError{Issue: SessionCwdIssue{
+			SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
+		}}
+	}
+	if envs == nil {
 		return nil
 	}
-	return &MissingSessionCwdError{Issue: SessionCwdIssue{
-		SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD,
-	}}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	driver, err := envs.Acquire(ctx, envID)
+	if err != nil {
+		return err
+	}
+	if fio := driver.FileIO(); fio != nil {
+		info, statErr := fio.Stat(ctx, sessionCWD)
+		if statErr != nil || !info.IsDir {
+			return &MissingSessionCwdError{Issue: SessionCwdIssue{
+				SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
+			}}
+		}
+	}
+	return nil
+}
+
+func primarySessionPathStyle(manager *session.SessionManager, envID string) env.PathStyle {
+	if manager != nil {
+		activeEnvID, _, activeStyle := manager.ActiveEnvironment()
+		if env.NormalizeID(activeEnvID) == env.NormalizeID(envID) && activeStyle != "" {
+			return activeStyle
+		}
+	}
+	if env.NormalizeID(envID) == env.LocalID {
+		return env.LocalPathStyle()
+	}
+	return ""
 }
 
 func validateCreateResult(result CreateResult, manager *session.SessionManager) error {

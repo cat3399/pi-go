@@ -116,7 +116,7 @@ func openReadIndex(path string, previous ReadIndexIdentity, bounded bool) (*Read
 		needsSeparator: separator, loadDiagnostics: diagnostics,
 	}
 	index.manager = &SessionManager{
-		cwd: header.WorkingDir(), sessionDir: filepath.Dir(path), sessionFile: path,
+		cwd: header.WorkingDir(), envID: header.EnvironmentID(), sessionDir: filepath.Dir(path), sessionFile: path,
 		persist: true, flushed: true, store: store,
 	}
 	if bounded {

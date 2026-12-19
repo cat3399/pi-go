@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	agentruntime "github.com/cat3399/pi-go/internal/runtime"
 )
 
@@ -14,10 +15,12 @@ import (
 // long-lived embedding such as RPC mode. Nil APIKey preserves the distinction
 // between an omitted credential and an explicitly invalid empty credential.
 type ProductionRuntimeOptions struct {
-	SessionPath string
-	ProviderID  string
-	ModelID     string
-	APIKey      *string
+	SessionPath   string
+	ProviderID    string
+	ModelID       string
+	APIKey        *string
+	EnvManager    *env.Manager
+	EnvironmentID string
 }
 
 // OpenProductionRuntime performs the same cwd-bound production assembly and
@@ -39,6 +42,15 @@ func OpenProductionRuntime(ctx context.Context, config ProductionConfig, selecti
 		if !utf8.ValidString(*selection.APIKey) || strings.TrimSpace(*selection.APIKey) == "" || strings.ContainsFunc(*selection.APIKey, unicode.IsControl) {
 			return nil, fmt.Errorf("%w: API key must be non-empty valid UTF-8 without control characters", ErrInvalidArguments)
 		}
+	}
+	if strings.TrimSpace(selection.EnvironmentID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(selection.EnvironmentID)); err != nil {
+			return nil, fmt.Errorf("%w: environment ID: %w", ErrInvalidArguments, err)
+		}
+		config.EnvironmentID = strings.TrimSpace(selection.EnvironmentID)
+	}
+	if selection.EnvManager != nil {
+		config.EnvManager = selection.EnvManager
 	}
 	parsed := options{
 		sessionPath: selection.SessionPath, providerID: selection.ProviderID,
@@ -65,15 +77,23 @@ func OpenProductionRuntime(ctx context.Context, config ProductionConfig, selecti
 			_ = manager.Close()
 		}
 	}()
-	if err := agentruntime.AssertSessionCwdExists(manager, dependencies.workingDir); err != nil {
+	envs := environmentAcquirer(dependencies.envManager)
+	if err := agentruntime.AssertSessionWorkspaceExists(ctx, manager, envs, dependencies.workingDir); err != nil {
 		return nil, err
 	}
 	runtime, err := agentruntime.Create(ctx, dependencies.factory, agentruntime.InitialOptions{
-		CWD: manager.Cwd(), AgentDir: dependencies.agentDir, SessionManager: manager,
+		CWD: manager.Cwd(), AgentDir: dependencies.agentDir, Envs: envs, SessionManager: manager,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize agent runtime: %w", err)
 	}
 	ownedByRuntime = true
 	return runtime, nil
+}
+
+func environmentAcquirer(mgr *env.Manager) agentruntime.EnvironmentAcquirer {
+	if mgr == nil {
+		return nil
+	}
+	return mgr
 }

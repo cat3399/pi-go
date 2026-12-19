@@ -5,12 +5,14 @@
 | 用户设置 | `~/.pi-go/agent/settings.json` |
 | Provider 凭据 | `~/.pi-go/agent/auth.json` |
 | 模型配置 | `~/.pi-go/agent/models.json` |
-| 会话 | `~/.pi-go/agent/sessions/<编码后的工作目录>/` |
+| 执行环境配置 | `~/.pi-go/agent/environments.json` |
+| 会话 | `~/.pi-go/agent/sessions/<编码后的工作目录>/`（非 `local` 为 `--env-<id>--<编码路径>--`） |
+| 截断输出与终端日志归档 | `~/.pi-go/agent/artifacts/` |
 | 模型失败原始记录 | `~/.pi-go/agent/diagnostics/providers/` |
-| 项目目录列表 | `~/.pi-go/agent/projects.json` |
-| 项目信任记录 | `~/.pi-go/agent/trust.json` |
+| 项目目录列表 | `~/.pi-go/agent/projects.json`（按 `(environmentId, path)` 隔离） |
+| 项目信任记录 | `~/.pi-go/agent/trust.json`（非 `local` 按 `env:<id>:<path>` 隔离） |
 | 用户技能、模板 | `~/.pi-go/agent/skills/`、`prompts/` |
-| 项目设置、技能、模板 | `<项目>/.pi-go/settings.json`、`skills/`、`prompts/` |
+| 项目设置、技能、模板 | `<主工作区>/.pi-go/settings.json`、`skills/`、`prompts/` |
 | 内置源码和文档 | 正式版 `~/.pi-go/knowledge/<版本号>/`；开发版见[本地源码](self-knowledge.md) |
 
 `PI_GO_AGENT_DIR` 覆盖用户数据目录；支持 `--agent-dir` 的入口以该参数为最高优先级。相对路径
@@ -35,7 +37,7 @@ README 和源码位置由随二进制携带的资料决定。
 }
 ```
 
-项目设置在项目信任后参与合并。用户和项目的 `SYSTEM.md` 可以替换默认系统提示；
+项目设置在项目信任后参与合并，并始终锚定会话主工作区；非 `local` 执行环境的 `shellPath`、`shellCommandPrefix` 与附加环境变量在 `environments.json` 中按环境独立配置，不继承全局 `settings.json` 中的本机 shell 路径（详见[执行环境与多机协作](environments.md)）。用户和项目的 `SYSTEM.md` 可以替换默认系统提示；
 `APPEND_SYSTEM.md` 追加指令，同类文件优先选择项目版本。项目根目录和祖先目录的
 `AGENTS.md` / `CLAUDE.md` 仍作为共享项目指令加载。共享 `.agents/skills` 的发现规则保持独立。
 修改后可使用 `/reload`。

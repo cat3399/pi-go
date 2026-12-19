@@ -1,0 +1,736 @@
+package env
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+const (
+	defaultIdleTimeout  = 5 * time.Minute
+	defaultReapInterval = 30 * time.Second
+)
+
+type EventType string
+
+const (
+	EventStatusChanged EventType = "status_changed"
+	EventConfigSaved   EventType = "config_saved"
+	EventConfigDeleted EventType = "config_deleted"
+)
+
+type Event struct {
+	Type  EventType `json:"type"`
+	EnvID string    `json:"envId"`
+	Info  Info      `json:"info"`
+}
+
+type ManagerOptions struct {
+	AgentDir     string
+	LocalCWD     string
+	IdleTimeout  time.Duration // 0 uses defaultIdleTimeout; <0 disables background idle reaper
+	ReapInterval time.Duration // 0 uses defaultReapInterval
+}
+
+// Manager owns environment configuration persistence (AgentDir/environments.json),
+// the built-in local environment, active Driver instances, idle connection reaping,
+// worker pairing token issuance, WebSocket acceptance, and status subscriptions.
+type Manager struct {
+	mu           sync.RWMutex
+	agentDir     string
+	localCWD     string
+	configs      map[string]Config
+	drivers      map[string]Driver
+	subscribers  map[uint64]func(Event)
+	nextSubID    uint64
+	closed       bool
+	idleTimeout  time.Duration
+	reapInterval time.Duration
+	reapStop     chan struct{}
+	reapDone     chan struct{}
+	closeOnce    sync.Once
+}
+
+func NewManager(opts ManagerOptions) (*Manager, error) {
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout == 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+	reapInterval := opts.ReapInterval
+	if reapInterval == 0 {
+		reapInterval = defaultReapInterval
+	}
+
+	m := &Manager{
+		agentDir:     strings.TrimSpace(opts.AgentDir),
+		localCWD:     opts.LocalCWD,
+		configs:      make(map[string]Config),
+		drivers:      make(map[string]Driver),
+		subscribers:  make(map[uint64]func(Event)),
+		idleTimeout:  idleTimeout,
+		reapInterval: reapInterval,
+	}
+
+	// Register built-in local environment. Keep runtime localCWD separate from
+	// persistable m.configs[LocalID].DefaultCWD so saving an unrelated remote
+	// environment never freezes the first launch's LocalCWD in environments.json.
+	localCfg := Config{
+		ID:     LocalID,
+		Name:   "Local",
+		Driver: DriverLocal,
+	}
+	m.configs[LocalID] = localCfg
+	localDrv := NewLocalDriver(localCfg)
+	localDrv.setFallbackCWD(m.localCWD)
+	m.drivers[LocalID] = localDrv
+
+	if m.agentDir != "" {
+		loaded, err := LoadConfigs(m.agentDir)
+		if err != nil {
+			return nil, err
+		}
+		for _, cfg := range loaded {
+			if cfg.ID == LocalID {
+				m.configs[LocalID] = cfg
+				drv := NewLocalDriver(cfg)
+				drv.setFallbackCWD(m.localCWD)
+				m.drivers[LocalID] = drv
+				continue
+			}
+			drv, err := m.buildDriver(cfg)
+			if err != nil {
+				return nil, err
+			}
+			m.configs[cfg.ID] = cfg
+			m.drivers[cfg.ID] = drv
+		}
+	}
+
+	if m.idleTimeout > 0 && m.reapInterval > 0 {
+		m.reapStop = make(chan struct{})
+		m.reapDone = make(chan struct{})
+		go m.reapLoop()
+	}
+	return m, nil
+}
+
+func (m *Manager) buildDriver(cfg Config) (Driver, error) {
+	onStatus := func(info Info) {
+		m.emit(Event{
+			Type:  EventStatusChanged,
+			EnvID: info.ID,
+			Info:  info,
+		})
+	}
+	switch cfg.Driver {
+	case DriverLocal:
+		d := NewLocalDriver(cfg)
+		if cfg.ID == LocalID {
+			d.setFallbackCWD(m.localCWD)
+		}
+		return d, nil
+	case DriverSSH:
+		d, err := NewSSHDriver(cfg)
+		if err != nil {
+			return nil, err
+		}
+		d.onStatusChange = onStatus
+		return d, nil
+	case DriverDocker:
+		d, err := NewDockerDriver(cfg)
+		if err != nil {
+			return nil, err
+		}
+		d.onStatusChange = onStatus
+		return d, nil
+	case DriverWorker:
+		d, err := NewWorkerDriver(cfg)
+		if err != nil {
+			return nil, err
+		}
+		d.onStatusChange = onStatus
+		return d, nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported driver %q", ErrInvalidConfig, cfg.Driver)
+	}
+}
+
+func (m *Manager) reapLoop() {
+	defer close(m.reapDone)
+	ticker := time.NewTicker(m.reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.reapStop:
+			return
+		case <-ticker.C:
+			m.ReapIdle(m.idleTimeout)
+		}
+	}
+}
+
+// ReapIdle evicts idle pooled connections that have zero active operations and
+// have been unused for at least idleFor. Returns the count of evicted drivers.
+func (m *Manager) ReapIdle(idleFor time.Duration) int {
+	m.mu.RLock()
+	drivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		drivers = append(drivers, d)
+	}
+	m.mu.RUnlock()
+
+	type idleEvictable interface {
+		EvictIfIdle(time.Duration) bool
+	}
+	evicted := 0
+	for _, d := range drivers {
+		if ev, ok := d.(idleEvictable); ok {
+			if ev.EvictIfIdle(idleFor) {
+				evicted++
+			}
+		}
+	}
+	return evicted
+}
+
+// List returns redacted Info snapshots for all environments with ZERO network I/O.
+// The built-in local environment is always first, followed by others sorted by ID.
+func (m *Manager) List() []Info {
+	m.mu.RLock()
+	drivers := make([]Driver, 0, len(m.drivers))
+	for _, d := range m.drivers {
+		drivers = append(drivers, d)
+	}
+	m.mu.RUnlock()
+
+	infos := make([]Info, 0, len(drivers))
+	for _, d := range drivers {
+		infos = append(infos, d.SnapshotInfo())
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].ID == LocalID {
+			return true
+		}
+		if infos[j].ID == LocalID {
+			return false
+		}
+		return infos[i].ID < infos[j].ID
+	})
+	return infos
+}
+
+// GetInfo returns the redacted Info snapshot for id with ZERO network I/O.
+func (m *Manager) GetInfo(id string) (Info, bool) {
+	id = NormalizeID(id)
+	m.mu.RLock()
+	d, ok := m.drivers[id]
+	m.mu.RUnlock()
+	if !ok {
+		return Info{}, false
+	}
+	return d.SnapshotInfo(), true
+}
+
+// Acquire returns a connected/ready Driver for id.
+// Returns ErrOffline for a disconnected worker, lazy-connects for ssh/docker,
+// and returns ErrNotFound if id does not exist.
+func (m *Manager) Acquire(ctx context.Context, id string) (Driver, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: environment manager is nil", ErrOffline)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id = NormalizeID(id)
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil, ErrOffline
+	}
+	d, ok := m.drivers[id]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: environment %q", ErrNotFound, id)
+	}
+
+	switch drv := d.(type) {
+	case *LocalDriver:
+		return drv, nil
+	case *WorkerDriver:
+		if !drv.isOnline() {
+			return nil, fmt.Errorf("%w: worker %q is not connected", ErrOffline, id)
+		}
+		return drv, nil
+	case *SSHDriver:
+		if err := drv.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+		return drv, nil
+	case *DockerDriver:
+		if err := drv.ensureConnected(ctx); err != nil {
+			return nil, err
+		}
+		return drv, nil
+	default:
+		return d, nil
+	}
+}
+
+// SaveConfig creates or updates an environment configuration and persists environments.json.
+// Existing secrets (SSH.Password, Worker.TokenHash) are preserved if omitted during an update.
+func (m *Manager) SaveConfig(cfg Config) (Info, error) {
+	next := cfg.Clone()
+	next.ID = strings.TrimSpace(next.ID)
+	if next.ID == "" {
+		return Info{}, fmt.Errorf("%w: environment id is required", ErrInvalidConfig)
+	}
+	if next.Driver == "" && next.ID == LocalID {
+		next.Driver = DriverLocal
+	}
+	clearDerivedSecretFlags(&next)
+	if err := next.Validate(); err != nil {
+		return Info{}, err
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Info{}, ErrOffline
+	}
+
+	existing, existed := m.configs[next.ID]
+	if existed {
+		preserveSecrets(&next, existing)
+	}
+	if next.Driver == DriverWorker && next.Worker == nil {
+		next.Worker = &WorkerConfig{}
+	}
+
+	// Snapshot configs for persistence before mutating live state.
+	persisted := m.collectPersistableConfigsLocked(next.ID, &next)
+	if err := SaveConfigs(m.agentDir, persisted); err != nil {
+		m.mu.Unlock()
+		return Info{}, err
+	}
+
+	var oldToClose Driver
+	var info Info
+
+	if existingDrv, ok := m.drivers[next.ID]; ok {
+		if wd, isWorker := existingDrv.(*WorkerDriver); isWorker && next.Driver == DriverWorker {
+			oldToken := ""
+			if existing.Worker != nil {
+				oldToken = existing.Worker.TokenHash
+			}
+			newToken := ""
+			if next.Worker != nil {
+				newToken = next.Worker.TokenHash
+			}
+			if oldToken != "" && newToken != oldToken {
+				// Token rotated: replace driver to disconnect stale client.
+				newDrv, err := m.buildDriver(next)
+				if err != nil {
+					m.mu.Unlock()
+					return Info{}, err
+				}
+				oldToClose = existingDrv
+				m.drivers[next.ID] = newDrv
+				info = newDrv.SnapshotInfo()
+			} else {
+				wd.updateConfig(next)
+				info = wd.SnapshotInfo()
+			}
+		} else {
+			newDrv, err := m.buildDriver(next)
+			if err != nil {
+				m.mu.Unlock()
+				return Info{}, err
+			}
+			oldToClose = existingDrv
+			m.drivers[next.ID] = newDrv
+			info = newDrv.SnapshotInfo()
+		}
+	} else {
+		newDrv, err := m.buildDriver(next)
+		if err != nil {
+			m.mu.Unlock()
+			return Info{}, err
+		}
+		m.drivers[next.ID] = newDrv
+		info = newDrv.SnapshotInfo()
+	}
+
+	m.configs[next.ID] = next
+	m.mu.Unlock()
+
+	if oldToClose != nil {
+		_ = oldToClose.Close()
+	}
+	m.emit(Event{
+		Type:  EventConfigSaved,
+		EnvID: info.ID,
+		Info:  info,
+	})
+	return info, nil
+}
+
+func preserveSecrets(next *Config, existing Config) {
+	if next.SSH != nil && next.SSH.Password == "" && existing.SSH != nil && existing.SSH.Password != "" {
+		next.SSH.Password = existing.SSH.Password
+	}
+	if next.Driver == DriverWorker && existing.Worker != nil && existing.Worker.TokenHash != "" {
+		if next.Worker == nil {
+			next.Worker = &WorkerConfig{}
+		}
+		if next.Worker.TokenHash == "" {
+			next.Worker.TokenHash = existing.Worker.TokenHash
+		}
+	}
+}
+
+func (m *Manager) collectPersistableConfigsLocked(overrideID string, override *Config) []Config {
+	out := make([]Config, 0, len(m.configs)+1)
+	for id, cfg := range m.configs {
+		if id == overrideID {
+			continue
+		}
+		if id == LocalID && isDefaultLocalConfig(cfg) {
+			continue
+		}
+		out = append(out, cfg.Clone())
+	}
+	if override != nil {
+		if override.ID != LocalID || !isDefaultLocalConfig(*override) {
+			out = append(out, override.Clone())
+		}
+	}
+	return out
+}
+
+func isDefaultLocalConfig(cfg Config) bool {
+	return cfg.ID == LocalID &&
+		cfg.Driver == DriverLocal &&
+		(cfg.Name == "" || cfg.Name == "Local") &&
+		cfg.Description == "" &&
+		cfg.DefaultCWD == "" &&
+		cfg.ShellPath == "" &&
+		cfg.CommandPrefix == "" &&
+		len(cfg.Env) == 0
+}
+
+// DeleteConfig deletes a configured environment. Deleting the built-in local
+// environment is forbidden.
+func (m *Manager) DeleteConfig(id string) error {
+	id = NormalizeID(id)
+	if id == LocalID {
+		return fmt.Errorf("%w: cannot delete built-in %q environment", ErrInvalidConfig, LocalID)
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrOffline
+	}
+	drv, ok := m.drivers[id]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: environment %q", ErrNotFound, id)
+	}
+	persisted := m.collectPersistableConfigsLocked(id, nil)
+	if err := SaveConfigs(m.agentDir, persisted); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	info := drv.SnapshotInfo()
+	delete(m.drivers, id)
+	delete(m.configs, id)
+	m.mu.Unlock()
+
+	_ = drv.Close()
+	m.emit(Event{
+		Type:  EventConfigDeleted,
+		EnvID: id,
+		Info:  info,
+	})
+	return nil
+}
+
+// Test probes an existing environment by ID via Driver.Ping.
+func (m *Manager) Test(ctx context.Context, id string) (Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id = NormalizeID(id)
+	m.mu.RLock()
+	d, ok := m.drivers[id]
+	m.mu.RUnlock()
+	if !ok {
+		return Info{}, fmt.Errorf("%w: environment %q", ErrNotFound, id)
+	}
+	return d.Ping(ctx)
+}
+
+// TestConfig probes a candidate environment configuration without mutating persisted state.
+// If cfg.ID matches an existing config and omits secrets, existing secrets are used for the probe.
+func (m *Manager) TestConfig(ctx context.Context, cfg Config) (Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	candidate := cfg.Clone()
+	candidate.ID = strings.TrimSpace(candidate.ID)
+	if candidate.ID == "" {
+		candidate.ID = "test-probe"
+	}
+	clearDerivedSecretFlags(&candidate)
+	if err := candidate.Validate(); err != nil {
+		return Info{}, err
+	}
+
+	m.mu.RLock()
+	existing, hasExisting := m.configs[candidate.ID]
+	existingDrv := m.drivers[candidate.ID]
+	m.mu.RUnlock()
+
+	if hasExisting {
+		preserveSecrets(&candidate, existing)
+	}
+
+	if candidate.Driver == DriverWorker {
+		if wd, ok := existingDrv.(*WorkerDriver); ok {
+			return wd.Ping(ctx)
+		}
+		return Info{
+			ID:     candidate.ID,
+			Name:   candidate.Name,
+			Driver: DriverWorker,
+			Status: StatusOffline,
+			Config: candidate.Redacted(),
+		}, ErrOffline
+	}
+
+	tmp, err := m.buildDriver(candidate)
+	if err != nil {
+		return Info{}, err
+	}
+	defer tmp.Close()
+	return tmp.Ping(ctx)
+}
+
+// CreatePairingToken generates a fresh cryptographically random pairing token
+// for worker environment id, stores its SHA-256 hash in the config, persists
+// environments.json, and returns the plaintext token once.
+// If id does not yet exist, a Worker environment configuration is created for it.
+func (m *Manager) CreatePairingToken(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if err := ValidateID(id); err != nil {
+		return "", err
+	}
+	if id == LocalID {
+		return "", fmt.Errorf("%w: cannot create worker pairing token for %q", ErrInvalidConfig, LocalID)
+	}
+
+	token, err := GenerateToken()
+	if err != nil {
+		return "", err
+	}
+	tokenHash := HashToken(token)
+
+	m.mu.RLock()
+	existing, exists := m.configs[id]
+	m.mu.RUnlock()
+
+	var cfg Config
+	if exists {
+		if existing.Driver != DriverWorker {
+			return "", fmt.Errorf("%w: environment %q uses driver %q, not worker", ErrInvalidConfig, id, existing.Driver)
+		}
+		cfg = existing.Clone()
+		if cfg.Worker == nil {
+			cfg.Worker = &WorkerConfig{}
+		}
+		cfg.Worker.TokenHash = tokenHash
+	} else {
+		cfg = Config{
+			ID:     id,
+			Name:   id,
+			Driver: DriverWorker,
+			Worker: &WorkerConfig{TokenHash: tokenHash},
+		}
+	}
+	if _, err := m.SaveConfig(cfg); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// AcceptWorkerWebSocket authenticates a reverse-connecting WorkerClient via
+// Bearer token, completes the worker handshake, and serves the multiplexed
+// connection until it closes.
+func (m *Manager) AcceptWorkerWebSocket(w http.ResponseWriter, r *http.Request) {
+	token := extractBearerToken(r)
+	if token == "" {
+		http.Error(w, "missing authorization token", http.StatusUnauthorized)
+		return
+	}
+
+	envID, wd := m.matchWorkerToken(token)
+	if wd == nil {
+		http.Error(w, "invalid worker token", http.StatusUnauthorized)
+		return
+	}
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(workerWSReadLimit)
+	defer ws.Close(websocket.StatusNormalClosure, "closed")
+
+	hsCtx, hsCancel := context.WithTimeout(r.Context(), workerHandshakeTimeout)
+	_, raw, err := ws.Read(hsCtx)
+	hsCancel()
+	if err != nil {
+		return
+	}
+	frame, err := decodeWorkerFrame(raw)
+	if err != nil || frame.typ != frameHello {
+		_ = writeHandshakeAck(ws, workerHelloAck{OK: false, Error: "expected hello frame"})
+		return
+	}
+	var hello workerHello
+	if err := json.Unmarshal(frame.payload, &hello); err != nil {
+		_ = writeHandshakeAck(ws, workerHelloAck{OK: false, Error: "invalid hello payload"})
+		return
+	}
+	if hello.ID != "" && hello.ID != envID {
+		_ = writeHandshakeAck(ws, workerHelloAck{OK: false, Error: fmt.Sprintf("worker id %q does not match token env %q", hello.ID, envID)})
+		return
+	}
+	hello.ID = envID
+
+	if err := writeHandshakeAck(ws, workerHelloAck{
+		OK:           true,
+		EnvID:        envID,
+		AllowedRoots: wd.configuredAllowedRoots(),
+	}); err != nil {
+		return
+	}
+
+	wd.attach(r.Context(), ws, hello)
+}
+
+func writeHandshakeAck(ws *websocket.Conn, ack workerHelloAck) error {
+	payload, err := json.Marshal(ack)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return ws.Write(ctx, websocket.MessageBinary, encodeWorkerFrame(0, frameHelloAck, payload))
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
+		return q
+	}
+	return ""
+}
+
+func (m *Manager) matchWorkerToken(token string) (string, *WorkerDriver) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return "", nil
+	}
+	for id, cfg := range m.configs {
+		if cfg.Driver != DriverWorker || cfg.Worker == nil || cfg.Worker.TokenHash == "" {
+			continue
+		}
+		if VerifyToken(token, cfg.Worker.TokenHash) {
+			if wd, ok := m.drivers[id].(*WorkerDriver); ok {
+				return id, wd
+			}
+		}
+	}
+	return "", nil
+}
+
+// Subscribe registers a listener for environment status and configuration events.
+// Returns an idempotent unsubscribe function.
+func (m *Manager) Subscribe(fn func(Event)) func() {
+	if fn == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	m.nextSubID++
+	id := m.nextSubID
+	m.subscribers[id] = fn
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.subscribers, id)
+			m.mu.Unlock()
+		})
+	}
+}
+
+func (m *Manager) emit(ev Event) {
+	m.mu.RLock()
+	if len(m.subscribers) == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	subs := make([]func(Event), 0, len(m.subscribers))
+	for _, fn := range m.subscribers {
+		subs = append(subs, fn)
+	}
+	m.mu.RUnlock()
+
+	for _, fn := range subs {
+		fn(ev)
+	}
+}
+
+// Close stops the background idle reaper and closes all managed drivers.
+func (m *Manager) Close() error {
+	var closeErr error
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		stopCh := m.reapStop
+		doneCh := m.reapDone
+		drivers := make([]Driver, 0, len(m.drivers))
+		for _, d := range m.drivers {
+			drivers = append(drivers, d)
+		}
+		m.mu.Unlock()
+
+		if stopCh != nil {
+			close(stopCh)
+			<-doneCh
+		}
+		for _, d := range drivers {
+			if err := d.Close(); err != nil {
+				closeErr = errors.Join(closeErr, err)
+			}
+		}
+	})
+	return closeErr
+}

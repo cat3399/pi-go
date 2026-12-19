@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/acp"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 // BackendSettings belong to the host user. Defaults apply only at creation.
@@ -210,6 +211,14 @@ func (s *Service) runtimePromptPath(id string) string {
 	return filepath.Join(s.backendDir(), "runtime", id+".md")
 }
 
+func (s *Service) acpScratchDir(envID string, style env.PathStyle, remoteCWD string) string {
+	normEnv := env.NormalizeID(envID)
+	if style == "" {
+		style = s.envPathStyleNoIO(normEnv, remoteCWD)
+	}
+	return filepath.Join(s.paths.AgentDir, "acp-scratch", env.EncodePathBucket(normEnv, style, remoteCWD))
+}
+
 func backendID(id string) bool {
 	if !strings.HasPrefix(id, "acp-") || (len(id) < 30 || len(id) > 80) {
 		return false
@@ -237,6 +246,7 @@ func (s *Service) binding(id string) (backendBinding, error) {
 	if b.Info.ID != id || b.RemoteID == "" {
 		return b, errors.New("外部对话绑定无效")
 	}
+	b.Info.EnvironmentID = env.NormalizeID(b.Info.EnvironmentID)
 	_, err = adapterFor(b.Info.Backend)
 	return b, err
 }

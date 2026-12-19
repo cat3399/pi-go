@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/session"
@@ -66,6 +67,18 @@ type SessionConfig struct {
 	StandaloneBash StandaloneBashExecutor
 	// Terminals are session-owned, independent of tool selection and reload.
 	Terminals *terminal.Service
+	// EnvironmentSwitcher switches the session's active execution environment
+	// and working directory while keeping the primary workspace's static
+	// SystemPrompt and resource anchors unchanged.
+	EnvironmentSwitcher EnvironmentSwitcher
+	// EnvironmentPreflight validates that a target environment and working
+	// directory are reachable and valid before accepting a queued switch during
+	// an active turn.
+	EnvironmentPreflight EnvironmentPreflight
+	// OnEnvironmentOffline is invoked when tree navigation lands on a branch
+	// whose environment cannot be acquired and the session enters fail-closed
+	// offline mode.
+	OnEnvironmentOffline func(envID, cwd string, err error)
 	// ResolveStandaloneBash mirrors executeBash's live SettingsManager shell
 	// lookup. A custom per-call ExecuteBashOptions.Executor still takes
 	// precedence. Nil uses StandaloneBash as a stable injected fallback.
@@ -410,6 +423,13 @@ type AgentSession struct {
 	reloadTools            func(context.Context) (ToolRuntime, error)
 	standaloneBash         StandaloneBashExecutor
 	terminals              *terminal.Service
+	envSwitcher            EnvironmentSwitcher
+	envPreflight           EnvironmentPreflight
+	onEnvOffline           func(envID, cwd string, err error)
+	activeEnvID            string
+	activeCWD              string
+	activePathStyle        env.PathStyle
+	activeEnvOffline       bool
 	resolveStandaloneBash  func(context.Context) (StandaloneBashExecutor, error)
 	bashCommandPrefix      string
 	resolveBashPrefix      func() string
@@ -477,9 +497,11 @@ type AgentSession struct {
 	contextCompaction         *contextCompactionRequest
 	contextRequest            *pendingContextChange
 	lastContextChange         *ContextChangeResult
+	pendingEnvChange          *pendingEnvironmentChange
 	contextAccessInstructions ContextAccessInstructions
 	contextAccessEnvironment  map[string]string
 	contextAccessCloser       io.Closer
+	closers                   []io.Closer
 	contextReminderKey        string
 	contextReminderLevel      uint8
 	contextRebuildPending     bool
@@ -660,11 +682,19 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 	hooks.MessageHandlers = append([]MessageHook(nil), config.Hooks.MessageHandlers...)
 	hooks.ToolResultHandlers = append([]AfterToolCallHook(nil), config.Hooks.ToolResultHandlers...)
 	config.Hooks = hooks
+	activeEnvID, activeCWD, activePathStyle := config.SessionManager.ActiveEnvironment()
+	activeEnvID = env.NormalizeID(activeEnvID)
 	s := &AgentSession{
 		sessionManager: config.SessionManager, systemOptions: systemOptions,
 		resources: config.Resources, reloadRuntime: config.ReloadRuntime, reloadTools: config.ReloadTools,
 		standaloneBash: config.StandaloneBash, resolveStandaloneBash: config.ResolveStandaloneBash,
 		terminals:         config.Terminals,
+		envSwitcher:       config.EnvironmentSwitcher,
+		envPreflight:      config.EnvironmentPreflight,
+		onEnvOffline:      config.OnEnvironmentOffline,
+		activeEnvID:       activeEnvID,
+		activeCWD:         activeCWD,
+		activePathStyle:   activePathStyle,
 		bashCommandPrefix: config.BashCommandPrefix, resolveBashPrefix: config.ResolveBashCommandPrefix,
 		toolExecutor: config.Tool, toolRegistry: toolRegistry, toolOrder: toolOrder,
 		toolMetadata:   cloneToolMetadataForRegistry(config.ToolMetadata, toolRegistry),
@@ -701,7 +731,7 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 		SteeringMode: config.SteeringMode, FollowUpMode: config.FollowUpMode,
 		Now:                 config.Now,
 		PrepareTurn:         s.prepareTurn,
-		PrepareNextTurn:     s.prepareContextChange,
+		PrepareNextTurn:     s.prepareNextTurn,
 		ShouldStopAfterTurn: s.stopAfterContextHandoff,
 	})
 	if err != nil {
@@ -2786,6 +2816,7 @@ func (s *AgentSession) finishSessionRun(run *sessionRun) {
 		return
 	}
 	s.cancelContextChangeLocked(run)
+	s.cancelEnvironmentChangeLocked(run)
 	s.run = nil
 	s.unlockLifecycle()
 	s.completeSessionRun(run)
@@ -2855,6 +2886,7 @@ func (s *AgentSession) settleSessionRun(run *sessionRun) error {
 	}
 	run.agentRunActive = false
 	s.cancelContextChangeLocked(run)
+	s.cancelEnvironmentChangeLocked(run)
 	s.run = nil
 	s.settlingCallbacks++
 	s.unlockLifecycle()
@@ -3386,8 +3418,15 @@ func (s *AgentSession) Shutdown(ctx context.Context, options SessionShutdownOpti
 	contextCloser := s.contextAccessCloser
 	s.contextAccessCloser = nil
 	s.contextAccessEnvironment = nil
+	closers := s.closers
+	s.closers = nil
 	s.unlockLifecycle()
 	accessCloseErr := closeContextAccess(contextCloser)
+	for _, closer := range closers {
+		if closer != nil {
+			accessCloseErr = errors.Join(accessCloseErr, closer.Close())
+		}
+	}
 	s.mu.Lock()
 	unsubscribe := s.loopUnsubscribe
 	s.loopUnsubscribe = nil
@@ -3781,6 +3820,7 @@ func (s *AgentSession) navigateTreeWithRun(
 	if err := s.reloadAgentMessagesFromSession(); err != nil {
 		return NavigateTreeResult{}, err
 	}
+	s.syncEnvironmentAfterTreeNavigation(branchCtx)
 	if hook := s.hooks.SessionTree; hook != nil {
 		newLeaf, hasNewLeaf := manager.LeafID()
 		var actualNewLeaf *string

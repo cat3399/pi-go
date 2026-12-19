@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
@@ -54,23 +57,61 @@ type fileIndexLoad struct {
 }
 
 func (s *Service) QueryFileIndex(ctx context.Context, cwd, query string) (FileIndexResult, error) {
+	return s.QueryFileIndexInEnv(ctx, env.LocalID, cwd, query)
+}
+
+func (s *Service) QueryFileIndexInEnv(ctx context.Context, envID, cwd, query string) (FileIndexResult, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return FileIndexResult{}, err
 	}
-	resolved, err := s.authorizeResourcePath(cwd, true)
-	if err != nil {
-		return FileIndexResult{}, err
+	if strings.TrimSpace(envID) != "" {
+		if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+			return FileIndexResult{}, err
+		}
 	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return FileIndexResult{}, err
+	normID := env.NormalizeID(envID)
+
+	var (
+		cacheKey string
+		load     func(context.Context, string) (fileIndexListing, error)
+	)
+	if normID == env.LocalID {
+		resolved, err := s.authorizeResourcePath(cwd, true)
+		if err != nil {
+			return FileIndexResult{}, err
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return FileIndexResult{}, err
+		}
+		if !info.IsDir() {
+			return FileIndexResult{}, ErrPathNotDirectory
+		}
+		cacheKey = envCacheKey(env.LocalID, env.LocalPathStyle(), resolved)
+		load = func(loadCtx context.Context, _ string) (fileIndexListing, error) {
+			return loadFileIndexListing(loadCtx, resolved)
+		}
+	} else {
+		driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, cwd, true)
+		if err != nil {
+			return FileIndexResult{}, err
+		}
+		info, err := driver.FileIO().Stat(ctx, resolved)
+		if err != nil {
+			return FileIndexResult{}, err
+		}
+		if !info.IsDir {
+			return FileIndexResult{}, ErrPathNotDirectory
+		}
+		cacheKey = envCacheKey(normID, driver.PathStyle(), resolved)
+		load = func(loadCtx context.Context, _ string) (fileIndexListing, error) {
+			return loadRemoteFileIndexListing(loadCtx, driver, resolved)
+		}
 	}
-	if !info.IsDir() {
-		return FileIndexResult{}, ErrPathNotDirectory
-	}
+
 	query = truncateRunes(query, fileIndexQueryLimit)
-	cached, err := s.cachedFileIndex(ctx, resolved, loadFileIndexListing)
+	cached, err := s.cachedFileIndex(ctx, cacheKey, load)
 	if err != nil {
 		return FileIndexResult{}, err
 	}
@@ -90,6 +131,150 @@ func (s *Service) QueryFileIndex(ctx context.Context, cwd, query string) (FileIn
 		files = files[:fileIndexClientCap]
 	}
 	return FileIndexResult{Files: append([]string(nil), files...), Truncated: truncated}, ctx.Err()
+}
+
+func loadRemoteFileIndexListing(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
+	if listing, ok := listFilesWithGitInEnv(ctx, driver, cwd); ok {
+		return listing, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fileIndexListing{}, err
+	}
+	return listFilesWithFindInEnv(ctx, driver, cwd)
+}
+
+func listFilesWithGitInEnv(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, bool) {
+	output, err := runGitRawInEnv(ctx, driver, cwd, fileIndexGitBytes,
+		"ls-files", "--cached", "--others", "--exclude-standard", "-z",
+	)
+	if err != nil {
+		return fileIndexListing{}, false
+	}
+	records := strings.Split(string(output), "\x00")
+	files := make([]string, 0, min(len(records), fileIndexGitCap))
+	for _, record := range records {
+		if record == "" {
+			continue
+		}
+		if len(files) >= fileIndexGitCap {
+			return fileIndexListing{files: files, hardTruncated: true}, true
+		}
+		files = append(files, record)
+	}
+	return fileIndexListing{files: files}, true
+}
+
+func listFilesWithFindInEnv(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
+	if driver.PathStyle() == env.PathStyleWindows {
+		return listFilesWithReadDirInEnv(ctx, driver, cwd)
+	}
+
+	// Single remote find command via direct argv (no shell interpretation) with
+	// directory pruning to avoid recursive RPC walks; falls back to bounded
+	// FileIO.ReadDir when `find` is unavailable.
+	findArgs := []string{
+		"find", ".", "-maxdepth", strconv.Itoa(fileIndexWalkDepth + 1),
+		"(",
+		"-name", "node_modules", "-o",
+		"-name", ".git", "-o",
+		"-name", ".next", "-o",
+		"-name", "dist", "-o",
+		"-name", "build", "-o",
+		"-name", "__pycache__", "-o",
+		"-name", ".turbo", "-o",
+		"-name", ".cache", "-o",
+		"-name", "coverage", "-o",
+		"-name", ".pytest_cache", "-o",
+		"-name", ".mypy_cache", "-o",
+		"-name", "target", "-o",
+		"-name", "vendor",
+		")", "-prune",
+		"-o", "-type", "f", "!", "-name", ".DS_Store", "!", "-name", "*.pyc", "-print",
+	}
+	output, status, err := runEnvArgs(ctx, driver, cwd, gitChangesTimeout, fileIndexGitBytes, true, findArgs...)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, errEnvExecTimedOut) && !errors.Is(err, errEnvExecOutputExceeded) {
+			if listing, walkErr := listFilesWithReadDirInEnv(ctx, driver, cwd); walkErr == nil {
+				return listing, nil
+			}
+		}
+		return fileIndexListing{}, err
+	}
+	if status.HasCode && status.Code == 127 && len(output) == 0 && ctx.Err() == nil {
+		return listFilesWithReadDirInEnv(ctx, driver, cwd)
+	}
+	lines := strings.Split(string(output), "\n")
+	files := make([]string, 0, min(len(lines), fileIndexWalkCap))
+	for _, raw := range lines {
+		line := strings.TrimRight(raw, "\r")
+		line = strings.TrimPrefix(line, "./")
+		if line == "" || line == "." || isIgnoredRelativePath(line) {
+			continue
+		}
+		if len(files) >= fileIndexWalkCap {
+			return fileIndexListing{files: files, hardTruncated: true}, nil
+		}
+		files = append(files, line)
+	}
+	return fileIndexListing{files: files}, nil
+}
+
+func listFilesWithReadDirInEnv(ctx context.Context, driver env.Driver, cwd string) (fileIndexListing, error) {
+	if driver == nil || driver.FileIO() == nil {
+		return fileIndexListing{}, env.ErrUnsupported
+	}
+	fio := driver.FileIO()
+	style := driver.PathStyle()
+	type queuedDirectory struct {
+		absolute string
+		relative string
+		depth    int
+	}
+	files := make([]string, 0)
+	queue := []queuedDirectory{{absolute: cwd}}
+	for head := 0; head < len(queue); head++ {
+		if err := ctx.Err(); err != nil {
+			return fileIndexListing{}, err
+		}
+		current := queue[head]
+		entries, err := fio.ReadDir(ctx, current.absolute)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.Name == "" || entry.Name == "." || entry.Name == ".." || ignoredFileName(entry.Name) {
+				continue
+			}
+			relative := entry.Name
+			if current.relative != "" {
+				relative = current.relative + "/" + entry.Name
+			}
+			if entry.IsDir && !entry.IsSymlink {
+				if current.depth+1 <= fileIndexWalkDepth {
+					queue = append(queue, queuedDirectory{
+						absolute: env.JoinPath(style, current.absolute, entry.Name),
+						relative: relative,
+						depth:    current.depth + 1,
+					})
+				}
+			} else if entry.IsRegular && !entry.IsSymlink {
+				if len(files) >= fileIndexWalkCap {
+					return fileIndexListing{files: files, hardTruncated: true}, nil
+				}
+				files = append(files, relative)
+			}
+		}
+	}
+	return fileIndexListing{files: files}, nil
+}
+
+func isIgnoredRelativePath(rel string) bool {
+	for _, part := range strings.Split(rel, "/") {
+		if ignoredFileName(part) {
+			return true
+		}
+	}
+	return false
 }
 
 func loadFileIndexListing(ctx context.Context, cwd string) (fileIndexListing, error) {

@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -21,9 +23,10 @@ type ProjectDirectoryCursor struct {
 }
 
 type ProjectDirectoryQuery struct {
-	Cursor       *ProjectDirectoryCursor
-	Limit        int
-	SessionLimit int
+	EnvironmentID string
+	Cursor        *ProjectDirectoryCursor
+	Limit         int
+	SessionLimit  int
 }
 
 type ProjectDirectoryItem struct {
@@ -49,6 +52,13 @@ func (s *Service) ReadProjectDirectory(query ProjectDirectoryQuery) (ProjectDire
 	if query.SessionLimit == 0 {
 		query.SessionLimit = defaultProjectSessionPageSize
 	}
+	envFilter := strings.TrimSpace(query.EnvironmentID)
+	if envFilter != "" {
+		if err := env.ValidateID(envFilter); err != nil {
+			return ProjectDirectoryPage{}, session.ErrInvalidReadQuery
+		}
+		envFilter = env.NormalizeID(envFilter)
+	}
 	var index *directoryIndex
 	start := 0
 	if cursor := query.Cursor; cursor != nil {
@@ -65,7 +75,7 @@ func (s *Service) ReadProjectDirectory(query ProjectDirectoryQuery) (ProjectDire
 			index = nil
 		}
 		s.directoryCache.mu.Unlock()
-		if index != nil && !index.projectIndex {
+		if index != nil && (!index.projectIndex || index.envID != envFilter) {
 			return ProjectDirectoryPage{}, session.ErrInvalidReadQuery
 		}
 	}
@@ -78,7 +88,22 @@ func (s *Service) ReadProjectDirectory(query ProjectDirectoryQuery) (ProjectDire
 		if err != nil {
 			return ProjectDirectoryPage{}, err
 		}
-		index, err = s.projectDirectoryIndex(projects, sessions)
+		if envFilter != "" {
+			filteredProjects := make([]ProjectInfo, 0, len(projects))
+			for _, project := range projects {
+				if env.NormalizeID(project.EnvironmentID) == envFilter {
+					filteredProjects = append(filteredProjects, project)
+				}
+			}
+			filteredSessions := make([]SessionInfo, 0, len(sessions))
+			for _, item := range sessions {
+				if env.NormalizeID(item.EnvironmentID) == envFilter {
+					filteredSessions = append(filteredSessions, item)
+				}
+			}
+			projects, sessions = filteredProjects, filteredSessions
+		}
+		index, err = s.projectDirectoryIndex(envFilter, projects, sessions)
 		if err != nil {
 			return ProjectDirectoryPage{}, err
 		}
@@ -89,20 +114,21 @@ func (s *Service) ReadProjectDirectory(query ProjectDirectoryQuery) (ProjectDire
 	return s.projectDirectoryPage(index, start, query.Limit, query.SessionLimit)
 }
 
-func (s *Service) projectDirectoryIndex(projects []ProjectInfo, sessions []SessionInfo) (*directoryIndex, error) {
+func (s *Service) projectDirectoryIndex(envFilter string, projects []ProjectInfo, sessions []SessionInfo) (*directoryIndex, error) {
 	hash := sha256.New()
 	if err := json.NewEncoder(hash).Encode(struct {
 		Kind     string
+		EnvID    string
 		Projects []ProjectInfo
 		Sessions []SessionInfo
-	}{"projects", projects, sessions}); err != nil {
+	}{"projects", envFilter, projects, sessions}); err != nil {
 		return nil, err
 	}
-	index := &directoryIndex{projectIndex: true, projects: projects, sessions: sessions,
+	index := &directoryIndex{projectIndex: true, envID: envFilter, projects: projects, sessions: sessions,
 		version: hex.EncodeToString(hash.Sum(nil)), expires: time.Now().Add(directoryIndexLifetime)}
-	index.bytes = directorySessionsBytes(sessions) + int64(len(projects)*64)
+	index.bytes = directorySessionsBytes(sessions) + int64(len(envFilter)+len(projects)*64)
 	for _, project := range projects {
-		index.bytes += int64(len(project.Path))
+		index.bytes += int64(len(project.EnvironmentID) + len(project.Path))
 	}
 	s.directoryCache.retain(index)
 	return index, nil
@@ -116,28 +142,30 @@ func (s *Service) projectDirectoryPage(index *directoryIndex, start, limit, sess
 	result := ProjectDirectoryPage{Version: index.version, Start: start, Total: len(index.projects), Projects: []ProjectDirectoryItem{}}
 	groups := make(map[string][]SessionInfo, end-start)
 	for _, project := range index.projects[start:end] {
-		groups[projectPathKey(cleanPathKey(project.Path))] = make([]SessionInfo, 0, project.SessionCount)
+		key := s.projectKeyInEnv(project.EnvironmentID, "", project.Path)
+		groups[key] = make([]SessionInfo, 0, project.SessionCount)
 	}
 	for _, value := range index.sessions {
-		key := projectPathKey(cleanPathKey(value.CWD))
+		key := s.projectKeyInEnv(value.EnvironmentID, "", value.CWD)
 		if values, ok := groups[key]; ok {
 			groups[key] = append(values, value)
 		}
 	}
 	for _, project := range index.projects[start:end] {
-		key := projectPathKey(cleanPathKey(project.Path))
+		projEnv := env.NormalizeID(project.EnvironmentID)
+		key := s.projectKeyInEnv(projEnv, "", project.Path)
 		values := groups[key]
 		// Use exactly the ordinary directory identity, so its next cursor can
 		// continue through ReadSessionDirectory without a special adapter path.
 		hash := sha256.New()
 		if err := json.NewEncoder(hash).Encode(struct {
-			Project, Search string
-			Sessions        []SessionInfo
-		}{key, "", values}); err != nil {
+			EnvID, Project, Search string
+			Sessions               []SessionInfo
+		}{projEnv, key, "", values}); err != nil {
 			return ProjectDirectoryPage{}, err
 		}
-		child := &directoryIndex{project: key, sessions: values, version: hex.EncodeToString(hash.Sum(nil)),
-			bytes: directorySessionsBytes(values) + int64(len(key)), expires: time.Now().Add(directoryIndexLifetime)}
+		child := &directoryIndex{envID: projEnv, project: key, sessions: values, version: hex.EncodeToString(hash.Sum(nil)),
+			bytes: directorySessionsBytes(values) + int64(len(projEnv)+len(key)), expires: time.Now().Add(directoryIndexLifetime)}
 		s.directoryCache.retain(child)
 		count := min(sessionLimit, len(values))
 		page := SessionDirectoryPage{Version: child.version, Sessions: append([]SessionInfo{}, values[:count]...), Total: len(values)}

@@ -84,19 +84,28 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 		} else if string(payload.Messages[0].Content) != systemPrefix {
 			t.Error("system/tool capability prefix changed across handoff")
 		}
-		const guide = "To look up original dialogue or tool results, see "
+		const guide = `Original conversation history remains available via the pi-go tool with args ["session", "history", "read", "--view", "dialogue"].`
 		guideCount := 0
-		var guidePath string
 		for _, message := range payload.Messages {
-			content := string(message.Content)
+			var content string
+			if err := json.Unmarshal(message.Content, &content); err != nil {
+				var blocks []struct {
+					Text string `json:"text"`
+				}
+				if bErr := json.Unmarshal(message.Content, &blocks); bErr == nil {
+					parts := make([]string, 0, len(blocks))
+					for _, b := range blocks {
+						parts = append(parts, b.Text)
+					}
+					content = strings.Join(parts, "\n")
+				} else {
+					content = string(message.Content)
+				}
+			}
 			guideCount += strings.Count(content, guide)
-			if _, rest, ok := strings.Cut(content, guide); ok {
+			if strings.Contains(content, guide) {
 				if !strings.Contains(content, "Continue the same task in context window") {
 					t.Error("history guide is not part of the handoff message")
-				}
-				path, _, _ := strings.Cut(rest, " (原始历史与对话视图)")
-				if err := json.Unmarshal([]byte(`"`+path+`"`), &guidePath); err != nil {
-					t.Errorf("invalid document path in history guide: %v", err)
 				}
 			}
 		}
@@ -111,8 +120,8 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 		var arguments any
 		switch calls {
 		case 1:
-			toolName = "bash"
-			arguments = map[string]any{"command": `"$PI_EXECUTABLE" session context compact --instructions 'retain exact pending correction'`}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"session", "context", "compact", "--instructions", "retain exact pending correction"}}
 		case 2:
 			encoded, _ := json.Marshal(payload.Messages)
 			if !strings.Contains(string(encoded), "retain exact pending correction") {
@@ -121,31 +130,31 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 			toolName = "bash"
 			arguments = map[string]any{"command": "printf handoff-preparation"}
 		case 3:
-			toolName = "bash"
-			arguments = map[string]any{"command": `"$PI_EXECUTABLE" session context new --request-id binary-handoff --handoff 'Continue by reading original dialogue through session history.'`}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"session", "context", "new", "--request-id", "binary-handoff", "--handoff", "Continue by reading original dialogue through session history."}}
 		case 4:
 			encoded, _ := json.Marshal(payload.Messages)
 			if strings.Contains(string(encoded), original) || strings.Contains(string(encoded), "original history filler") || !strings.Contains(string(encoded), "Continue the same task in context window") {
 				t.Error("new window did not contain only the handoff")
 			}
-			toolName = "bash"
-			arguments = map[string]any{"command": `"$PI_EXECUTABLE" session history read --view dialogue --window initial`}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"session", "history", "read", "--view", "dialogue", "--window", "initial"}}
 		case 5:
 			encoded := string(payload.Messages[len(payload.Messages)-1].Content)
 			var content string
 			_ = json.Unmarshal([]byte(encoded), &content)
-			match := regexp.MustCompile(`Full output: ([^\]\n]+)`).FindStringSubmatch(content)
+			match := regexp.MustCompile(`Full output: ([^\s\]\n]+)`).FindStringSubmatch(content)
 			if len(match) != 2 {
-				t.Errorf("bash did not use its unified full-output file: %.200s", content)
+				t.Errorf("pi-go tool did not use its unified full-output file: %.200s", content)
 				text = "FAIL"
 				break
 			}
 			fullOutput = match[1]
-			toolName = "read"
-			arguments = map[string]any{"path": fullOutput, "offset": 1, "limit": 8}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"artifact", "read", filepath.Base(fullOutput), "--offset", "1", "--limit", "8"}}
 		case 6:
 			if !strings.Contains(string(payload.Messages[len(payload.Messages)-1].Content), original) {
-				t.Error("read did not recover the original user correction")
+				t.Error("artifact read did not recover the original user correction")
 			}
 			text = "HANDOFF_E2E_OK"
 		case 7:
@@ -153,8 +162,8 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 			if !strings.Contains(string(encoded), "Continue the same task in context window") || !strings.Contains(string(encoded), "resume after restart") {
 				t.Error("fresh process did not restore the handoff context")
 			}
-			toolName = "read"
-			arguments = map[string]any{"path": guidePath}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"docs", "read", "context-management.md", "--offset", "1", "--limit", "200"}}
 		case 8:
 			content := string(payload.Messages[len(payload.Messages)-1].Content)
 			if !strings.Contains(content, "session history search") || !strings.Contains(content, "session history read --entry") {
@@ -166,8 +175,8 @@ func TestSessionHandoffBinaryEndToEnd(t *testing.T) {
 			if !strings.Contains(string(encoded), "idle manual focus") {
 				t.Error("offline compact missed its runtime reminder")
 			}
-			toolName = "bash"
-			arguments = map[string]any{"command": `"$PI_EXECUTABLE" session context new --request-id binary-idle --handoff 'Idle manual handoff saved through CLI.'`}
+			toolName = "pi-go"
+			arguments = map[string]any{"args": []string{"session", "context", "new", "--request-id", "binary-idle", "--handoff", "Idle manual handoff saved through pi control tool."}}
 		default:
 			t.Errorf("unexpected model call %d (summary or duplicate run)", calls)
 			text = "UNEXPECTED"

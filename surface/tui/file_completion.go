@@ -193,11 +193,8 @@ func (m *Model) refreshFileCompletion() tea.Cmd {
 	m.fileCompletionGeneration++
 	generation := m.fileCompletionGeneration
 	m.fileCompletion.SetLoading(target)
-	cwd := strings.TrimSpace(m.state.CWD)
-	if cwd == "" {
-		cwd = m.api.DefaultCWD()
-	}
-	return loadFileCompletionsCmd(m.ctx, m.api, cwd, target, generation)
+	activeEnvID, activeCWD := m.activeEnvironment()
+	return loadFileCompletionsCmd(m.ctx, m.api, activeEnvID, activeCWD, target, generation)
 }
 
 func (m *Model) handleFileCompletionLoaded(message fileCompletionsLoadedMsg) {

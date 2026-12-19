@@ -124,6 +124,15 @@ func contentItemFromEntry(entry session.Entry) (contentItem, bool) {
 		}
 		return item, true
 	}
+	if change, ok := entry.EnvironmentChange(); ok {
+		item.Title = "Environment"
+		text := fmt.Sprintf("Switched active environment to %s", change.EnvironmentID)
+		if change.CWD != "" {
+			text += fmt.Sprintf(" (%s)", change.CWD)
+		}
+		item.Blocks = []contentBlock{{Kind: contentBlockNotice, Text: text}}
+		return item, true
+	}
 	switch payload := entry.Payload().(type) {
 	case session.CompactionPayload:
 		item.Title = "Compaction"

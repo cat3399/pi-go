@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -93,6 +94,7 @@ func cloneDetails(source map[string]any) map[string]any {
 // checks cancellation between decode, orientation, resize, and encode stages.
 type FilesystemOptions struct {
 	WorkingDir   string
+	Env          env.Driver
 	MaxLines     int
 	MaxBytes     int
 	MaxTextUnits int64

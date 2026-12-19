@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -89,9 +90,17 @@ func pathExists(path string) bool {
 	return err == nil
 }
 
+func formatMutationKey(envID, canonicalPath string) string {
+	return env.NormalizeID(envID) + "\x00" + canonicalPath
+}
+
 // mutationKey resolves existing aliases and the deepest existing parent for a
 // not-yet-created target. This serializes target/alias writes without turning
 // the entire suite into a global lock.
 func mutationKey(path string) (string, error) {
-	return resolveMutationDestination(filepath.Clean(path))
+	canonical, err := resolveMutationDestination(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	return formatMutationKey(env.LocalID, canonical), nil
 }

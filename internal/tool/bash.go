@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 var strippedSessionEnvironment = map[string]struct{}{
@@ -31,6 +33,7 @@ const BashToolName = "bash"
 type BashOptions struct {
 	WorkingDir        string
 	Environment       []string
+	Env               env.Driver
 	Runner            Runner
 	ShellPath         string
 	CommandPrefix     string
@@ -42,13 +45,15 @@ type BashOptions struct {
 // Bash is the production built-in Bash tool. It owns immutable execution
 // configuration but no agent or session state.
 type Bash struct {
-	workingDir    string
-	environment   []string
-	runner        Runner
-	commandPrefix string
-	store         artifactFactory
-	maxLines      int
-	maxBytes      int
+	workingDir       string
+	environment      []string
+	env              env.Driver
+	runner           Runner
+	commandPrefix    string
+	runnerOwnsPrefix bool
+	store            artifactFactory
+	maxLines         int
+	maxBytes         int
 }
 
 func NewBash(options BashOptions) (*Bash, error) {
@@ -56,13 +61,6 @@ func NewBash(options BashOptions) (*Bash, error) {
 		return nil, fmt.Errorf("%w: working directory is required", ErrInvalidBashOptions)
 	}
 	if err := validateBashPathOption("working directory", options.WorkingDir); err != nil {
-		return nil, err
-	}
-	workingDir, err := filepath.Abs(options.WorkingDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: resolve working directory: %w", ErrInvalidBashOptions, err)
-	}
-	if err := validateBashPathOption("resolved working directory", workingDir); err != nil {
 		return nil, err
 	}
 	if err := validateBashPathOption("shell path", options.ShellPath); err != nil {
@@ -74,21 +72,57 @@ func NewBash(options BashOptions) (*Bash, error) {
 	if err := validateBashPathOption("artifact directory", options.ArtifactDirectory); err != nil {
 		return nil, err
 	}
-	shellPath := options.ShellPath
-	if shellPath != "" {
-		if !filepath.IsAbs(shellPath) {
-			shellPath = filepath.Join(workingDir, shellPath)
-		}
-		shellPath = filepath.Clean(shellPath)
-	}
 
-	environment := options.Environment
-	if environment == nil {
-		environment = os.Environ()
-	}
-	environment, err = snapshotBashEnvironment(environment)
-	if err != nil {
-		return nil, err
+	remote := isRemoteEnv(options.Env)
+
+	var (
+		workingDir       string
+		shellPath        string
+		environment      []string
+		runner           = options.Runner
+		runnerOwnsPrefix bool
+		err              error
+	)
+
+	if remote {
+		style := options.Env.PathStyle()
+		workingDir = env.CleanPath(style, options.WorkingDir)
+		if err := validateBashPathOption("resolved working directory", workingDir); err != nil {
+			return nil, err
+		}
+		shellPath = options.ShellPath
+		// CRITICAL SECURITY INVARIANT: Never snapshot Core's os.Environ() or
+		// host options.Environment for remote environments. Only explicit
+		// environment config overlay vars are retained.
+		environment, err = snapshotRemoteBashEnvironment(options.Env.SnapshotInfo().Config.Env, style == env.PathStyleWindows)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		workingDir, err = filepath.Abs(options.WorkingDir)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve working directory: %w", ErrInvalidBashOptions, err)
+		}
+		if err := validateBashPathOption("resolved working directory", workingDir); err != nil {
+			return nil, err
+		}
+		workingDir = filepath.Clean(workingDir)
+		shellPath = options.ShellPath
+		if shellPath != "" {
+			if !filepath.IsAbs(shellPath) {
+				shellPath = filepath.Join(workingDir, shellPath)
+			}
+			shellPath = filepath.Clean(shellPath)
+		}
+
+		rawEnv := options.Environment
+		if rawEnv == nil {
+			rawEnv = os.Environ()
+		}
+		environment, err = snapshotBashEnvironment(rawEnv)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	maxLines := options.MaxOutputLines
@@ -107,18 +141,24 @@ func NewBash(options BashOptions) (*Bash, error) {
 		return nil, err
 	}
 
-	runner := options.Runner
 	if runner == nil {
-		runner = NewLocalRunner(LocalRunnerOptions{ShellPath: shellPath})
+		if remote {
+			runner = NewEnvRunner(options.Env, shellPath, options.CommandPrefix)
+			runnerOwnsPrefix = true
+		} else {
+			runner = NewLocalRunner(LocalRunnerOptions{ShellPath: shellPath})
+		}
 	}
 	return &Bash{
-		workingDir:    filepath.Clean(workingDir),
-		environment:   environment,
-		runner:        runner,
-		commandPrefix: options.CommandPrefix,
-		store:         store,
-		maxLines:      maxLines,
-		maxBytes:      maxBytes,
+		workingDir:       workingDir,
+		environment:      environment,
+		env:              options.Env,
+		runner:           runner,
+		commandPrefix:    options.CommandPrefix,
+		runnerOwnsPrefix: runnerOwnsPrefix,
+		store:            store,
+		maxLines:         maxLines,
+		maxBytes:         maxBytes,
 	}, nil
 }
 
@@ -183,10 +223,12 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 		failure := newBashFailure(FailureInvalidInput, result, err)
 		return failure.Result(), failure
 	}
-	if err := validateWorkingDirectory(workingDir); err != nil {
-		result := BashResult{text: safeErrorText(err)}
-		failure := newBashFailure(FailureWorkingDirectory, result, err)
-		return failure.Result(), failure
+	if !isRemoteEnv(b.env) {
+		if err := validateWorkingDirectory(workingDir); err != nil {
+			result := BashResult{text: safeErrorText(err)}
+			failure := newBashFailure(FailureWorkingDirectory, result, err)
+			return failure.Result(), failure
+		}
 	}
 
 	accumulator, err := newOutputAccumulator(b.maxLines, b.maxBytes, b.store)
@@ -210,7 +252,7 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 		cancel:      cancelRun,
 	}
 	command := input.Command()
-	if b.commandPrefix != "" {
+	if b.commandPrefix != "" && !b.runnerOwnsPrefix {
 		command = b.commandPrefix + "\n" + command
 	}
 	status, runErr := b.runner.Run(
@@ -224,11 +266,12 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 
 	snapshot, outputErr := state.settle()
 	cancelRun(context.Canceled)
+	remote := isRemoteEnv(b.env)
 	if outputErr != nil {
 		// The cause retains the private/incomplete artifact path for trusted
 		// diagnostics. Provider-visible text must not advertise an artifact
 		// that failed to become complete and usable.
-		result := resultFromSnapshot(snapshot, "", "Could not securely preserve full command output", false)
+		result := resultFromSnapshotForEnv(snapshot, "", "Could not securely preserve full command output", false, remote)
 		failure := newBashFailure(FailureArtifact, result, outputErr)
 		return failure.Result(), failure
 	}
@@ -242,7 +285,7 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 	}
 	if runErr != nil {
 		kind, statusText := classifyRunnerFailure(runErr, input, parentCause)
-		result := resultFromSnapshot(snapshot, "", statusText, true)
+		result := resultFromSnapshotForEnv(snapshot, "", statusText, true, remote)
 		if exitCode, ok := status.Code(); ok {
 			result.exitCode = exitCode
 			result.hasExitCode = true
@@ -254,17 +297,18 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 	exitCode, hasExitCode := status.Code()
 	if !hasExitCode {
 		cause := errors.New("direct shell terminated without a portable exit code")
-		result := resultFromSnapshot(snapshot, "", "Command terminated without an exit code", true)
+		result := resultFromSnapshotForEnv(snapshot, "", "Command terminated without an exit code", true, remote)
 		failure := newBashFailure(FailureRunner, result, cause)
 		return failure.Result(), failure
 	}
 	if exitCode != 0 {
 		cause := newExitCodeError(exitCode)
-		result := resultFromSnapshot(
+		result := resultFromSnapshotForEnv(
 			snapshot,
 			"(no output)",
 			fmt.Sprintf("Command exited with code %d", exitCode),
 			true,
+			remote,
 		)
 		result.exitCode = exitCode
 		result.hasExitCode = true
@@ -272,7 +316,7 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 		return failure.Result(), failure
 	}
 
-	result := resultFromSnapshot(snapshot, "(no output)", "", true)
+	result := resultFromSnapshotForEnv(snapshot, "(no output)", "", true, remote)
 	result.exitCode = 0
 	result.hasExitCode = true
 	return result, nil
@@ -401,6 +445,16 @@ func resultFromSnapshot(
 	status string,
 	allowArtifact bool,
 ) BashResult {
+	return resultFromSnapshotForEnv(snapshot, emptyText, status, allowArtifact, false)
+}
+
+func resultFromSnapshotForEnv(
+	snapshot outputSnapshot,
+	emptyText string,
+	status string,
+	allowArtifact bool,
+	remote bool,
+) BashResult {
 	path := ""
 	if allowArtifact && snapshot.truncation.truncated && snapshot.artifactComplete {
 		path = snapshot.fullOutputPath
@@ -410,7 +464,11 @@ func resultFromSnapshot(
 		text = emptyText
 	}
 	if snapshot.truncation.truncated && path != "" {
-		text = appendStatus(text, truncationFooter(snapshot, path))
+		if remote {
+			text = appendStatus(text, remoteTruncationFooter(snapshot, path))
+		} else {
+			text = appendStatus(text, truncationFooter(snapshot, path))
+		}
 	}
 	if status != "" {
 		text = appendStatus(text, status)
@@ -425,6 +483,19 @@ func resultFromSnapshot(
 }
 
 func truncationFooter(snapshot outputSnapshot, path string) string {
+	return formatTruncationFooter(snapshot, path)
+}
+
+func remoteTruncationFooter(snapshot outputSnapshot, path string) string {
+	location := fmt.Sprintf(
+		"Core artifact %s (stored on Core host at %s; not on the remote environment — read via the pi-go control tool)",
+		filepath.Base(path),
+		path,
+	)
+	return formatTruncationFooter(snapshot, location)
+}
+
+func formatTruncationFooter(snapshot outputSnapshot, location string) string {
 	truncation := snapshot.truncation
 	endLine := truncation.totalLines
 	startLine := uint64(1)
@@ -437,7 +508,7 @@ func truncationFooter(snapshot outputSnapshot, path string) string {
 			formatByteSize(truncation.outputBytes),
 			endLine,
 			formatByteSize(snapshot.lastLineBytes),
-			path,
+			location,
 		)
 	}
 	if truncation.truncatedBy == TruncatedByLines {
@@ -446,7 +517,7 @@ func truncationFooter(snapshot outputSnapshot, path string) string {
 			startLine,
 			endLine,
 			endLine,
-			path,
+			location,
 		)
 	}
 	return fmt.Sprintf(
@@ -455,7 +526,7 @@ func truncationFooter(snapshot outputSnapshot, path string) string {
 		endLine,
 		endLine,
 		formatByteSize(uint64(truncation.maxBytes)),
-		path,
+		location,
 	)
 }
 

@@ -22,6 +22,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -358,6 +359,10 @@ type Options struct {
 	// ProjectTrusted is deliberately opt-in. A project .pi-go/settings.json is not
 	// read merely because it exists; a formal trust decision is deferred.
 	ProjectTrusted bool
+	// Env is the optional execution environment driver. When non-local, trusted
+	// project .pi-go/settings.json is read via Env.FileIO() using lexical
+	// paths, and Core global ShellPath/ShellCommandPrefix are not inherited.
+	Env env.Driver
 	// Adapters are API-dialect stream implementations. Runtime composes them
 	// with provider metadata and auth instead of exposing a separate app-owned
 	// router. A missing API remains a valid catalog entry but is unavailable for
@@ -405,7 +410,16 @@ func NewRuntime(options Options) (*Runtime, error) {
 	if strings.TrimSpace(options.AgentDir) == "" {
 		return nil, fmt.Errorf("%w: agent directory is required", ErrInvalidConfig)
 	}
-	if options.WorkingDir == "" {
+	if isRemoteEnv(options.Env) {
+		if options.WorkingDir == "" {
+			if defaultCWD := options.Env.SnapshotInfo().DefaultCWD; defaultCWD != "" {
+				options.WorkingDir = defaultCWD
+			} else {
+				options.WorkingDir = "."
+			}
+		}
+		options.WorkingDir = env.CleanPath(options.Env.PathStyle(), options.WorkingDir)
+	} else if options.WorkingDir == "" {
 		options.WorkingDir = "."
 	}
 	if options.BuiltinCatalogPath == "" {
@@ -450,24 +464,42 @@ func NewRuntime(options Options) (*Runtime, error) {
 // Resource-management surfaces use this narrower boundary so an unrelated
 // models.json/provider error cannot prevent skills and prompts from loading.
 func LoadEffectiveSettings(agentDir, workingDir string, projectTrusted bool) (Settings, error) {
+	return LoadEffectiveSettingsForEnv(context.Background(), agentDir, workingDir, projectTrusted, nil)
+}
+
+// LoadEffectiveSettingsForEnv is the environment-aware counterpart to
+// LoadEffectiveSettings. For non-local environments, trusted project settings
+// are read through driver.FileIO() and Core global ShellPath/ShellCommandPrefix
+// are not inherited.
+func LoadEffectiveSettingsForEnv(ctx context.Context, agentDir, workingDir string, projectTrusted bool, driver env.Driver) (Settings, error) {
 	if strings.TrimSpace(agentDir) == "" {
 		return Settings{}, fmt.Errorf("%w: agent directory is required", ErrInvalidConfig)
 	}
-	if workingDir == "" {
+	remote := isRemoteEnv(driver)
+	if remote {
+		if workingDir == "" {
+			if defaultCWD := driver.SnapshotInfo().DefaultCWD; defaultCWD != "" {
+				workingDir = defaultCWD
+			} else {
+				workingDir = "."
+			}
+		}
+		workingDir = env.CleanPath(driver.PathStyle(), workingDir)
+	} else if workingDir == "" {
 		workingDir = "."
 	}
 	global, err := loadSettings(filepath.Join(agentDir, "settings.json"), "global settings.json")
 	if err != nil {
 		return Settings{}, err
 	}
-	if !projectTrusted {
-		return cloneSettings(global), nil
+	var project Settings
+	if projectTrusted {
+		project, err = loadProjectSettings(ctx, driver, workingDir)
+		if err != nil {
+			return Settings{}, err
+		}
 	}
-	project, err := loadSettings(filepath.Join(workingDir, product.DirectoryName, "settings.json"), "project settings.json")
-	if err != nil {
-		return Settings{}, err
-	}
-	return cloneSettings(mergeSettings(global, project)), nil
+	return cloneSettings(mergeEffectiveSettings(global, project, remote)), nil
 }
 
 func (r *Runtime) Snapshot() Snapshot {
@@ -597,7 +629,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	}
 	var projectSettingsError error
 	if r.options.ProjectTrusted {
-		loadedProject, err := loadSettings(filepath.Join(r.options.WorkingDir, product.DirectoryName, "settings.json"), "project settings.json")
+		loadedProject, err := loadProjectSettings(ctx, r.options.Env, r.options.WorkingDir)
 		if err != nil {
 			projectSettingsError = err
 		} else {
@@ -606,7 +638,7 @@ func (r *Runtime) Reload(ctx context.Context) error {
 	} else {
 		projectSettings = Settings{}
 	}
-	settings := mergeSettings(globalSettings, projectSettings)
+	settings := mergeEffectiveSettings(globalSettings, projectSettings, isRemoteEnv(r.options.Env))
 	builtins, builtinError := loadBuiltinCatalog(r.options.BuiltinCatalogPath, previousBuiltins)
 	providers, configError := loadModels(filepath.Join(r.options.AgentDir, "models.json"), builtins)
 	compositionErrors := map[string]error{}
@@ -793,14 +825,14 @@ func (r *Runtime) SetGlobalSettings(ctx context.Context, change func(*Settings) 
 		r.mu.RLock()
 		projectSettings = cloneSettings(r.projectSettings)
 		r.mu.RUnlock()
-		project, e := loadSettings(filepath.Join(r.options.WorkingDir, product.DirectoryName, "settings.json"), "project settings.json")
+		project, e := loadProjectSettings(ctx, r.options.Env, r.options.WorkingDir)
 		if e != nil {
 			projectSettingsError = e
 		} else {
 			projectSettings = project
 		}
 	}
-	settings := mergeSettings(current, projectSettings)
+	settings := mergeEffectiveSettings(current, projectSettings, isRemoteEnv(r.options.Env))
 	cached, storeErrors, storeError := loadStoreCatalogs(r.options.ModelsStorePath)
 	if storeError != nil {
 		cached = map[string]CachedCatalog{}
@@ -1627,6 +1659,21 @@ func parseModel(providerID, providerAPI string, index int, raw json.RawMessage) 
 	return m, nil
 }
 
+func isRemoteEnv(driver env.Driver) bool {
+	return driver != nil && driver.Kind() != env.DriverLocal
+}
+
+func mergeEffectiveSettings(global, project Settings, remote bool) Settings {
+	base := cloneSettings(global)
+	if remote {
+		base.ShellPath = ""
+		base.shellPathPresent = false
+		base.ShellCommandPrefix = ""
+		base.shellCommandPrefixPresent = false
+	}
+	return mergeSettings(base, project)
+}
+
 func loadSettings(path, label string) (Settings, error) {
 	root, exists, err := readRawObject(path, false, label)
 	if err != nil || !exists {
@@ -1634,6 +1681,59 @@ func loadSettings(path, label string) (Settings, error) {
 	}
 	migrateLegacyQueueMode(root)
 	return settingsFromRaw(root, label)
+}
+
+func loadProjectSettings(ctx context.Context, driver env.Driver, workingDir string) (Settings, error) {
+	if !isRemoteEnv(driver) {
+		return loadSettings(filepath.Join(workingDir, product.DirectoryName, "settings.json"), "project settings.json")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fio := driver.FileIO()
+	if fio == nil {
+		return Settings{}, fmt.Errorf("%w: read project settings.json", ErrInvalidConfig)
+	}
+	style := driver.PathStyle()
+	settingsPath := env.JoinPath(style, env.JoinPath(style, workingDir, product.DirectoryName), "settings.json")
+	root, exists, err := readRawObjectFromEnv(ctx, fio, settingsPath, "project settings.json")
+	if err != nil || !exists {
+		return Settings{}, err
+	}
+	migrateLegacyQueueMode(root)
+	return settingsFromRaw(root, "project settings.json")
+}
+
+func readRawObjectFromEnv(ctx context.Context, fio env.FileIO, path, label string) (map[string]json.RawMessage, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rc, info, err := fio.OpenRead(ctx, path)
+	if errors.Is(err, env.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if errors.Is(err, env.ErrNotRegularFile) {
+		return nil, false, Diagnostic{label, "root", "must be a regular file"}
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: read %s", ErrInvalidConfig, label)
+	}
+	defer rc.Close()
+	if info.IsDir || (!info.IsRegular && info.Mode != 0) {
+		return nil, false, Diagnostic{label, "root", "must be a regular file"}
+	}
+	if info.Size > maxFileBytes {
+		return nil, false, Diagnostic{label, "root", "exceeds size limit"}
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, maxFileBytes+1))
+	if err != nil || len(data) > maxFileBytes || !utf8.Valid(data) {
+		return nil, false, Diagnostic{label, "root", "is unreadable or invalid UTF-8"}
+	}
+	root, err := decodeObject(data)
+	if err != nil {
+		return nil, false, Diagnostic{label, "root", "is not strict JSON"}
+	}
+	return root, true, nil
 }
 
 func migrateLegacyQueueMode(root map[string]json.RawMessage) bool {

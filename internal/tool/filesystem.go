@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 // FilesystemSuite is the production implementation of Pi's read/write/edit/
@@ -21,6 +23,7 @@ import (
 // agent/session state or provider tool-call identifiers.
 type FilesystemSuite struct {
 	workingDir       string
+	env              env.Driver
 	maxLines         int
 	maxBytes         int
 	maxTextUnits     int64
@@ -40,6 +43,18 @@ func NewFilesystemSuite(options FilesystemOptions) (*FilesystemSuite, error) {
 	if err != nil {
 		return nil, err
 	}
+	autoResizeImages := true
+	if options.AutoResizeImages != nil {
+		autoResizeImages = *options.AutoResizeImages
+	}
+	if isRemoteEnv(options.Env) {
+		workingDir := env.CleanPath(options.Env.PathStyle(), options.WorkingDir)
+		return &FilesystemSuite{
+			workingDir: workingDir, env: options.Env, maxLines: options.MaxLines, maxBytes: options.MaxBytes,
+			maxTextUnits: options.MaxTextUnits, maxImagePixels: options.MaxImagePixels, maxImageBytes: options.MaxImageBytes,
+			autoResizeImages: autoResizeImages, mutations: builtInFileMutations,
+		}, nil
+	}
 	workingDir, err := filepath.Abs(options.WorkingDir)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve working directory: %w", ErrInvalidFilesystemOptions, err)
@@ -51,17 +66,32 @@ func NewFilesystemSuite(options FilesystemOptions) (*FilesystemSuite, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: working directory is not a directory", ErrInvalidFilesystemOptions)
 	}
-	autoResizeImages := true
-	if options.AutoResizeImages != nil {
-		autoResizeImages = *options.AutoResizeImages
-	}
 	return &FilesystemSuite{
-		workingDir: filepath.Clean(workingDir), maxLines: options.MaxLines, maxBytes: options.MaxBytes,
+		workingDir: filepath.Clean(workingDir), env: options.Env, maxLines: options.MaxLines, maxBytes: options.MaxBytes,
 		maxTextUnits: options.MaxTextUnits, maxImagePixels: options.MaxImagePixels, maxImageBytes: options.MaxImageBytes,
 		autoResizeImages: autoResizeImages, mutations: builtInFileMutations,
 		openReadFile: openRegularReadFile, openSearchFile: openBoundedRegularSearchFile,
 		readSearchDir: os.ReadDir,
 	}, nil
+}
+
+func (s *FilesystemSuite) isRemote() bool {
+	return s != nil && isRemoteEnv(s.env)
+}
+
+func (s *FilesystemSuite) envID() string {
+	if s == nil || s.env == nil {
+		return env.LocalID
+	}
+	return env.NormalizeID(s.env.ID())
+}
+
+func (s *FilesystemSuite) localMutationKey(path string) (string, error) {
+	canonical, err := resolveMutationDestination(filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	return formatMutationKey(s.envID(), canonical), nil
 }
 
 func (s *FilesystemSuite) WorkingDir() string {
@@ -217,11 +247,14 @@ func (s *FilesystemSuite) Write(ctx context.Context, input WriteInput) (ToolResu
 	if err := validText("content", input.Content); err != nil {
 		return inputError(err)
 	}
+	if s.isRemote() {
+		return s.writeRemote(ctx, input)
+	}
 	path, err := resolveToolPath(s.workingDir, input.Path)
 	if err != nil {
 		return ToolResult{}, err
 	}
-	key, err := mutationKey(path)
+	key, err := s.localMutationKey(path)
 	if err != nil {
 		return ToolResult{}, err
 	}

@@ -4,36 +4,54 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/surfacewire"
 )
 
 type projectPathRequest struct {
-	Path string `json:"path"`
+	Path          string `json:"path"`
+	EnvironmentID string `json:"environmentId,omitempty"`
 }
 
-func decodeProjectPath(writer http.ResponseWriter, request *http.Request) (string, bool) {
+func decodeProjectRequest(writer http.ResponseWriter, request *http.Request, allowQueryPath bool) (projectPathRequest, bool) {
+	if allowQueryPath && request.ContentLength == 0 && !hasJSONContentType(request) {
+		if path := strings.TrimSpace(request.URL.Query().Get("path")); path != "" {
+			return projectPathRequest{
+				Path:          path,
+				EnvironmentID: queryEnvID(request),
+			}, true
+		}
+	}
 	body, err := readRequestBody(writer, request)
 	if err != nil {
 		writeRequestBodyError(writer, err)
-		return "", false
+		return projectPathRequest{}, false
 	}
 	var input projectPathRequest
 	if err := json.Unmarshal(body, &input); err != nil {
 		writeAPIError(writer, http.StatusBadRequest, errors.New("path must be a string"))
-		return "", false
+		return projectPathRequest{}, false
 	}
-	return input.Path, true
+	if strings.TrimSpace(input.EnvironmentID) == "" {
+		input.EnvironmentID = queryEnvID(request)
+	}
+	return input, true
 }
 
 func handleProjectAdd(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		path, ok := decodeProjectPath(writer, request)
+		input, ok := decodeProjectRequest(writer, request, false)
 		if !ok {
 			return
 		}
-		project, err := surfacewire.AddProject(request.Context(), api, path)
+		envID, err := resolveEnvID(input.EnvironmentID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		project, err := surfacewire.AddProjectInEnv(request.Context(), api, envID, input.Path)
 		if err != nil {
 			if errors.Is(err, surfacewire.ErrInvalidRequest) {
 				writeAPIError(writer, http.StatusBadRequest, err)
@@ -48,11 +66,16 @@ func handleProjectAdd(api application.API) http.HandlerFunc {
 
 func handleProjectRemove(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		path, ok := decodeProjectPath(writer, request)
+		input, ok := decodeProjectRequest(writer, request, true)
 		if !ok {
 			return
 		}
-		if err := surfacewire.RemoveProject(request.Context(), api, path); err != nil {
+		envID, err := resolveEnvID(input.EnvironmentID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		if err := surfacewire.RemoveProjectInEnv(request.Context(), api, envID, input.Path); err != nil {
 			if errors.Is(err, surfacewire.ErrInvalidRequest) {
 				writeAPIError(writer, http.StatusBadRequest, err)
 				return

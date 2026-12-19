@@ -521,6 +521,18 @@ func (s *ApplicationSession) dispatchAbortBash() (CommandResult, error) {
 	return AbortBashResult{}, nil
 }
 
+func (s *ApplicationSession) dispatchSwitchEnvironment(ctx context.Context, command SwitchEnvironmentCommand) (CommandResult, error) {
+	session, _, err := s.currentSession()
+	if err != nil {
+		return nil, err
+	}
+	result, err := session.SwitchEnvironment(ctx, command.EnvironmentID, command.CWD)
+	if err != nil {
+		return nil, err
+	}
+	return SwitchEnvironmentResult{Result: result}, nil
+}
+
 func (s *ApplicationSession) dispatchGetCommands() (CommandResult, error) {
 	for attempt := 0; attempt < 2; attempt++ {
 		session, generation, err := s.currentSession()

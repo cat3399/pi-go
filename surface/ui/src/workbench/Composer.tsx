@@ -2,6 +2,7 @@ import { forwardRef, KeyboardEvent, memo, useEffect, useId, useImperativeHandle,
 import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, Square, X } from "lucide-react";
 import type {
   ContextUsage,
+  EnvironmentInfo,
   ImageAttachment,
   ModelsView,
   ProjectInfo,
@@ -13,6 +14,14 @@ import type {
   UploadResult,
   UploadTargetInspection,
 } from "../contracts";
+import {
+  decodeProjectTarget,
+  encodeProjectTarget,
+  environmentDisplayName,
+  isRemoteEnvironment,
+  normalizeEnvironmentId,
+  projectKey,
+} from "../environments";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
 import { ContextUsageIndicator } from "../primitives/ContextUsageIndicator";
 import { ImagePreview } from "../primitives/ImagePreview";
@@ -54,6 +63,8 @@ interface ComposerProps {
   streamingInputBehavior: StreamingInputBehavior;
   sessions: SessionInfo[];
   projects: ProjectInfo[];
+  environments?: EnvironmentInfo[];
+  environmentId?: string;
   workingDirectory: string;
   toolPreset: ToolPreset;
   slashCommands: SlashCommandInfo[];
@@ -61,7 +72,7 @@ interface ComposerProps {
   onAbort(): Promise<void>;
   onModelChange(model: SelectedModel): Promise<void>;
   onThinkingLevelChange(level: string): Promise<void>;
-  onProjectChange(path: string): Promise<void>;
+  onProjectChange(path: string, environmentId?: string): Promise<void>;
   onInspectUploadTargets(directory: string, fileNames: string[]): Promise<UploadTargetInspection>;
   onUploadFiles(directory: string, files: File[], strategy: UploadConflictStrategy): Promise<UploadResult>;
   onPreviewFile(path: string): void;
@@ -158,10 +169,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const thinkingLevels = modelThinkingChoices(props.models, props.model);
   const modelNotice = props.models?.modelError || props.models?.modelScopeWarnings?.join("\n") || "";
-  const projectOptions = (props.projects ?? []).map((project) => ({
-    value: project.path,
-    label: projectName(project.path),
-  }));
+  const activeEnvId = normalizeEnvironmentId(props.environmentId);
+  const projectOptions = useMemo(() => (props.projects ?? []).map((project) => {
+    const envId = normalizeEnvironmentId(project.environmentId);
+    const label = isRemoteEnvironment(envId)
+      ? `${projectName(project.path)} · ${environmentDisplayName(props.environments, envId)}`
+      : projectName(project.path);
+    return {
+      value: encodeProjectTarget(envId, project.path),
+      label,
+      key: projectKey(project.path, envId),
+    };
+  }), [props.projects, props.environments]);
+  const selectedProjectValue = useMemo(() => {
+    const currentKey = projectKey(props.workingDirectory, activeEnvId);
+    const matched = projectOptions.find((option) => option.key === currentKey);
+    return matched?.value ?? encodeProjectTarget(activeEnvId, props.workingDirectory);
+  }, [activeEnvId, projectOptions, props.workingDirectory]);
 
   const query = useMemo(() => slashQuery(text), [text]);
   const argumentCommands = useMemo<SlashCommandArgumentItem[]>(() => {
@@ -289,7 +313,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setUploadResult(null);
     setUploadError("");
     setUploadPhase("idle");
-  }, [props.workingDirectory]);
+  }, [activeEnvId, props.workingDirectory]);
 
   useEffect(() => {
     if (props.busy || uploadBusy) setAttachmentMenuOpen(false);
@@ -782,13 +806,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             {!props.active && (
               <SelectMenu
                 ariaLabel="选择项目"
-                value={props.workingDirectory}
+                value={selectedProjectValue}
                 options={projectOptions}
                 placeholder="选择项目"
                 variant="project"
                 leadingIcon={<Folder size={15} />}
                 disabled={props.busy || projectOptions.length === 0}
-                onChange={(value) => void props.onProjectChange(value)}
+                onChange={(value) => {
+                  const target = decodeProjectTarget(value);
+                  void props.onProjectChange(target.path, target.environmentId);
+                }}
               />
             )}
           </>

@@ -382,14 +382,39 @@ func (s *AgentSession) cancelContextChangeLocked(run *sessionRun) {
 	}
 }
 
+const (
+	defaultControlToolName        = "pi-go"
+	defaultControlToolHandoffHint = `Call the pi-go tool with args ["session", "context", "new", "--handoff-stdin"] and stdin containing the handoff text.`
+	defaultControlToolHistoryHint = `Original conversation history remains available via the pi-go tool with args ["session", "history", "read", "--view", "dialogue"].`
+)
+
+func (s *AgentSession) hasActiveControlTool() bool {
+	if s == nil || s.loop == nil {
+		return false
+	}
+	for _, definition := range s.loop.State().Tools() {
+		if definition.Name() == defaultControlToolName {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *AgentSession) contextAccessSnapshot() (ContextAccessInstructions, map[string]string) {
 	s.lifecycleMu.Lock()
-	defer s.unlockLifecycle()
+	instructions := s.contextAccessInstructions
 	environment := make(map[string]string, len(s.contextAccessEnvironment))
 	for key, value := range s.contextAccessEnvironment {
 		environment[key] = value
 	}
-	return s.contextAccessInstructions, environment
+	s.unlockLifecycle()
+	if instructions.Handoff == "" && s.hasActiveControlTool() {
+		instructions.Handoff = defaultControlToolHandoffHint
+		if instructions.History == "" {
+			instructions.History = defaultControlToolHistoryHint
+		}
+	}
+	return instructions, environment
 }
 
 func (s *AgentSession) recordContextReminder(ctx context.Context, reminder session.ContextReminder) error {

@@ -10,7 +10,6 @@ import (
 	"image/png"
 	"io"
 	"math"
-	"os"
 
 	"github.com/cat3399/pi-go/internal/llm"
 	"golang.org/x/image/draw"
@@ -143,9 +142,15 @@ type processedReadImage struct {
 	convertedFromMIMEType string
 }
 
+type imageSourceHandle interface {
+	io.Reader
+	io.ReaderAt
+	io.Seeker
+}
+
 func processReadImage(
 	ctx context.Context,
-	file *os.File,
+	file imageSourceHandle,
 	sourceBytes int64,
 	mimeType string,
 	autoResize bool,
@@ -290,7 +295,7 @@ func processReadImage(
 	return processedReadImage{}, fmt.Errorf("%w: could not resize image below inline size limit", errImageResize)
 }
 
-func decodeImageConfig(file *os.File, sourceBytes int64) (image.Config, error) {
+func decodeImageConfig(file imageSourceHandle, sourceBytes int64) (image.Config, error) {
 	if sourceBytes < 0 {
 		return image.Config{}, fmt.Errorf("negative source size")
 	}
@@ -301,7 +306,7 @@ func decodeImageConfig(file *os.File, sourceBytes int64) (image.Config, error) {
 	return configuration, err
 }
 
-func decodeImage(file *os.File, sourceBytes int64) (image.Image, error) {
+func decodeImage(file imageSourceHandle, sourceBytes int64) (image.Image, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -323,7 +328,7 @@ func fitsInlineImageSource(sourceBytes int64, maximum int) bool {
 	return ((sourceBytes + 2) / 3 * 4) < int64(maximum)
 }
 
-func readImageSource(ctx context.Context, file *os.File, sourceBytes int64) ([]byte, error) {
+func readImageSource(ctx context.Context, file imageSourceHandle, sourceBytes int64) ([]byte, error) {
 	if sourceBytes < 0 || sourceBytes > int64(int(^uint(0)>>1)) {
 		return nil, fmt.Errorf("%w: source size is not addressable", errImageOutput)
 	}
@@ -418,7 +423,7 @@ func (r *imageMetadataReader) readExact(destination []byte) (bool, error) {
 
 func imageEXIFOrientationFromFile(
 	ctx context.Context,
-	file *os.File,
+	file io.ReaderAt,
 	sourceBytes int64,
 	mimeType string,
 ) (int, error) {

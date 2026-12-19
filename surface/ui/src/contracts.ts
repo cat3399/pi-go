@@ -1,5 +1,151 @@
 export type ClientKind = "local" | "remote";
 
+export type EnvironmentDriverKind = "local" | "ssh" | "docker" | "worker";
+export type EnvironmentStatus = "online" | "offline" | "connecting" | "error";
+
+export interface EnvironmentSSHConfig {
+  host: string;
+  port?: number;
+  user?: string;
+  identityFile?: string;
+  password?: string;
+  hasPassword?: boolean;
+  knownHosts?: string;
+  insecureIgnoreHostKey?: boolean;
+  useSshConfig?: boolean;
+}
+
+export interface EnvironmentDockerConfig {
+  container: string;
+  host?: string;
+  user?: string;
+  binary?: string;
+}
+
+export interface EnvironmentWorkerConfig {
+  hasToken?: boolean;
+  allowedRoots?: string[];
+}
+
+export interface EnvironmentConfig {
+  id: string;
+  name?: string;
+  description?: string;
+  driver: EnvironmentDriverKind;
+  defaultCwd?: string;
+  shellPath?: string;
+  commandPrefix?: string;
+  env?: Record<string, string>;
+  ssh?: EnvironmentSSHConfig;
+  docker?: EnvironmentDockerConfig;
+  worker?: EnvironmentWorkerConfig;
+}
+
+export interface EnvironmentCapabilities {
+  exec: boolean;
+  fileIo: boolean;
+  pty: boolean;
+  search: boolean;
+}
+
+export interface EnvironmentInfo {
+  id: string;
+  name: string;
+  description?: string;
+  driver: EnvironmentDriverKind;
+  os?: string;
+  arch?: string;
+  pathStyle?: "posix" | "windows";
+  defaultCwd?: string;
+  homeDir?: string;
+  status: EnvironmentStatus;
+  lastError?: string;
+  capabilities?: EnvironmentCapabilities;
+  config: EnvironmentConfig;
+}
+
+export interface WorkerPairingResult {
+  token: string;
+  environment: EnvironmentInfo;
+}
+
+export interface ForkSessionToRequest {
+  leafId?: string;
+  environmentId: string;
+  cwd: string;
+}
+
+export type SwitchEnvironmentCommand = {
+  type: "switch_environment";
+  environmentId: string;
+  cwd?: string;
+};
+
+export interface SwitchEnvironmentResult {
+  state: string;
+  environmentId: string;
+  cwd: string;
+  error?: string;
+}
+
+export interface ProjectTrustStatus {
+  requiresTrust: boolean;
+  trusted: boolean;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  isMain: boolean;
+}
+
+export interface WorktreeList {
+  projectRoot: string;
+  isGit: boolean;
+  isTopLevel: boolean;
+  worktrees: WorktreeInfo[];
+}
+
+export interface WorktreeCreated {
+  path: string;
+  branch: string;
+}
+
+export interface FileIndexEntry {
+  path: string;
+  isDir: boolean;
+}
+
+export interface FileIndexResult {
+  files?: string[];
+  truncated?: boolean;
+  matches?: FileIndexEntry[];
+}
+
+export type GitFileStatusKind = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflict";
+
+export interface GitFileStatus {
+  filePath: string;
+  status: GitFileStatusKind;
+  code: string;
+  indexStatus: string;
+  worktreeStatus: string;
+}
+
+export interface GitStatus {
+  isGitRepository: boolean;
+  repositoryRoot: string | null;
+  files: GitFileStatus[];
+  additions: number;
+  deletions: number;
+}
+
+export interface GitFileDiff {
+  supported: boolean;
+  status?: GitFileStatusKind;
+  patch?: string;
+}
+
 export interface SelectedModel {
   provider: string;
   modelId: string;
@@ -131,6 +277,7 @@ export interface BackendProbe {
 
 export interface SessionInfo {
   backend?: string;
+  environmentId?: string;
   path: string;
   id: string;
   cwd: string;
@@ -145,6 +292,7 @@ export interface SessionInfo {
 }
 
 export interface ProjectInfo {
+  environmentId?: string;
   path: string;
   modified: string;
   sessionCount: number;
@@ -155,6 +303,7 @@ export interface ApplicationSnapshot {
 	cursor: string;
   agentDir: string;
   defaultCwd: string;
+  environments?: EnvironmentInfo[];
   projects: ProjectInfo[];
   sessions: SessionInfo[];
   runningSessionIds: string[];
@@ -206,6 +355,7 @@ export interface FileList {
 export type FilePreviewKind = "text" | "image" | "audio" | "pdf" | "docx";
 
 export interface FilePreview {
+  environmentId?: string;
   path: string;
   name: string;
   kind: FilePreviewKind;
@@ -270,6 +420,9 @@ export interface SessionRuntimeState {
   backendCapabilities?: BackendCapabilities;
   backendModels?: BackendModel[];
   sessionId?: string;
+  environmentId?: string;
+  activeEnvironmentId?: string;
+  activeCwd?: string;
   cwd?: string;
   thinkingLevel?: string;
   phase?: string;
@@ -313,6 +466,9 @@ export interface SessionTreeNode {
 export interface SessionView {
   revision: number;
   sessionId: string;
+  environmentId?: string;
+  activeEnvironmentId?: string;
+  activeCwd?: string;
   filePath: string;
   info: SessionInfo;
   leafId: string | null;
@@ -364,6 +520,7 @@ export interface ResourceResponse<T> {
 }
 
 export interface ApplicationReadRequest {
+  environmentId?: string;
   project?: string;
   search?: string;
   cursor?: string;
@@ -374,6 +531,7 @@ export interface ApplicationReadRequest {
 export interface ApplicationOverview {
   agentDir: string;
   defaultCwd: string;
+  environments?: EnvironmentInfo[];
   projects: ProjectInfo[];
   sessionCount: number;
   runningSessionIds: string[];
@@ -463,6 +621,9 @@ export interface NodesPage {
 
 export interface SessionMetadata {
   sessionId: string;
+  environmentId?: string;
+  activeEnvironmentId?: string;
+  activeCwd?: string;
   version: SessionVersion;
   info: SessionInfo;
   filePath: string;
@@ -519,6 +680,7 @@ export interface SessionResources {
 
 export interface CreateSessionRequest {
   backend?: string;
+  environmentId?: string;
   cwd: string;
   provider?: string;
   modelId?: string;
@@ -528,6 +690,7 @@ export interface CreateSessionRequest {
 
 export interface CreateSessionResult {
   sessionId: string;
+  environmentId?: string;
   revision: number;
   model: SelectedModel | null;
   thinkingLevel: string;
@@ -647,18 +810,33 @@ export interface ApplicationClient {
   discoverModels(providerId: string, definition: ModelProviderConfig): Promise<ModelDiscovery>;
   readDraftText(key: string): Promise<DraftText>;
   writeDraftText(key: string, update: DraftTextUpdate): Promise<DraftTextWriteResult>;
-  browseDirectories(path?: string): Promise<DirectoryView>;
-  listFiles(path: string): Promise<FileList>;
-  previewFile(path: string): Promise<FilePreview>;
-  downloadFile(path: string): Promise<void>;
-  deleteFile(path: string): Promise<void>;
-  inspectUploadTargets(directory: string, fileNames: string[]): Promise<UploadTargetInspection>;
-  uploadFiles(directory: string, files: File[], strategy: UploadConflictStrategy): Promise<UploadResult>;
-  addProject(path: string): Promise<ProjectInfo>;
-  removeProject(path: string): Promise<void>;
+  environments?(): Promise<EnvironmentInfo[]>;
+  saveEnvironment?(config: EnvironmentConfig): Promise<EnvironmentInfo>;
+  deleteEnvironment?(id: string): Promise<void>;
+  testEnvironment?(id: string): Promise<EnvironmentInfo>;
+  testEnvironmentConfig?(config: EnvironmentConfig): Promise<EnvironmentInfo>;
+  createWorkerPairingToken?(config: EnvironmentConfig): Promise<WorkerPairingResult>;
+  forkSessionTo?(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult>;
+  projectTrust?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
+  trustProject?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
+  listWorktrees?(cwd: string, environmentId?: string): Promise<WorktreeList>;
+  addWorktree?(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated>;
+  removeWorktree?(cwd: string, path: string, force?: boolean, environmentId?: string): Promise<void>;
+  queryFileIndex?(root: string, query?: string, environmentId?: string): Promise<FileIndexResult>;
+  gitStatus?(cwd: string, environmentId?: string): Promise<GitStatus>;
+  gitDiff?(cwd: string, path: string, environmentId?: string): Promise<GitFileDiff>;
+  browseDirectories(path?: string, environmentId?: string): Promise<DirectoryView>;
+  listFiles(path: string, environmentId?: string): Promise<FileList>;
+  previewFile(path: string, environmentId?: string): Promise<FilePreview>;
+  downloadFile(path: string, environmentId?: string): Promise<void>;
+  deleteFile(path: string, environmentId?: string): Promise<void>;
+  inspectUploadTargets(directory: string, fileNames: string[], environmentId?: string): Promise<UploadTargetInspection>;
+  uploadFiles(directory: string, files: File[], strategy: UploadConflictStrategy, environmentId?: string): Promise<UploadResult>;
+  addProject(path: string, environmentId?: string): Promise<ProjectInfo>;
+  removeProject(path: string, environmentId?: string): Promise<void>;
   renameSession(sessionId: string, name: string): Promise<void>;
   deleteSession(sessionId: string): Promise<void>;
-  dispatch<T = unknown>(sessionId: string, command: Record<string, unknown>): Promise<T>;
+  dispatch<T = unknown>(sessionId: string, command: Record<string, unknown> | SwitchEnvironmentCommand): Promise<T>;
   subscribe(after: number | string, observer: EventObserver, sessionIds?: string[]): EventSubscription;
   close(): void;
 }

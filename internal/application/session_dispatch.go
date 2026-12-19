@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func (s *ApplicationSession) Dispatch(ctx context.Context, command Command) (CommandResult, error) {
@@ -128,6 +129,8 @@ func (s *ApplicationSession) Dispatch(ctx context.Context, command Command) (Com
 		return s.dispatchAbortBash()
 	case GetCommandsCommand:
 		return s.dispatchGetCommands()
+	case SwitchEnvironmentCommand:
+		return s.dispatchSwitchEnvironment(ctx, command)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrInvalidCommand, command.Type())
 	}
@@ -344,8 +347,15 @@ func snapshotSession(session *agent.AgentSession, promptRunning bool) (State, er
 	if err != nil {
 		return State{}, err
 	}
+	headerEnvID := env.NormalizeID(session.EnvironmentID())
+	activeEnvID, activeCWD := session.ActiveEnvironment()
+	activeEnvID = env.NormalizeID(activeEnvID)
+	if activeCWD == "" {
+		activeCWD = manager.Cwd()
+	}
 	state := State{
-		SessionID: manager.SessionID(), CWD: manager.Cwd(),
+		SessionID: manager.SessionID(), EnvironmentID: headerEnvID, CWD: manager.Cwd(),
+		ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD,
 		Model: configuration.Model, HasModel: configuration.HasModel,
 		ThinkingLevel: configuration.ThinkingLevel, SystemPrompt: configuration.SystemPrompt,
 		Phase: activity.Phase, IsStreaming: activity.IsStreaming,

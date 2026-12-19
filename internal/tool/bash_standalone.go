@@ -44,8 +44,10 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 	if err != nil {
 		return StandaloneBashResult{}, err
 	}
-	if err := validateWorkingDirectory(workingDir); err != nil {
-		return StandaloneBashResult{}, err
+	if !isRemoteEnv(b.env) {
+		if err := validateWorkingDirectory(workingDir); err != nil {
+			return StandaloneBashResult{}, err
+		}
 	}
 	accumulator, err := newOutputAccumulator(b.maxLines, b.maxBytes, b.store)
 	if err != nil {
@@ -56,11 +58,16 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 	state := &standaloneBashOutputState{
 		accepting: true, accumulator: accumulator, artifactThreshold: b.maxBytes, cancel: cancelRun, onChunk: onChunk,
 	}
-	status, runErr := b.runner.Run(
-		runContext,
-		newRunRequest(input.Command(), workingDir, environment),
-		state.append,
+	runReq := newRunRequest(input.Command(), workingDir, environment)
+	var (
+		status ExitStatus
+		runErr error
 	)
+	if er, ok := b.runner.(*EnvRunner); ok && b.runnerOwnsPrefix {
+		status, runErr = er.runWithoutPrefix(runContext, runReq, state.append)
+	} else {
+		status, runErr = b.runner.Run(runContext, runReq, state.append)
+	}
 	snapshot, outputErr := state.settle()
 	cancelRun(context.Canceled)
 	if outputErr != nil {

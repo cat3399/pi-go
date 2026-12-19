@@ -14,22 +14,39 @@ import type {
   DraftText,
   DraftTextUpdate,
   DraftTextWriteResult,
+  EnvironmentConfig,
+  EnvironmentInfo,
   EventObserver,
   EventSubscription,
+  FileIndexResult,
   FileList,
   FilePreview,
+  ForkSessionToRequest,
+  GitFileDiff,
+  GitStatus,
   ModelsView, ModelSyncResult,
   ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
   ProjectInfo,
+  ProjectTrustStatus,
   SessionView,
   SessionResources,
   ResourceResponse,
   ReadResourceRequest,
+  SwitchEnvironmentCommand,
   UploadConflictStrategy,
   UploadResult,
   UploadTargetInspection,
+  WorkerPairingResult,
+  WorktreeCreated,
+  WorktreeList,
 } from "@cat3399/pi-workbench";
-import { BrowserRemoteTransport, RemoteApplicationClient, encodeUploadFiles } from "@cat3399/pi-workbench";
+import {
+  BrowserRemoteTransport,
+  RemoteApplicationClient,
+  encodeUploadFiles,
+  isRemoteEnvironment,
+  normalizeEnvironmentId,
+} from "@cat3399/pi-workbench";
 
 const bridge = "main.GUIBridge";
 const applicationEventName = "pi:application-event";
@@ -135,7 +152,95 @@ export class WailsApplicationClient implements ApplicationClient {
   }
 
   createSession(input: CreateSessionRequest): Promise<CreateSessionResult> {
-    return call("CreateSession", input);
+    const { environmentId, ...rest } = input;
+    const payload = isRemoteEnvironment(environmentId)
+      ? { ...rest, environmentId: normalizeEnvironmentId(environmentId) }
+      : rest;
+    return call("CreateSession", payload);
+  }
+
+  environments(): Promise<EnvironmentInfo[]> {
+    return call("ListEnvironments");
+  }
+
+  saveEnvironment(config: EnvironmentConfig): Promise<EnvironmentInfo> {
+    return call("SaveEnvironment", config);
+  }
+
+  deleteEnvironment(id: string): Promise<void> {
+    return call("DeleteEnvironment", id);
+  }
+
+  testEnvironment(id: string): Promise<EnvironmentInfo> {
+    return call("TestEnvironment", id);
+  }
+
+  testEnvironmentConfig(config: EnvironmentConfig): Promise<EnvironmentInfo> {
+    return call("TestEnvironmentConfig", config);
+  }
+
+  createWorkerPairingToken(config: EnvironmentConfig): Promise<WorkerPairingResult> {
+    return call("CreateWorkerPairingToken", config);
+  }
+
+  forkSessionTo(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult> {
+    return call("ForkSessionTo", sessionId, request.leafId ?? "", request.environmentId, request.cwd);
+  }
+
+  projectTrust(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("ProjectTrustInEnv", normalizeEnvironmentId(environmentId), cwd);
+    }
+    return call("ProjectTrust", cwd);
+  }
+
+  trustProject(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("TrustProjectInEnv", normalizeEnvironmentId(environmentId), cwd);
+    }
+    return call("TrustProject", cwd);
+  }
+
+  listWorktrees(cwd: string, environmentId?: string): Promise<WorktreeList> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("ListWorktreesInEnv", normalizeEnvironmentId(environmentId), cwd);
+    }
+    return call("ListWorktrees", cwd);
+  }
+
+  addWorktree(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("AddWorktreeInEnv", normalizeEnvironmentId(environmentId), cwd, branch);
+    }
+    return call("AddWorktree", cwd, branch);
+  }
+
+  removeWorktree(cwd: string, path: string, force = false, environmentId?: string): Promise<void> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("RemoveWorktreeInEnv", normalizeEnvironmentId(environmentId), cwd, path, force);
+    }
+    return call("RemoveWorktree", cwd, path, force);
+  }
+
+  queryFileIndex(root: string, query = "", environmentId?: string): Promise<FileIndexResult> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("QueryFileIndexInEnv", normalizeEnvironmentId(environmentId), root, query);
+    }
+    return call("QueryFileIndex", root, query);
+  }
+
+  gitStatus(cwd: string, environmentId?: string): Promise<GitStatus> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("GetGitStatusInEnv", normalizeEnvironmentId(environmentId), cwd);
+    }
+    return call("GetGitStatus", cwd);
+  }
+
+  gitDiff(cwd: string, path: string, environmentId?: string): Promise<GitFileDiff> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("GetGitFileDiffInEnv", normalizeEnvironmentId(environmentId), cwd, path);
+    }
+    return call("GetGitFileDiff", cwd, path);
   }
 
   backends(): Promise<BackendInfo[]> {
@@ -204,27 +309,45 @@ export class WailsApplicationClient implements ApplicationClient {
     return call("WriteDraftText", key, update);
   }
 
-  browseDirectories(path = ""): Promise<DirectoryView> {
+  browseDirectories(path = "", environmentId?: string): Promise<DirectoryView> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("BrowseDirectoriesInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("BrowseDirectories", path);
   }
 
-  listFiles(path: string): Promise<FileList> {
+  listFiles(path: string, environmentId?: string): Promise<FileList> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("ListFilesInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("ListFiles", path);
   }
 
-  previewFile(path: string): Promise<FilePreview> {
+  previewFile(path: string, environmentId?: string): Promise<FilePreview> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("PreviewFileInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("PreviewFile", path);
   }
 
-  downloadFile(path: string): Promise<void> {
+  downloadFile(path: string, environmentId?: string): Promise<void> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("StartLocalDownloadInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("DownloadFile", path);
   }
 
-  deleteFile(path: string): Promise<void> {
+  deleteFile(path: string, environmentId?: string): Promise<void> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("DeleteFileInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("DeleteFile", path);
   }
 
-  inspectUploadTargets(directory: string, fileNames: string[]): Promise<UploadTargetInspection> {
+  inspectUploadTargets(directory: string, fileNames: string[], environmentId?: string): Promise<UploadTargetInspection> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("InspectUploadTargetsInEnv", normalizeEnvironmentId(environmentId), directory, fileNames);
+    }
     return call("InspectUploadTargets", directory, fileNames);
   }
 
@@ -232,16 +355,26 @@ export class WailsApplicationClient implements ApplicationClient {
     directory: string,
     files: File[],
     strategy: UploadConflictStrategy,
+    environmentId?: string,
   ): Promise<UploadResult> {
     const encoded = await encodeUploadFiles(files);
+    if (isRemoteEnvironment(environmentId)) {
+      return call("SaveUploadsInEnv", normalizeEnvironmentId(environmentId), directory, JSON.stringify(encoded), strategy);
+    }
     return call("UploadFiles", directory, JSON.stringify(encoded), strategy);
   }
 
-  addProject(path: string): Promise<ProjectInfo> {
+  addProject(path: string, environmentId?: string): Promise<ProjectInfo> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("AddProjectInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("AddProject", path);
   }
 
-  removeProject(path: string): Promise<void> {
+  removeProject(path: string, environmentId?: string): Promise<void> {
+    if (isRemoteEnvironment(environmentId)) {
+      return call("RemoveProjectInEnv", normalizeEnvironmentId(environmentId), path);
+    }
     return call("RemoveProject", path);
   }
 
@@ -253,7 +386,7 @@ export class WailsApplicationClient implements ApplicationClient {
     return call("DeleteSession", sessionId);
   }
 
-  async dispatch<T>(sessionId: string, command: Record<string, unknown>): Promise<T> {
+  async dispatch<T>(sessionId: string, command: Record<string, unknown> | SwitchEnvironmentCommand): Promise<T> {
     const response = await call<{ data: T }>("Dispatch", sessionId, JSON.stringify(command));
     return response.data;
   }

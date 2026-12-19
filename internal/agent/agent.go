@@ -322,6 +322,15 @@ func (a *Agent) SetTools(executor ToolExecutor, tools []provider.ToolDefinition)
 	return nil
 }
 
+func (a *Agent) notifyConfigurationChange() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.touchReadLocked(true, false)
+	a.mu.Unlock()
+}
+
 // setPromptAndTools publishes the coupled prompt/tool turn snapshot under one
 // lock. AgentSession validates and renders both values before calling it, so a
 // provider turn can never observe a new tool set with the previous prompt (or

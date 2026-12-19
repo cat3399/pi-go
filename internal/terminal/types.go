@@ -6,6 +6,8 @@ package terminal
 import (
 	"errors"
 	"time"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 const (
@@ -71,17 +73,18 @@ type Request struct {
 }
 
 type Info struct {
-	ID        string
-	Title     string
-	CWD       string // initial directory; the shell owns subsequent directory changes
-	Shell     string
-	State     string // running or exited; says nothing about command completion
-	ExitCode  *int
-	Error     string
-	LogPath   string
-	CreatedAt time.Time
-	Cols      int
-	Rows      int
+	ID            string
+	EnvironmentID string `json:"environmentId,omitempty"`
+	Title         string
+	CWD           string // initial directory; the shell owns subsequent directory changes
+	Shell         string
+	State         string // running or exited; says nothing about command completion
+	ExitCode      *int
+	Error         string
+	LogPath       string
+	CreatedAt     time.Time
+	Cols          int
+	Rows          int
 }
 
 type Result struct {
@@ -97,16 +100,21 @@ type Result struct {
 }
 
 type Options struct {
-	CWD         string
-	Shell       string
-	Environment []string
+	CWD           string
+	Shell         string
+	Environment   []string
+	Env           env.Driver
+	EnvironmentID string
+	ArtifactDir   string
 	// Resolve is evaluated only when creating a terminal. Live settings changes
 	// apply to new shells; existing shells keep their environment and state.
 	Resolve func() (Defaults, error)
 }
 
 type Defaults struct {
-	CWD         string
-	Shell       string
-	Environment []string
+	CWD           string
+	Shell         string
+	Environment   []string
+	Env           env.Driver
+	EnvironmentID string
 }

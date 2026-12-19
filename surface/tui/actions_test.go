@@ -118,12 +118,31 @@ func TestPlanInputMapsCoreCommandsWithoutLosingArguments(t *testing.T) {
 			_, ok := command.(application.GetLastAssistantTextCommand)
 			return ok
 		}},
+		{"/env prod-ssh", func(command application.Command) bool {
+			value, ok := command.(application.SwitchEnvironmentCommand)
+			return ok && value.EnvironmentID == "prod-ssh" && value.CWD == ""
+		}},
+		{"/env prod-ssh /srv/app", func(command application.Command) bool {
+			value, ok := command.(application.SwitchEnvironmentCommand)
+			return ok && value.EnvironmentID == "prod-ssh" && value.CWD == "/srv/app"
+		}},
+		{`/env prod-ssh "/srv/my app"`, func(command application.Command) bool {
+			value, ok := command.(application.SwitchEnvironmentCommand)
+			return ok && value.EnvironmentID == "prod-ssh" && value.CWD == "/srv/my app"
+		}},
 	}
 	for _, test := range tests {
 		action, err := planInput(test.input, application.State{}, false)
 		if err != nil || action.kind != inputActionDispatch || !test.check(action.command) {
 			t.Errorf("planInput(%q) = %#v, %v", test.input, action, err)
 		}
+	}
+	listAction, err := planInput("/env", application.State{}, false)
+	if err != nil || listAction.kind != inputActionEnvList || listAction.command != nil {
+		t.Fatalf("planInput(/env) = %#v, %v", listAction, err)
+	}
+	if _, err := planInput(`/env prod-ssh "/unclosed`, application.State{}, false); err == nil {
+		t.Fatal("expected error for unmatched quote in /env cwd")
 	}
 }
 

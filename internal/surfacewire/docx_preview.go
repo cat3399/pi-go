@@ -29,12 +29,19 @@ type docxRun struct {
 	strikethrough bool
 }
 
-func RenderDOCXPreview(filePath, fileName string) (string, error) {
-	archive, err := zip.OpenReader(filePath)
+func RenderDOCXPreviewReader(r io.ReaderAt, size int64, fileName string) (string, error) {
+	archive, err := zip.NewReader(r, size)
 	if err != nil {
 		return "", err
 	}
-	defer archive.Close()
+	return renderDOCXArchive(archive, fileName)
+}
+
+func RenderDOCXPreviewBytes(data []byte, fileName string) (string, error) {
+	return RenderDOCXPreviewReader(bytes.NewReader(data), int64(len(data)), fileName)
+}
+
+func renderDOCXArchive(archive *zip.Reader, fileName string) (string, error) {
 	parts := make(map[string]*zip.File, len(archive.File))
 	for _, file := range archive.File {
 		parts[path.Clean(strings.TrimPrefix(file.Name, "/"))] = file

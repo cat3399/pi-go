@@ -149,6 +149,9 @@ func CreateAgentSession(ctx context.Context, options SessionFactoryOptions) (Cre
 	if config.Terminals == nil {
 		config.Terminals = options.Services.Terminals
 	}
+	if config.EnvironmentSwitcher == nil && options.Services.EnvironmentSwitcher != nil {
+		config.EnvironmentSwitcher = options.Services.EnvironmentSwitcher
+	}
 	if config.ReloadTools == nil && options.Services.ReloadTools != nil {
 		config.ReloadTools = options.Services.ReloadTools
 	}

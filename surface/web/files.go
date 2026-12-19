@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/surfacewire"
 	"github.com/fsnotify/fsnotify"
 )
@@ -28,6 +30,8 @@ const (
 	maxUploadRequestBytes = maxUploadTotalBytes + 1024*1024
 )
 
+var remoteFileWatchPollInterval = 2 * time.Second
+
 var fileRequestTypes = map[string]struct{}{
 	"list": {}, "read": {}, "download": {}, "meta": {}, "preview": {}, "embedded-preview": {}, "watch": {},
 }
@@ -36,7 +40,16 @@ var byteRangePattern = regexp.MustCompile(`^bytes=(\d*)-(\d*)$`)
 
 func handleFileGet(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		filePath := filePathFromWildcard(request.PathValue("path"))
+		envID, err := resolveEnvID(queryEnvID(request))
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		filePath, err := filePathFromRequest(request, envID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
 		requestType := request.URL.Query().Get("type")
 		if requestType == "" {
 			requestType = "list"
@@ -46,7 +59,12 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			return
 		}
 		if requestType == "list" {
-			result, err := api.ListFiles(request.Context(), filePath)
+			var result application.FileList
+			if envID == env.LocalID {
+				result, err = api.ListFiles(request.Context(), filePath)
+			} else {
+				result, err = api.ListFilesInEnv(request.Context(), envID, filePath)
+			}
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -55,7 +73,7 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			return
 		}
 		if requestType == "embedded-preview" {
-			preview, err := surfacewire.PreviewFile(request.Context(), api, filePath)
+			preview, err := surfacewire.PreviewFileInEnv(request.Context(), api, envID, filePath)
 			if err != nil {
 				writeFileError(writer, err)
 				return
@@ -64,44 +82,88 @@ func handleFileGet(api application.API) http.HandlerFunc {
 			writeJSON(writer, http.StatusOK, preview)
 			return
 		}
-		resource, err := api.ResolveFile(request.Context(), filePath, request.URL.Query().Get("sessionId"))
-		if err != nil {
-			writeFileError(writer, err)
-			return
-		}
-		if !resource.IsFile {
-			writeAPIError(writer, http.StatusBadRequest, errors.New("Not a file"))
-			return
-		}
 		switch requestType {
 		case "read":
-			handleFileRead(writer, request, resource)
+			reader, resource, err := api.OpenFileInEnv(request.Context(), envID, filePath)
+			if err != nil {
+				writeFileError(writer, err)
+				return
+			}
+			defer reader.Close()
+			if !resource.IsFile {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("Not a file"))
+				return
+			}
+			handleFileRead(writer, request, reader, resource)
 		case "download":
-			streamFileResponse(writer, request, resource, fileMIME(resource.Path), true)
-		case "meta":
-			previewKind := any(nil)
-			if extension := fileExtension(resource.Path); extension == "pdf" || extension == "docx" {
-				previewKind = extension
+			reader, resource, err := api.OpenFileInEnv(request.Context(), envID, filePath)
+			if err != nil {
+				writeFileError(writer, err)
+				return
 			}
-			mimeType := fileMIME(resource.Path)
-			if mimeType == "application/octet-stream" {
-				mimeType = "text/plain"
+			defer reader.Close()
+			if !resource.IsFile {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("Not a file"))
+				return
 			}
-			writeJSON(writer, http.StatusOK, map[string]any{
-				"size": resource.Size, "language": fileLanguage(resource.Path), "mime": mimeType, "previewKind": previewKind,
-			})
-		case "preview":
-			handleDocumentPreview(writer, resource)
-		case "watch":
-			handleFileWatch(writer, request, resource)
+			streamOpenedFileResponse(writer, request, reader, resource, fileMIME(resource.Path), true)
+		case "meta", "preview", "watch":
+			resource, err := resolveFileInEnv(request.Context(), api, envID, filePath, request.URL.Query().Get("sessionId"))
+			if err != nil {
+				writeFileError(writer, err)
+				return
+			}
+			if !resource.IsFile {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("Not a file"))
+				return
+			}
+			switch requestType {
+			case "meta":
+				previewKind := any(nil)
+				if extension := fileExtension(resource.Path); extension == "pdf" || extension == "docx" {
+					previewKind = extension
+				}
+				mimeType := fileMIME(resource.Path)
+				if mimeType == "application/octet-stream" {
+					mimeType = "text/plain"
+				}
+				writeJSON(writer, http.StatusOK, map[string]any{
+					"size": resource.Size, "language": fileLanguage(resource.Path), "mime": mimeType, "previewKind": previewKind,
+				})
+			case "preview":
+				handleDocumentPreview(writer, request, api, envID, resource)
+			case "watch":
+				handleFileWatch(writer, request, api, envID, resource)
+			}
 		}
 	}
 }
 
+func resolveFileInEnv(ctx context.Context, api application.API, envID, filePath, sessionID string) (application.FileResource, error) {
+	if envID == env.LocalID {
+		return api.ResolveFile(ctx, filePath, sessionID)
+	}
+	return api.ResolveFileInEnv(ctx, envID, filePath, sessionID)
+}
+
 func handleFileDelete(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		filePath := filePathFromWildcard(request.PathValue("path"))
-		if err := api.DeleteFile(request.Context(), filePath); err != nil {
+		envID, err := resolveEnvID(queryEnvID(request))
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		filePath, err := filePathFromRequest(request, envID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		if envID == env.LocalID {
+			err = api.DeleteFile(request.Context(), filePath)
+		} else {
+			err = api.DeleteFileInEnv(request.Context(), envID, filePath)
+		}
+		if err != nil {
 			writeFileDeleteError(writer, err)
 			return
 		}
@@ -109,24 +171,24 @@ func handleFileDelete(api application.API) http.HandlerFunc {
 	}
 }
 
-func handleFileRead(writer http.ResponseWriter, request *http.Request, resource application.FileResource) {
+func handleFileRead(writer http.ResponseWriter, request *http.Request, reader io.ReadCloser, resource application.FileResource) {
 	if mimeType := imageMIME(resource.Path); mimeType != "" {
 		if resource.Size > imagePreviewMaxBytes {
 			writeAPIError(writer, http.StatusRequestEntityTooLarge, errors.New("Image too large (>10MB)"))
 			return
 		}
-		streamFileResponse(writer, request, resource, mimeType, false)
+		streamOpenedFileResponse(writer, request, reader, resource, mimeType, false)
 		return
 	}
 	if mimeType := audioMIME(resource.Path); mimeType != "" {
-		streamFileResponse(writer, request, resource, mimeType, false)
+		streamOpenedFileResponse(writer, request, reader, resource, mimeType, false)
 		return
 	}
 	if mimeType := documentMIME(resource.Path); mimeType != "" {
-		streamFileResponse(writer, request, resource, mimeType, false)
+		streamOpenedFileResponse(writer, request, reader, resource, mimeType, false)
 		return
 	}
-	content, err := surfacewire.ReadTextPreview(resource.Path)
+	content, err := readLimitedPreviewBytes(reader, surfacewire.TextPreviewMaxBytes)
 	if err != nil {
 		writeFileError(writer, err)
 		return
@@ -136,22 +198,19 @@ func handleFileRead(writer http.ResponseWriter, request *http.Request, resource 
 	})
 }
 
-func streamFileResponse(writer http.ResponseWriter, request *http.Request, resource application.FileResource, contentType string, asDownload bool) {
-	handle, err := os.Open(resource.Path)
-	if err != nil {
-		writeFileError(writer, err)
-		return
-	}
-	defer handle.Close()
-	info, err := handle.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		if err == nil {
-			err = application.ErrNotFile
+func streamOpenedFileResponse(writer http.ResponseWriter, request *http.Request, reader io.ReadCloser, resource application.FileResource, contentType string, asDownload bool) {
+	size := resource.Size
+	if file, ok := reader.(*os.File); ok {
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			if err == nil {
+				err = application.ErrNotFile
+			}
+			writeFileError(writer, err)
+			return
 		}
-		writeFileError(writer, err)
-		return
+		size = info.Size()
 	}
-	size := info.Size()
 	disposition := "inline"
 	if asDownload {
 		disposition = "attachment"
@@ -159,14 +218,24 @@ func streamFileResponse(writer http.ResponseWriter, request *http.Request, resou
 	writer.Header().Set("Content-Type", contentType)
 	writer.Header().Set("Cache-Control", "no-cache")
 	writer.Header().Set("Referrer-Policy", "no-referrer")
-	writer.Header().Set("Accept-Ranges", "bytes")
 	writer.Header().Set("Content-Disposition", contentDisposition(disposition, resource.Name))
+
+	seeker, seekable := reader.(io.ReadSeeker)
+	if !seekable {
+		writer.WriteHeader(http.StatusOK)
+		if request.Method != http.MethodHead {
+			_, _ = io.Copy(writer, reader)
+		}
+		return
+	}
+
+	writer.Header().Set("Accept-Ranges", "bytes")
 	rangeHeader := request.Header.Get("Range")
 	if rangeHeader == "" {
 		writer.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		writer.WriteHeader(http.StatusOK)
 		if request.Method != http.MethodHead {
-			_, _ = io.Copy(writer, handle)
+			_, _ = io.Copy(writer, reader)
 		}
 		return
 	}
@@ -183,9 +252,27 @@ func streamFileResponse(writer http.ResponseWriter, request *http.Request, resou
 	if request.Method == http.MethodHead {
 		return
 	}
-	if _, err := handle.Seek(start, io.SeekStart); err == nil {
-		_, _ = io.CopyN(writer, handle, length)
+	if _, err := seeker.Seek(start, io.SeekStart); err == nil {
+		_, _ = io.CopyN(writer, seeker, length)
 	}
+}
+
+func readLimitedPreviewBytes(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w (>%s)", surfacewire.ErrPreviewTooLarge, formatPreviewLimit(limit))
+	}
+	return data, nil
+}
+
+func formatPreviewLimit(limit int64) string {
+	if limit < 1024*1024 {
+		return fmt.Sprintf("%d KiB", limit/1024)
+	}
+	return fmt.Sprintf("%d MiB", limit/(1024*1024))
 }
 
 func parseByteRange(value string, size int64) (int64, int64, bool) {
@@ -221,7 +308,7 @@ func parseByteRange(value string, size int64) (int64, int64, bool) {
 	return start, end, true
 }
 
-func handleDocumentPreview(writer http.ResponseWriter, resource application.FileResource) {
+func handleDocumentPreview(writer http.ResponseWriter, request *http.Request, api application.API, envID string, resource application.FileResource) {
 	if fileExtension(resource.Path) != "docx" {
 		writeAPIError(writer, http.StatusBadRequest, errors.New("Preview not available for this file type"))
 		return
@@ -230,7 +317,26 @@ func handleDocumentPreview(writer http.ResponseWriter, resource application.File
 		writeAPIError(writer, http.StatusRequestEntityTooLarge, errors.New("DOCX too large for preview (>10MB)"))
 		return
 	}
-	html, err := renderDOCXPreview(resource.Path, resource.Name)
+	reader, opened, err := api.OpenFileInEnv(request.Context(), envID, resource.Path)
+	if err != nil {
+		writeFileError(writer, err)
+		return
+	}
+	defer reader.Close()
+	if !opened.IsFile {
+		writeAPIError(writer, http.StatusBadRequest, errors.New("Not a file"))
+		return
+	}
+	data, err := readLimitedPreviewBytes(reader, docxPreviewMaxBytes)
+	if err != nil {
+		if errors.Is(err, surfacewire.ErrPreviewTooLarge) {
+			writeAPIError(writer, http.StatusRequestEntityTooLarge, errors.New("DOCX too large for preview (>10MB)"))
+			return
+		}
+		writeFileError(writer, err)
+		return
+	}
+	html, err := renderDOCXPreviewBytes(data, opened.Name)
 	if err != nil {
 		writeAPIError(writer, http.StatusInternalServerError, err)
 		return
@@ -244,10 +350,14 @@ func handleDocumentPreview(writer http.ResponseWriter, resource application.File
 	_, _ = io.WriteString(writer, html)
 }
 
-func handleFileWatch(writer http.ResponseWriter, request *http.Request, resource application.FileResource) {
+func handleFileWatch(writer http.ResponseWriter, request *http.Request, api application.API, envID string, resource application.FileResource) {
 	flusher, ok := writer.(http.Flusher)
 	if !ok {
 		writeAPIError(writer, http.StatusInternalServerError, errors.New("streaming is unavailable"))
+		return
+	}
+	if envID != env.LocalID {
+		handleRemoteFileWatch(writer, request, flusher, api, envID, resource)
 		return
 	}
 	watcher, err := fsnotify.NewWatcher()
@@ -280,18 +390,67 @@ func handleFileWatch(writer http.ResponseWriter, request *http.Request, resource
 			if !open {
 				return
 			}
-			info, statErr := os.Stat(resource.Path)
+			current, statErr := api.ResolveFile(request.Context(), resource.Path, "")
 			if statErr != nil {
 				writeNamedSSE(writer, "change", map[string]any{"mtime": isoTime(time.Now()), "size": 0})
 				flusher.Flush()
 				continue
 			}
-			if info.ModTime().Equal(lastModified) && info.Size() == lastSize {
+			if current.Modified.Equal(lastModified) && current.Size == lastSize {
 				continue
 			}
-			lastModified, lastSize = info.ModTime(), info.Size()
+			lastModified, lastSize = current.Modified, current.Size
 			writeNamedSSE(writer, "change", map[string]any{"mtime": isoTime(lastModified), "size": lastSize})
 			flusher.Flush()
+		}
+	}
+}
+
+func handleRemoteFileWatch(writer http.ResponseWriter, request *http.Request, flusher http.Flusher, api application.API, envID string, resource application.FileResource) {
+	writer.Header().Set("Content-Type", "text/event-stream")
+	writer.Header().Set("Cache-Control", "no-cache, no-transform")
+	writer.Header().Set("Connection", "keep-alive")
+	writer.Header().Set("X-Accel-Buffering", "no")
+	writeNamedSSE(writer, "connected", map[string]any{"filePath": resource.Path})
+	flusher.Flush()
+
+	interval := remoteFileWatchPollInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	lastModified, lastSize := resource.Modified, resource.Size
+	lastExisted := true
+	for {
+		select {
+		case <-request.Context().Done():
+			return
+		case <-ticker.C:
+			current, statErr := api.ResolveFileInEnv(request.Context(), envID, resource.Path, "")
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					if lastExisted {
+						lastExisted = false
+						lastModified = time.Time{}
+						lastSize = 0
+						writeNamedSSE(writer, "change", map[string]any{"mtime": isoTime(time.Now()), "size": 0})
+						flusher.Flush()
+					}
+					continue
+				}
+				if request.Context().Err() != nil {
+					return
+				}
+				continue
+			}
+			if !lastExisted || !current.Modified.Equal(lastModified) || current.Size != lastSize {
+				lastExisted = true
+				lastModified, lastSize = current.Modified, current.Size
+				writeNamedSSE(writer, "change", map[string]any{"mtime": isoTime(lastModified), "size": lastSize})
+				flusher.Flush()
+			}
 		}
 	}
 }
@@ -306,13 +465,22 @@ func writeNamedSSE(writer io.Writer, event string, value any) {
 
 func handleFileUpload(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		directory := filePathFromWildcard(request.PathValue("path"))
+		envID, err := resolveEnvID(queryEnvID(request))
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		directory, err := filePathFromRequest(request, envID)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
 		requestType := request.URL.Query().Get("type")
 		if requestType == "" {
 			requestType = "upload"
 		}
 		if requestType == "upload-check" {
-			handleUploadCheck(writer, request, api, directory)
+			handleUploadCheck(writer, request, api, envID, directory)
 			return
 		}
 		if requestType != "upload" {
@@ -331,7 +499,12 @@ func handleFileUpload(api application.API) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		result, err := api.SaveUploads(request.Context(), directory, files, strategy)
+		var result application.UploadResult
+		if envID == env.LocalID {
+			result, err = api.SaveUploads(request.Context(), directory, files, strategy)
+		} else {
+			result, err = api.SaveUploadsInEnv(request.Context(), envID, directory, files, strategy)
+		}
 		if errors.Is(err, application.ErrUploadConflict) {
 			writeJSON(writer, http.StatusConflict, map[string]any{
 				"error": "One or more files already exist", "conflicts": result.Inspection.Conflicts, "nonReplaceable": result.Inspection.NonReplaceable,
@@ -350,7 +523,7 @@ func handleFileUpload(api application.API) http.HandlerFunc {
 	}
 }
 
-func handleUploadCheck(writer http.ResponseWriter, request *http.Request, api application.API, directory string) {
+func handleUploadCheck(writer http.ResponseWriter, request *http.Request, api application.API, envID, directory string) {
 	body, err := readRequestBody(writer, request)
 	if err != nil {
 		writeRequestBodyError(writer, err)
@@ -363,7 +536,12 @@ func handleUploadCheck(writer http.ResponseWriter, request *http.Request, api ap
 		writeAPIError(writer, http.StatusBadRequest, errors.New("fileNames must be an array of strings"))
 		return
 	}
-	inspection, err := api.InspectUploadTargets(request.Context(), directory, input.FileNames)
+	var inspection application.UploadTargetInspection
+	if envID == env.LocalID {
+		inspection, err = api.InspectUploadTargets(request.Context(), directory, input.FileNames)
+	} else {
+		inspection, err = api.InspectUploadTargetsInEnv(request.Context(), envID, directory, input.FileNames)
+	}
 	if err != nil {
 		writeUploadError(writer, err)
 		return
@@ -431,6 +609,9 @@ func readMultipartFile(header *multipart.FileHeader) ([]byte, error) {
 }
 
 func writeUploadError(writer http.ResponseWriter, err error) {
+	if writeEnvironmentErrorIfMatched(writer, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, application.ErrResourceAccessDenied):
 		writeAPIError(writer, http.StatusForbidden, errors.New("Access denied"))
@@ -447,6 +628,9 @@ func writeUploadError(writer http.ResponseWriter, err error) {
 }
 
 func writeFileDeleteError(writer http.ResponseWriter, err error) {
+	if writeEnvironmentErrorIfMatched(writer, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, application.ErrResourceAccessDenied):
 		writeAPIError(writer, http.StatusForbidden, errors.New("Access denied"))
@@ -464,6 +648,9 @@ func writeFileDeleteError(writer http.ResponseWriter, err error) {
 }
 
 func writeFileError(writer http.ResponseWriter, err error) {
+	if writeEnvironmentErrorIfMatched(writer, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, surfacewire.ErrPreviewTooLarge):
 		writeAPIError(writer, http.StatusRequestEntityTooLarge, err)
@@ -478,6 +665,30 @@ func writeFileError(writer http.ResponseWriter, err error) {
 	default:
 		writeAPIError(writer, http.StatusInternalServerError, err)
 	}
+}
+
+func filePathFromRequest(request *http.Request, envID string) (string, error) {
+	if rawWildcard := request.PathValue("path"); rawWildcard != "" {
+		return filePathFromWildcardForEnv(rawWildcard, envID), nil
+	}
+	if queryPath := strings.TrimSpace(request.URL.Query().Get("path")); queryPath != "" {
+		return queryPath, nil
+	}
+	return "", errors.New("path is required")
+}
+
+func filePathFromWildcardForEnv(value, envID string) string {
+	if env.NormalizeID(envID) == env.LocalID {
+		return filePathFromWildcard(value)
+	}
+	if windowsAbsolutePath.MatchString(value) || strings.HasPrefix(value, `\\`) {
+		return value
+	}
+	slashed := strings.ReplaceAll(value, `\`, "/")
+	if windowsAbsolutePath.MatchString(slashed) {
+		return slashed
+	}
+	return "/" + strings.TrimLeft(slashed, "/")
 }
 
 func filePathFromWildcard(value string) string {

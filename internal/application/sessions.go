@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -15,6 +16,7 @@ import (
 // adapters decide how to format timestamps and which aliases to expose.
 type SessionInfo struct {
 	Backend                string
+	EnvironmentID          string
 	Path                   string
 	ID                     string
 	CWD                    string
@@ -32,17 +34,19 @@ type SessionInfo struct {
 // validates the manager resource, not LiveState or catalog-resolved parent IDs.
 // Entries and trees retain canonical session types.
 type SessionSnapshot struct {
-	Revision    uint64
-	Version     session.ReadVersion
-	SessionID   string
-	FilePath    string
-	Info        SessionInfo
-	LeafID      *string
-	Tree        []session.TreeNode
-	Entries     []session.Entry
-	Context     session.Context
-	LiveState   *State
-	LatestUsage *session.AssistantUsage
+	Revision            uint64
+	Version             session.ReadVersion
+	SessionID           string
+	FilePath            string
+	Info                SessionInfo
+	ActiveEnvironmentID string
+	ActiveCWD           string
+	LeafID              *string
+	Tree                []session.TreeNode
+	Entries             []session.Entry
+	Context             session.Context
+	LiveState           *State
+	LatestUsage         *session.AssistantUsage
 }
 
 func (s *Service) ListSessions() ([]SessionInfo, error) {
@@ -131,7 +135,8 @@ func discoveredSessionInfo(info session.SessionInfo, pathIDs map[string]string) 
 		first = "(no messages)"
 	}
 	return SessionInfo{
-		Path: info.Path, ID: info.ID, CWD: info.Cwd, Name: name,
+		EnvironmentID: env.NormalizeID(info.EnvironmentID),
+		Path:          info.Path, ID: info.ID, CWD: info.Cwd, Name: name,
 		Created: info.Created, Modified: info.Modified,
 		MessageCount: info.MessageCount, FirstMessage: first,
 		ParentSessionID:        parentID,
@@ -165,7 +170,13 @@ func (s *Service) SnapshotSession(id, leafID string) (SessionSnapshot, error) {
 			return SessionSnapshot{}, err
 		}
 		state := x.stateLocked()
-		return SessionSnapshot{Revision: revision, Version: v.Version, SessionID: id, Info: x.view.binding.Info, LeafID: v.LeafID, Tree: v.Tree, Entries: v.Entries, Context: v.Context, LiveState: &state, LatestUsage: v.LatestUsage}, nil
+		info := x.view.binding.Info
+		info.EnvironmentID = env.NormalizeID(info.EnvironmentID)
+		return SessionSnapshot{
+			Revision: revision, Version: v.Version, SessionID: id, Info: info,
+			ActiveEnvironmentID: state.ActiveEnvironmentID, ActiveCWD: state.ActiveCWD,
+			LeafID: v.LeafID, Tree: v.Tree, Entries: v.Entries, Context: v.Context, LiveState: &state, LatestUsage: v.LatestUsage,
+		}, nil
 	}
 	manager, managed, closeManager, err := s.sessionManagerForRead(id)
 	if err != nil {
@@ -197,9 +208,22 @@ func (s *Service) SnapshotSession(id, leafID string) (SessionSnapshot, error) {
 		}
 		pathIDs = discoveredSessionPathIDs(discovered)
 	}
+	activeEnvID, activeCWD, _ := manager.ActiveEnvironment()
+	activeEnvID = env.NormalizeID(activeEnvID)
+	if activeCWD == "" {
+		activeCWD = snapshot.Info.Cwd
+	}
+	if liveState != nil {
+		if liveState.ActiveEnvironmentID != "" {
+			activeEnvID = env.NormalizeID(liveState.ActiveEnvironmentID)
+		}
+		if liveState.ActiveCWD != "" {
+			activeCWD = liveState.ActiveCWD
+		}
+	}
 	return SessionSnapshot{
 		Revision: revision, Version: snapshot.Version, SessionID: id, FilePath: snapshot.Info.Path,
-		Info: discoveredSessionInfo(snapshot.Info, pathIDs), LeafID: snapshot.LeafID,
+		Info: discoveredSessionInfo(snapshot.Info, pathIDs), ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD, LeafID: snapshot.LeafID,
 		Tree: snapshot.Tree, Entries: snapshot.Entries, Context: snapshot.Context, LiveState: liveState,
 	}, nil
 }

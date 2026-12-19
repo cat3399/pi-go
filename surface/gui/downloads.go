@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 type pendingDownload struct {
@@ -18,35 +20,61 @@ type pendingDownload struct {
 
 // Downloads are host file operations, independent of preview rendering limits.
 func (b *GUIBridge) DownloadFile(path string) error {
+	return b.StartLocalDownloadInEnv(env.LocalID, path)
+}
+
+func (b *GUIBridge) StartLocalDownloadInEnv(envID, path string) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	resource, err := api.ResolveFile(b.context(), path, "")
-	if err != nil {
-		return err
-	}
-	if !resource.IsFile {
-		return errors.New("not a file")
-	}
-	source, err := os.Open(resource.Path)
+	source, resource, err := api.OpenFileInEnv(b.context(), envID, path)
 	if err != nil {
 		return err
 	}
 	defer source.Close()
+	if !resource.IsFile {
+		return errors.New("not a file")
+	}
 	id, err := b.BeginDownload(resource.Name)
 	if err != nil || id == "" {
 		return err
 	}
+	return b.finishReaderDownload(id, source)
+}
+
+func (b *GUIBridge) downloadEnvFileToDestination(envID, path, destination string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	source, resource, err := api.OpenFileInEnv(b.context(), envID, path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	if !resource.IsFile {
+		return errors.New("not a file")
+	}
+	id, err := b.beginDownload(destination)
+	if err != nil {
+		return err
+	}
+	return b.finishReaderDownload(id, source)
+}
+
+func (b *GUIBridge) finishReaderDownload(id string, source io.Reader) error {
 	defer b.DiscardDownload(id)
 	b.downloadMu.Lock()
+	var target *os.File
 	if download := b.downloads[id]; download != nil {
-		_, err = io.Copy(download.file, source)
-	} else {
-		err = errors.New("download is no longer active")
+		target = download.file
 	}
 	b.downloadMu.Unlock()
-	if err != nil {
+	if target == nil {
+		return errors.New("download is no longer active")
+	}
+	if _, err := io.Copy(target, source); err != nil {
 		return err
 	}
 	return b.CompleteDownload(id)

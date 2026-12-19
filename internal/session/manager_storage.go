@@ -92,12 +92,16 @@ func newManagerHeader(cwd string, options NewSessionOptions, runtime runtimeConf
 	if err := ValidateSessionID(id); err != nil {
 		return Header{}, err
 	}
-	wire := newHeaderWire{Type: "session", Version: 3, ID: id, Timestamp: formatISOTime(timestamp), WorkingDir: cwd, ParentSession: options.ParentSession}
+	envID, wireEnvID, err := normalizeHeaderEnvID(options.EnvironmentID)
+	if err != nil {
+		return Header{}, err
+	}
+	wire := newHeaderWire{Type: "session", Version: 3, ID: id, Timestamp: formatISOTime(timestamp), WorkingDir: cwd, EnvironmentID: wireEnvID, ParentSession: options.ParentSession}
 	raw, err := json.Marshal(wire)
 	if err != nil {
 		return Header{}, fmt.Errorf("%w: encode header: %w", ErrInvalidSession, err)
 	}
-	return Header{id: id, workingDir: cwd, parentSession: options.ParentSession, hasParentSession: options.ParentSession != "", timestamp: timestamp, raw: raw}, nil
+	return Header{id: id, workingDir: cwd, environmentID: envID, parentSession: options.ParentSession, hasParentSession: options.ParentSession != "", timestamp: timestamp, raw: raw}, nil
 }
 
 // createSessionSnapshot is the Store boundary used when SessionManager's

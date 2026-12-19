@@ -241,20 +241,32 @@ func (s *Service) OpenBashOutput(ctx context.Context, id, path string) (BashOutp
 	if cause := context.Cause(ctx); cause != nil {
 		return BashOutput{}, cause
 	}
-	root := s.production.BashArtifactDirectory
-	if root == "" {
-		root = os.TempDir()
-	}
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return BashOutput{}, ErrInvalidBashOutput
-	}
 	resolved, err := filepath.Abs(path)
 	if err != nil {
 		return BashOutput{}, ErrInvalidBashOutput
 	}
 	resolved = filepath.Clean(resolved)
-	if filepath.Dir(resolved) != filepath.Clean(root) || !bashOutputName.MatchString(filepath.Base(resolved)) {
+	if !bashOutputName.MatchString(filepath.Base(resolved)) {
+		return BashOutput{}, ErrInvalidBashOutput
+	}
+	allowedDir := false
+	candidates := make([]string, 0, 3)
+	if root := strings.TrimSpace(s.production.BashArtifactDirectory); root != "" {
+		candidates = append(candidates, root)
+	} else {
+		candidates = append(candidates, os.TempDir())
+	}
+	if strings.TrimSpace(s.paths.AgentDir) != "" {
+		candidates = append(candidates, filepath.Join(s.paths.AgentDir, "artifacts"))
+	}
+	resolvedDir := filepath.Dir(resolved)
+	for _, candidate := range candidates {
+		if absRoot, absErr := filepath.Abs(candidate); absErr == nil && resolvedDir == filepath.Clean(absRoot) {
+			allowedDir = true
+			break
+		}
+	}
+	if !allowedDir {
 		return BashOutput{}, ErrInvalidBashOutput
 	}
 	manager, _, closeManager, err := s.sessionManagerForRead(id)

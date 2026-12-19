@@ -1,4 +1,5 @@
 import type { ApplicationClient, DraftText } from "../contracts";
+import { isRemoteEnvironment, normalizeEnvironmentId } from "../environments.ts";
 import { DraftImageStore } from "./composer-draft-images.ts";
 
 export interface DraftImageRef {
@@ -444,6 +445,9 @@ export function composerDraftsFor(client: ApplicationClient, agentDir: string): 
   return store;
 }
 
-export function composerDraftKey(sessionId: string | null, cwd: string): string {
-  return sessionId ? `session:${sessionId}` : `new:${cwd}`;
+export function composerDraftKey(sessionId: string | null, cwd: string, environmentId?: string): string {
+  if (sessionId) return `session:${sessionId}`;
+  return isRemoteEnvironment(environmentId)
+    ? `new:env:${normalizeEnvironmentId(environmentId)}:${cwd}`
+    : `new:${cwd}`;
 }

@@ -83,14 +83,17 @@ func isDesktopInvocation(args []string, flags *flag.FlagSet) bool {
 	return strings.HasPrefix(name, "-") && flags.Lookup(strings.TrimLeft(name, "-")) != nil
 }
 
-func openDesktop(options launchOptions) error {
-	bridge := NewGUIBridge(coreapp.ProductionConfig{
-		AttachSession: cli.AttachSession,
+func desktopProductionConfig(options launchOptions) coreapp.ProductionConfig {
+	return coreapp.ProductionConfig{
 		WorkingDir:    options.cwd,
 		AgentDir:      options.agentDir,
 		DocsDir:       options.docsDir,
 		SourceBundles: guiSourceBundles(),
-	}, options.defaultRemote, product.Version)
+	}
+}
+
+func openDesktop(options launchOptions) error {
+	bridge := NewGUIBridge(desktopProductionConfig(options), options.defaultRemote, product.Version)
 
 	application := wails.New(wails.Options{
 		Name:        product.Name,

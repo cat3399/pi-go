@@ -12,9 +12,10 @@ import (
 // SessionLocation is the identity and working directory of a session. Reading
 // it never projects its messages, context, or tree.
 type SessionLocation struct {
-	Path string
-	ID   string
-	Cwd  string
+	Path          string
+	ID            string
+	Cwd           string
+	EnvironmentID string
 }
 
 func (m *SessionManager) Location() SessionLocation {
@@ -22,7 +23,7 @@ func (m *SessionManager) Location() SessionLocation {
 	defer m.mu.RUnlock()
 	m.store.mu.RLock()
 	defer m.store.mu.RUnlock()
-	return SessionLocation{Path: m.sessionFile, ID: m.store.header.id, Cwd: m.cwd}
+	return SessionLocation{Path: m.sessionFile, ID: m.store.header.id, Cwd: m.cwd, EnvironmentID: m.store.header.EnvironmentID()}
 }
 
 type catalogDirectory struct {
@@ -94,7 +95,7 @@ func discoverSessionLocation(path string) (SessionLocation, bool) {
 			if decodeErr != nil {
 				return SessionLocation{}, false
 			}
-			return SessionLocation{Path: path, ID: header.ID(), Cwd: header.WorkingDir()}, true
+			return SessionLocation{Path: path, ID: header.ID(), Cwd: header.WorkingDir(), EnvironmentID: header.EnvironmentID()}, true
 		}
 		if readErr != nil {
 			return SessionLocation{}, false

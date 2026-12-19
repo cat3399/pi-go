@@ -12,7 +12,14 @@ import { AuthGate } from "./AuthGate";
 import { Composer, type ComposerHandle } from "./Composer";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { DirectoryPicker } from "./DirectoryPicker";
+import { EnvironmentSwitcher } from "./EnvironmentSwitcher";
 import { FilePreviewPanel } from "./FilePreviewPanel";
+import {
+  LOCAL_ENVIRONMENT_ID,
+  isRemoteEnvironment,
+  normalizeEnvironmentId,
+  resolveNewSessionCreateCwd,
+} from "../environments";
 import { MessageList } from "./MessageList";
 import { SessionPointPicker } from "./SessionPointPicker";
 import { SessionStatsPanel } from "./SessionStatsPanel";
@@ -107,6 +114,40 @@ function activeTitle(
   return session?.name?.trim() || session?.firstMessage?.trim() || "会话";
 }
 
+function createLocalImageLoader(client: ApplicationClient, environmentId: string) {
+  const resolved = new Map<string, string>();
+  const inflight = new Map<string, Promise<string | null>>();
+  return {
+    peek(path: string): string | null {
+      return resolved.get(path) ?? null;
+    },
+    resolve(path: string): Promise<string | null> {
+      const hit = resolved.get(path);
+      if (hit) return Promise.resolve(hit);
+      const pending = inflight.get(path);
+      if (pending) return pending;
+      const promise = client.previewFile(path, environmentId)
+        .then((result) => {
+          if (result.kind === "image" && result.sourceUrl) {
+            if (resolved.size >= 128) {
+              const oldest = resolved.keys().next().value;
+              if (oldest !== undefined) resolved.delete(oldest);
+            }
+            resolved.set(path, result.sourceUrl);
+            return result.sourceUrl;
+          }
+          return null;
+        })
+        .catch(() => null)
+        .finally(() => {
+          inflight.delete(path);
+        });
+      inflight.set(path, promise);
+      return promise;
+    },
+  };
+}
+
 export function PiWorkbench(props: PiWorkbenchProps) {
   const hostKind = props.hostKind ?? "desktop";
   const mobile = hostKind === "mobile";
@@ -123,11 +164,25 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const [sidebarOpen, setSidebarOpen] = useState(() => !mobile && window.innerWidth >= 800);
   const [sidebarSection, setSidebarSection] = useState<"sessions" | "files">("sessions");
   const [sidePanel, setSidePanel] = useState<
-    { kind: "file"; path: string } | { kind: "terminal"; id: string | null } | null
+    { kind: "file"; path: string; environmentId?: string } | { kind: "terminal"; id: string | null } | null
   >(null);
   const previewPath = sidePanel?.kind === "file" ? sidePanel.path : "";
+  const previewExplicitEnvId = sidePanel?.kind === "file" ? sidePanel.environmentId : undefined;
   const [previewAnchorsAvailable, setPreviewAnchorsAvailable] = useState(false);
-  const openFile = useCallback((path: string) => setSidePanel(path ? { kind: "file", path } : null), []);
+  const openFileInEnvironment = useCallback(
+    (path: string, environmentId?: string) => setSidePanel(
+      path
+        ? { kind: "file", path, ...(environmentId !== undefined ? { environmentId: normalizeEnvironmentId(environmentId) } : {}) }
+        : null,
+    ),
+    [],
+  );
+  const openFile = useCallback((path: string) => openFileInEnvironment(path), [openFileInEnvironment]);
+  const openLocalFile = useCallback((path: string) => openFileInEnvironment(path, LOCAL_ENVIRONMENT_ID), [openFileInEnvironment]);
+  const openPreviewFile = useCallback(
+    (path: string) => openFileInEnvironment(path, previewExplicitEnvId),
+    [openFileInEnvironment, previewExplicitEnvId],
+  );
   const openTerminal = useCallback((id: string | null) => setSidePanel({ kind: "terminal", id }), []);
   const [fileRefreshKey, setFileRefreshKey] = useState(0);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -168,8 +223,11 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   useEffect(() => {
     if (navigation && controller.status === "ready" && !navigationApplying.current) navigation.write(controller.activeSessionId, client.endpoint);
   }, [client, navigation, navigationRevision, controller.activeSessionId, controller.status]);
+  const activeEnvId = controller.activeEnvironmentId;
+  const previewEnvId = previewExplicitEnvId ?? activeEnvId;
   const drafts = useMemo(() => composerDraftsFor(client, controller.snapshot?.agentDir ?? ""), [client, controller.snapshot?.agentDir]);
-  const draftKey = composerDraftKey(controller.activeSessionId, controller.workingDirectory || controller.snapshot?.defaultCwd || "");
+  const draftCwd = resolveNewSessionCreateCwd(controller.workingDirectory, activeEnvId, controller.snapshot?.defaultCwd);
+  const draftKey = composerDraftKey(controller.activeSessionId, draftCwd, activeEnvId);
   const draft = useMemo(() => drafts.open(draftKey), [drafts, draftKey]);
   useBackNavigation(mobile && sidebarOpen, () => setSidebarOpen(false), 10);
   const sidebar = useResizableSidebar();
@@ -226,17 +284,19 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const anchorGesturesEnabled = mobileGesturesEnabled && !sidebarOpen;
   const previewAnchorGesturesEnabled = mobileGesturesAvailable && Boolean(previewPath) && !sidebarOpen;
   const nativeEdgeGesturesEnabled = mobileGesturesEnabled || (previewAnchorGesturesEnabled && previewAnchorsAvailable);
-  const listFiles = useCallback((path: string) => client.listFiles(path), [client]);
-  const previewFile = useCallback((path: string) => client.previewFile(path), [client]);
-  const downloadFile = useCallback((path: string) => client.downloadFile(path), [client]);
-  const deleteFile = useCallback((path: string) => client.deleteFile(path), [client]);
+  const listFiles = useCallback((path: string) => client.listFiles(path, activeEnvId), [client, activeEnvId]);
+  const previewFile = useCallback((path: string) => client.previewFile(path, previewEnvId), [client, previewEnvId]);
+  const downloadFile = useCallback((path: string) => client.downloadFile(path, activeEnvId), [client, activeEnvId]);
+  const downloadPreviewFile = useCallback((path: string) => client.downloadFile(path, previewEnvId), [client, previewEnvId]);
+  const deleteFile = useCallback((path: string) => client.deleteFile(path, activeEnvId), [client, activeEnvId]);
   const inspectUploadTargets = useCallback(
-    (directory: string, fileNames: string[]) => client.inspectUploadTargets(directory, fileNames),
-    [client],
+    (directory: string, fileNames: string[]) => client.inspectUploadTargets(directory, fileNames, activeEnvId),
+    [client, activeEnvId],
   );
   const uploadFiles = useCallback(
-    (directory: string, files: File[], strategy: Parameters<ApplicationClient["uploadFiles"]>[2]) => client.uploadFiles(directory, files, strategy),
-    [client],
+    (directory: string, files: File[], strategy: Parameters<ApplicationClient["uploadFiles"]>[2]) =>
+      client.uploadFiles(directory, files, strategy, activeEnvId),
+    [client, activeEnvId],
   );
   const onFilesUploaded = useCallback(() => setFileRefreshKey((value) => value + 1), []);
   const isSessionReadOnly = useCallback((id: string) => controller.data.isSessionReadOnly(id), [controller.data]);
@@ -244,39 +304,14 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     () => (navigation ? (id: string) => navigation.href(id, client.endpoint) : undefined),
     [navigation, client.endpoint],
   );
-  const localImageLoader = useMemo(() => {
-    const resolved = new Map<string, string>();
-    const inflight = new Map<string, Promise<string | null>>();
-    return {
-      peek(path: string): string | null {
-        return resolved.get(path) ?? null;
-      },
-      resolve(path: string): Promise<string | null> {
-        const hit = resolved.get(path);
-        if (hit) return Promise.resolve(hit);
-        const pending = inflight.get(path);
-        if (pending) return pending;
-        const promise = client.previewFile(path)
-          .then((result) => {
-            if (result.kind === "image" && result.sourceUrl) {
-              if (resolved.size >= 128) {
-                const oldest = resolved.keys().next().value;
-                if (oldest !== undefined) resolved.delete(oldest);
-              }
-              resolved.set(path, result.sourceUrl);
-              return result.sourceUrl;
-            }
-            return null;
-          })
-          .catch(() => null)
-          .finally(() => {
-            inflight.delete(path);
-          });
-        inflight.set(path, promise);
-        return promise;
-      },
-    };
-  }, [client, fileRefreshKey]);
+  const localImageLoader = useMemo(
+    () => createLocalImageLoader(client, activeEnvId),
+    [client, activeEnvId, fileRefreshKey],
+  );
+  const previewImageLoader = useMemo(
+    () => (previewEnvId === activeEnvId ? localImageLoader : createLocalImageLoader(client, previewEnvId)),
+    [client, activeEnvId, previewEnvId, localImageLoader, fileRefreshKey],
+  );
   const gestures = useMobilePanelGestures({
     enabled: mobileGesturesEnabled,
     sidebarOpen,
@@ -293,7 +328,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
 
   useEffect(() => {
     setSidePanel(null);
-  }, [client, controller.workingDirectory]);
+  }, [client, activeEnvId, controller.workingDirectory]);
 
   useEffect(() => {
     setSidePanel((current) => current?.kind === "terminal" ? null : current);
@@ -307,6 +342,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const previewPathRef = useRef(previewPath);
   previewPathRef.current = previewPath;
+  const previewEnvIdRef = useRef(previewEnvId);
+  previewEnvIdRef.current = previewEnvId;
+  const activeEnvIdRef = useRef(activeEnvId);
+  activeEnvIdRef.current = activeEnvId;
   const onMentionFile = useCallback((value: string) => {
     composerRef.current?.insertText(value, { focus: false });
   }, []);
@@ -317,14 +356,17 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const onSidebarFileDeleted = useCallback((path: string) => {
     const normalizedDeleted = path.replace(/\\/g, "/").replace(/\/+$/, "");
     const normalizedPreview = previewPathRef.current.replace(/\\/g, "/").replace(/\/+$/, "");
-    if (normalizedPreview === normalizedDeleted || normalizedPreview.startsWith(`${normalizedDeleted}/`)) {
+    if (
+      previewEnvIdRef.current === activeEnvIdRef.current
+      && (normalizedPreview === normalizedDeleted || normalizedPreview.startsWith(`${normalizedDeleted}/`))
+    ) {
       setSidePanel(null);
     }
     composerRef.current?.removeWorkspaceFile(path);
     setFileRefreshKey((value) => value + 1);
   }, []);
-  const onSidebarNewSession = useCallback((cwd?: string) => {
-    navigationActions.current.beginNewSession(cwd);
+  const onSidebarNewSession = useCallback((cwd?: string, environmentId?: string) => {
+    navigationActions.current.beginNewSession(cwd, environmentId);
     closeMobileSidebar();
   }, [closeMobileSidebar]);
   const onSidebarSelectSession = useCallback((sessionId: string) => {
@@ -492,13 +534,22 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     [send, drafts, draftKey],
   );
 
+  const settingsCwd = isRemoteEnvironment(activeEnvId)
+    ? (controller.snapshot?.defaultCwd || "")
+    : (controller.workingDirectory || controller.snapshot?.defaultCwd || "");
+  const showEnvironmentSwitcher = !controller.backend
+    && (controller.environments.length > 1 || isRemoteEnvironment(activeEnvId));
+  const showTerminalAction = Boolean(controller.activeSessionId && !readOnly && !controller.backend);
+
   const settings = (
     <SettingsDrawer
       open={settingsOpen}
       client={client}
-      cwd={controller.workingDirectory || controller.snapshot?.defaultCwd || ""}
+      cwd={settingsCwd}
       kind={client.kind}
       endpoint={remoteEndpoint}
+      hubEndpoint={client.kind === "remote" ? client.endpoint : ""}
+      environments={controller.environments}
       nodes={remoteConnections.nodes}
       version={props.version}
       hostUpdater={props.hostUpdater}
@@ -513,6 +564,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       onRemoveRemote={removeRemote}
       onStreamingInputBehaviorChange={changeStreamingInputBehavior}
       onTranslationSettingsChange={setTranslationSettings}
+      onRefreshEnvironments={controller.refreshEnvironments}
     />
   );
 
@@ -596,6 +648,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         section={sidebarSection}
         projects={projects}
         sessions={sessions}
+        environments={controller.environments}
         backends={controller.backends}
         runningSessionIds={runningSessionIds}
         unreadSessionIds={controller.data.unreadSessionIds}
@@ -605,9 +658,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         hasMoreProjects={controller.hasMoreProjects}
         loadProjects={controller.loadProjects}
         activeSessionId={controller.activeSessionId}
+        activeEnvironmentId={activeEnvId}
         isSessionReadOnly={isSessionReadOnly}
         sessionHref={sessionHref}
-        activePreviewPath={previewPath}
+        activePreviewPath={previewEnvId === activeEnvId ? previewPath : ""}
         workingDirectory={controller.workingDirectory}
         fileRefreshKey={fileRefreshKey}
         listFiles={listFiles}
@@ -647,9 +701,24 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             <div className="pi-topbar-title" title={title}>{title}</div>
             {controller.sessionRefreshing && <LoaderCircle className="pi-loading-spinner" size={15} aria-label="正在刷新会话" />}
           </div>
-          {controller.activeSessionId && !readOnly && !controller.backend && (
+          {(showEnvironmentSwitcher || showTerminalAction) && (
             <div className="pi-topbar-actions">
-              <button className="pi-icon-button" type="button" aria-label="打开终端" title="终端" aria-pressed={sidePanel?.kind === "terminal"} onClick={() => openTerminal(null)}><SquareTerminal size={17} /></button>
+              {showEnvironmentSwitcher && (
+                <EnvironmentSwitcher
+                  environments={controller.environments}
+                  activeEnvironmentId={activeEnvId}
+                  sessionEnvironmentId={controller.sessionEnvironmentId}
+                  workingDirectory={controller.workingDirectory}
+                  hasActiveSession={controller.activeSessionId !== null}
+                  busy={controller.busy}
+                  readOnly={readOnly}
+                  browseDirectories={controller.browseDirectories}
+                  onSwitch={controller.switchEnvironment}
+                />
+              )}
+              {showTerminalAction && (
+                <button className="pi-icon-button" type="button" aria-label="打开终端" title="终端" aria-pressed={sidePanel?.kind === "terminal"} onClick={() => openTerminal(null)}><SquareTerminal size={17} /></button>
+              )}
             </div>
           )}
         </header>
@@ -714,6 +783,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               streamingInputBehavior={streamingInputBehavior}
               sessions={sessions}
               projects={projects}
+              environments={controller.environments}
+              environmentId={activeEnvId}
               workingDirectory={controller.workingDirectory}
               toolPreset={controller.toolPreset}
               slashCommands={controller.slashCommands}
@@ -736,13 +807,13 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       </main>
       {previewPath && (
         <FilePreviewPanel
-          key={`${previewPath}:${fileRefreshKey}`}
+          key={`${previewEnvId}:${previewPath}:${fileRefreshKey}`}
           path={previewPath}
           previewFile={previewFile}
-          downloadFile={downloadFile}
-          onPreviewFile={openFile}
-          peekLocalImage={localImageLoader.peek}
-          resolveLocalImage={localImageLoader.resolve}
+          downloadFile={downloadPreviewFile}
+          onPreviewFile={openPreviewFile}
+          peekLocalImage={previewImageLoader.peek}
+          resolveLocalImage={previewImageLoader.resolve}
           mobile={mobile}
           anchorsEnabled={!mobile || previewAnchorGesturesEnabled}
           onAnchorsAvailableChange={setPreviewAnchorsAvailable}
@@ -759,7 +830,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
           readOnly={Boolean(controller.runtimeState?.isPromptRunning || controller.runtimeState?.isStreaming || controller.runtimeState?.isCompacting || controller.runtimeState?.retryWaiting)}
           onSelect={openTerminal}
           onClose={() => setSidePanel(null)}
-          onPreviewFile={openFile}
+          onPreviewFile={openLocalFile}
         />
         </Suspense>
       )}
@@ -778,14 +849,16 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       />
       {projectPickerOpen && (
         <DirectoryPicker
-          initialPath={controller.workingDirectory || controller.snapshot?.defaultCwd || ""}
+          initialPath={draftCwd}
+          initialEnvironmentId={activeEnvId}
+          environments={controller.environments}
           title="添加项目"
           selectLabel="添加此文件夹"
           load={controller.browseDirectories}
           onCancel={() => setProjectPickerOpen(false)}
-          onSelect={async (path) => {
-            await controller.addProject(path);
-            controller.beginNewSession(path);
+          onSelect={async (path, envId) => {
+            await controller.addProject(path, envId);
+            controller.beginNewSession(path, envId);
             setProjectPickerOpen(false);
             closeMobileSidebar();
           }}

@@ -8,17 +8,38 @@ import (
 	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 func handleProjectTrust(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		cwd, err := normalizeUserCWD(request.URL.Query().Get("cwd"))
+		envID, err := resolveEnvID(queryEnvID(request))
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		status, err := api.ProjectTrust(request.Context(), cwd)
+		var (
+			status application.ProjectTrustStatus
+		)
+		if envID == env.LocalID {
+			cwd, normErr := normalizeUserCWD(request.URL.Query().Get("cwd"))
+			if normErr != nil {
+				writeAPIError(writer, http.StatusBadRequest, normErr)
+				return
+			}
+			status, err = api.ProjectTrust(request.Context(), cwd)
+		} else {
+			cwd := strings.TrimSpace(request.URL.Query().Get("cwd"))
+			if cwd == "" {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+				return
+			}
+			status, err = api.ProjectTrustInEnv(request.Context(), envID, cwd)
+		}
 		if err != nil {
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
 			writeAPIError(writer, http.StatusInternalServerError, err)
 			return
 		}
@@ -34,21 +55,43 @@ func handleTrustProject(api application.API) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			CWD string `json:"cwd"`
+			CWD           string `json:"cwd"`
+			EnvironmentID string `json:"environmentId"`
 		}
 		if json.Unmarshal(body, &input) != nil {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd must be a string"))
 			return
 		}
-		cwd, err := normalizeUserCWD(input.CWD)
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return
 		}
-		status, err := api.TrustProject(request.Context(), cwd)
+		var status application.ProjectTrustStatus
+		if envID == env.LocalID {
+			cwd, normErr := normalizeUserCWD(input.CWD)
+			if normErr != nil {
+				writeAPIError(writer, http.StatusBadRequest, normErr)
+				return
+			}
+			status, err = api.TrustProject(request.Context(), cwd)
+		} else {
+			cwd := strings.TrimSpace(input.CWD)
+			if cwd == "" {
+				writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+				return
+			}
+			status, err = api.TrustProjectInEnv(request.Context(), envID, cwd)
+		}
 		if err != nil {
 			if errors.Is(err, application.ErrProjectTrustNotRequired) || errors.Is(err, application.ErrProjectBusy) {
 				writeAPIError(writer, http.StatusConflict, err)
+			} else if writeEnvironmentErrorIfMatched(writer, err) {
+				return
 			} else {
 				writeAPIError(writer, http.StatusInternalServerError, err)
 			}

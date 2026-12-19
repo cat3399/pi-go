@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/env"
 )
 
 var (
@@ -67,7 +69,11 @@ type Template struct {
 type Skill struct {
 	Source
 	Name, Description, BaseDir string
-	DisableModelInvocation     bool
+	// EnvironmentID identifies where the skill resides. Empty or "core" means
+	// Core host disk; any non-local environment ID means the skill lives in
+	// that remote environment's filesystem.
+	EnvironmentID          string
+	DisableModelInvocation bool
 }
 type Diagnostic struct {
 	Kind, Resource, Name, WinnerPath, LoserPath string
@@ -105,7 +111,19 @@ type Tool struct {
 }
 type Config struct {
 	CWD, AgentDir string
-	Tools         []Tool
+	// Env is the optional execution environment driver. When nil or local,
+	// project assets are loaded from Core host disk. When non-local, project
+	// assets are loaded via Env.FileIO() while Core global assets still load
+	// from Core disk.
+	Env env.Driver
+	// EnvironmentID optionally overrides the environment identity recorded on
+	// discovered project resources and trust checks. Empty defaults to Env.ID()
+	// or env.LocalID.
+	EnvironmentID string
+	// HasControlTool enables control-tool prompt guidance in place of local
+	// bash "$PI_EXECUTABLE" and local doc path instructions.
+	HasControlTool bool
+	Tools          []Tool
 	// A nil SelectedTools uses pi's default read/bash/edit/write set. An
 	// explicitly empty slice advertises no tools in the system prompt.
 	SelectedTools []string
@@ -120,6 +138,27 @@ type Config struct {
 	ReadmePath, DocsPath                        string
 	HomeDir                                     string
 	MaxFileBytes, MaxPromptBytes                int64
+}
+
+func (c Config) isRemoteEnv() bool {
+	return c.Env != nil && c.Env.Kind() != env.DriverLocal
+}
+
+func (c Config) effectiveEnvironmentID() string {
+	if strings.TrimSpace(c.EnvironmentID) != "" {
+		return env.NormalizeID(c.EnvironmentID)
+	}
+	if c.Env != nil && strings.TrimSpace(c.Env.ID()) != "" {
+		return env.NormalizeID(c.Env.ID())
+	}
+	return env.LocalID
+}
+
+func (c Config) effectivePathStyle() env.PathStyle {
+	if c.Env != nil {
+		return c.Env.PathStyle()
+	}
+	return env.LocalPathStyle()
 }
 
 func cloneBuildSystemPromptOptions(options BuildSystemPromptOptions) BuildSystemPromptOptions {
@@ -175,20 +214,35 @@ func validateConfig(c Config) (Config, error) {
 	if c.AppendSystemPromptSources != nil {
 		c.AppendSystemPromptSources = append([]string{}, c.AppendSystemPromptSources...)
 	}
-	for _, item := range []struct{ label, value string }{{"cwd", c.CWD}, {"agent directory", c.AgentDir}} {
-		if item.value == "" || !utf8.ValidString(item.value) || strings.IndexByte(item.value, 0) >= 0 {
-			return Config{}, fmt.Errorf("%w: %s is invalid", ErrInvalidConfig, item.label)
+	if c.EnvironmentID != "" {
+		if !utf8.ValidString(c.EnvironmentID) || strings.IndexByte(c.EnvironmentID, 0) >= 0 {
+			return Config{}, fmt.Errorf("%w: environment id is invalid", ErrInvalidConfig)
 		}
-		absolute, err := filepath.Abs(item.value)
-		if err != nil {
-			return Config{}, fmt.Errorf("%w: resolve %s: %w", ErrInvalidConfig, item.label, err)
+		if err := env.ValidateID(strings.TrimSpace(c.EnvironmentID)); err != nil {
+			return Config{}, fmt.Errorf("%w: environment id: %v", ErrInvalidConfig, err)
 		}
-		if item.label == "cwd" {
-			c.CWD = filepath.Clean(absolute)
-		} else {
-			c.AgentDir = filepath.Clean(absolute)
-		}
+		c.EnvironmentID = env.NormalizeID(c.EnvironmentID)
 	}
+	if c.CWD == "" || !utf8.ValidString(c.CWD) || strings.IndexByte(c.CWD, 0) >= 0 {
+		return Config{}, fmt.Errorf("%w: cwd is invalid", ErrInvalidConfig)
+	}
+	if c.isRemoteEnv() {
+		c.CWD = env.CleanPath(c.Env.PathStyle(), c.CWD)
+	} else {
+		absolute, err := filepath.Abs(c.CWD)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: resolve cwd: %w", ErrInvalidConfig, err)
+		}
+		c.CWD = filepath.Clean(absolute)
+	}
+	if c.AgentDir == "" || !utf8.ValidString(c.AgentDir) || strings.IndexByte(c.AgentDir, 0) >= 0 {
+		return Config{}, fmt.Errorf("%w: agent directory is invalid", ErrInvalidConfig)
+	}
+	absoluteAgentDir, err := filepath.Abs(c.AgentDir)
+	if err != nil {
+		return Config{}, fmt.Errorf("%w: resolve agent directory: %w", ErrInvalidConfig, err)
+	}
+	c.AgentDir = filepath.Clean(absoluteAgentDir)
 	for _, item := range []struct{ label, value string }{
 		{"home directory", c.HomeDir}, {"readme path", c.ReadmePath}, {"docs path", c.DocsPath},
 	} {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/application"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/provider"
 )
@@ -38,6 +39,8 @@ type request struct {
 	ToolNames           *[]string      `json:"toolNames"`
 	Command             *string        `json:"command"`
 	ExcludeFromContext  bool           `json:"excludeFromContext"`
+	EnvironmentID       *string        `json:"environmentId"`
+	CWD                 *string        `json:"cwd"`
 }
 
 type imageRequest struct {
@@ -270,6 +273,23 @@ func decodeCommand(line []byte, promptSource agent.InputSource) (decodedCommand,
 		decoded.command = application.AbortBashCommand{}
 	case string(application.CommandGetCommands):
 		decoded.command = application.GetCommandsCommand{}
+	case string(application.CommandSwitchEnvironment):
+		envID, err := requiredString(input.EnvironmentID, "environmentId")
+		if err != nil {
+			return decoded, err
+		}
+		envID = strings.TrimSpace(envID)
+		if err := env.ValidateID(envID); err != nil {
+			return decoded, err
+		}
+		cwd := ""
+		if input.CWD != nil {
+			cwd = strings.TrimSpace(*input.CWD)
+		}
+		decoded.command = application.SwitchEnvironmentCommand{
+			EnvironmentID: envID,
+			CWD:           cwd,
+		}
 	default:
 		return decoded, fmt.Errorf("Unsupported command: %s", input.Type)
 	}

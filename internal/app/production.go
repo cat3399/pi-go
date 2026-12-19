@@ -17,6 +17,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/auth"
+	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/installation"
 	modelcatalog "github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/product"
@@ -43,6 +44,13 @@ type ProductionConfig struct {
 	DocsDir       string
 	Environment   []string
 	SourceBundles []installation.SourceBundle
+	// EnvManager is an optional shared execution-environment manager (for
+	// example owned by application.Service). When nil, each opened session
+	// constructs a runtime-owned manager for AgentDir and closes it on shutdown.
+	EnvManager *env.Manager
+	// EnvironmentID selects the primary execution environment for newly created
+	// sessions. Empty defaults to env.LocalID ("local").
+	EnvironmentID string
 	// AttachSession mounts optional host adapters after core construction.
 	// Adapters register their cleanup with the session they borrow.
 	AttachSession func(current *agent.AgentSession, agentDir, docsDir string) error
@@ -98,13 +106,31 @@ type ProductionPaths struct {
 // in-process surfaces such as WebUI. This prevents each surface from inventing
 // its own directory or relative-path behavior.
 func ResolveProductionPaths(config ProductionConfig) (ProductionPaths, error) {
-	workingDir, err := resolveWorkingDirectory(config.WorkingDir)
-	if err != nil {
-		return ProductionPaths{}, fmt.Errorf("%w: %w", ErrInvalidProductionConfig, err)
+	rawEnvID := strings.TrimSpace(config.EnvironmentID)
+	if rawEnvID != "" {
+		if err := env.ValidateID(rawEnvID); err != nil {
+			return ProductionPaths{}, fmt.Errorf("%w: environment ID: %w", ErrInvalidProductionConfig, err)
+		}
 	}
+	envID := env.NormalizeID(rawEnvID)
 	environment := config.Environment
 	if environment == nil {
 		environment = os.Environ()
+	}
+	if envID != env.LocalID {
+		hostBaseDir, err := os.Getwd()
+		if err != nil {
+			hostBaseDir = "."
+		}
+		agentDir, err := product.ResolveAgentDirectory(config.AgentDir, hostBaseDir, environment)
+		if err != nil {
+			return ProductionPaths{}, fmt.Errorf("%w: agent directory: %w", ErrInvalidProductionConfig, err)
+		}
+		return ProductionPaths{WorkingDir: strings.TrimSpace(config.WorkingDir), AgentDir: agentDir}, nil
+	}
+	workingDir, err := resolveWorkingDirectory(config.WorkingDir)
+	if err != nil {
+		return ProductionPaths{}, fmt.Errorf("%w: %w", ErrInvalidProductionConfig, err)
 	}
 	agentDir, err := product.ResolveAgentDirectory(config.AgentDir, workingDir, environment)
 	if err != nil {
@@ -171,17 +197,83 @@ func assembleProductionRuntime(
 	if err := validateProductionSessionID(sessionID); err != nil {
 		return runtimeDependencies{}, err
 	}
-	defaultPath := productionSessionPathFactory(agentDir, createdAt, sessionID)
+	envID := env.NormalizeID(config.EnvironmentID)
+	hostWorkingDir := workingDir
+	pathStyle := env.LocalPathStyle()
+	if envID != env.LocalID {
+		if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
+			hostWorkingDir = wd
+		} else {
+			hostWorkingDir = "."
+		}
+		pathStyle = ""
+		probeMgr := config.EnvManager
+		if probeMgr == nil {
+			if tmpMgr, mgrErr := env.NewManager(env.ManagerOptions{
+				AgentDir:    agentDir,
+				LocalCWD:    hostWorkingDir,
+				IdleTimeout: -1,
+			}); mgrErr == nil {
+				defer tmpMgr.Close()
+				probeMgr = tmpMgr
+			}
+		}
+		needsNewSessionHeader := parsed.sessionPath == ""
+		if !needsNewSessionHeader {
+			if _, statErr := os.Stat(parsed.sessionPath); errors.Is(statErr, os.ErrNotExist) {
+				needsNewSessionHeader = true
+			}
+		}
+		if probeMgr != nil {
+			if info, ok := probeMgr.GetInfo(envID); ok {
+				if info.Status == env.StatusOnline {
+					pathStyle = info.PathStyle
+				}
+				if workingDir == "" {
+					workingDir = info.DefaultCWD
+				}
+				if workingDir == "" {
+					workingDir = info.HomeDir
+				}
+			}
+			if (workingDir == "" || pathStyle == "") && needsNewSessionHeader {
+				if drv, acqErr := probeMgr.Acquire(ctx, envID); acqErr == nil {
+					pathStyle = drv.PathStyle()
+					if workingDir == "" {
+						if resolved, resErr := env.ResolveEnvPath(ctx, drv, "", ""); resErr == nil {
+							workingDir = resolved
+						}
+					}
+				}
+			}
+			if pathStyle == "" {
+				if info, ok := probeMgr.GetInfo(envID); ok && info.PathStyle != "" {
+					pathStyle = info.PathStyle
+				}
+			}
+		} else if workingDir == "" {
+			if cfgs, cfgErr := env.LoadConfigs(agentDir); cfgErr == nil {
+				for _, cfg := range cfgs {
+					if cfg.ID == envID && cfg.DefaultCWD != "" {
+						workingDir = cfg.DefaultCWD
+						break
+					}
+				}
+			}
+		}
+	}
+	defaultPath := productionSessionPathFactoryForEnv(agentDir, envID, pathStyle, createdAt, sessionID)
 	documentation, err := productionDocumentation(ctx, config, paths)
 	if err != nil {
 		return runtimeDependencies{}, err
 	}
 	plan := productionRuntimePlan{
 		config: config, parsed: parsed, agentDir: agentDir, docsDir: documentation.DocsPath, readmePath: documentation.ReadmePath,
-		environment: environment, ambientEnvironment: ambientEnvironment,
+		hostWorkingDir: hostWorkingDir, environment: environment, ambientEnvironment: ambientEnvironment,
 	}
 	return runtimeDependencies{
-		workingDir: workingDir, agentDir: agentDir, defaultSessionPath: defaultPath,
+		workingDir: workingDir, hostWorkingDir: hostWorkingDir, environmentID: envID, pathStyle: pathStyle,
+		envManager: config.EnvManager, agentDir: agentDir, defaultSessionPath: defaultPath,
 		sessionID: sessionID, sessionNow: sessionClock, sessionCreateTime: createdAt,
 		newSessionEntryID: config.NewSessionEntryID, factory: plan.create,
 	}, nil
@@ -193,46 +285,147 @@ type productionRuntimePlan struct {
 	agentDir           string
 	docsDir            string
 	readmePath         string
+	hostWorkingDir     string
 	environment        []string
 	ambientEnvironment map[string]string
 }
 
+func (p productionRuntimePlan) effectiveArtifactDir() string {
+	if strings.TrimSpace(p.config.BashArtifactDirectory) != "" {
+		return p.config.BashArtifactDirectory
+	}
+	if strings.TrimSpace(p.agentDir) == "" {
+		return ""
+	}
+	return filepath.Join(p.agentDir, "artifacts")
+}
+
 func (p productionRuntimePlan) toolRuntimeOptions(cwd string, settings modelcatalog.Settings) (productionToolRuntimeOptions, error) {
+	return p.toolRuntimeOptionsForEnv(nil, cwd, settings)
+}
+
+func (p productionRuntimePlan) toolRuntimeOptionsForEnv(
+	driver env.Driver,
+	cwd string,
+	settings modelcatalog.Settings,
+) (productionToolRuntimeOptions, error) {
+	autoResizeImages := settings.Images.AutoResizeOrDefault()
+	artifactDir := p.effectiveArtifactDir()
+	if driver != nil && driver.Kind() != env.DriverLocal {
+		// CRITICAL SECURITY INVARIANT: Never pass Core's p.environment or
+		// os.Environ() into non-local BashOptions. Only driver.Config.Env,
+		// ShellPath, and CommandPrefix are used.
+		cfg := driver.SnapshotInfo().Config
+		return productionToolRuntimeOptions{
+			Bash: tool.BashOptions{
+				WorkingDir:        cwd,
+				Env:               driver,
+				Environment:       nil,
+				ShellPath:         cfg.ShellPath,
+				CommandPrefix:     cfg.CommandPrefix,
+				ArtifactDirectory: artifactDir,
+				MaxOutputLines:    p.config.BashMaxOutputLines,
+				MaxOutputBytes:    p.config.BashMaxOutputBytes,
+			},
+			Filesystem: tool.FilesystemOptions{
+				WorkingDir:       cwd,
+				Env:              driver,
+				AutoResizeImages: &autoResizeImages,
+			},
+		}, nil
+	}
 	shellPath := p.config.BashShellPath
 	if shellPath == "" {
 		shellPath = settings.ShellPath
+	}
+	if shellPath == "" && driver != nil {
+		shellPath = driver.SnapshotInfo().Config.ShellPath
 	}
 	resolvedShellPath, err := resolveProductionShellPath(shellPath)
 	if err != nil {
 		return productionToolRuntimeOptions{}, err
 	}
-	autoResizeImages := settings.Images.AutoResizeOrDefault()
+	commandPrefix := settings.ShellCommandPrefix
+	if commandPrefix == "" && driver != nil {
+		commandPrefix = driver.SnapshotInfo().Config.CommandPrefix
+	}
+	localEnv := append([]string(nil), p.environment...)
+	if driver != nil && len(driver.SnapshotInfo().Config.Env) > 0 {
+		localEnv = overlayLocalEnv(localEnv, driver.SnapshotInfo().Config.Env)
+	}
 	return productionToolRuntimeOptions{
 		Bash: tool.BashOptions{
-			WorkingDir: cwd, Environment: append([]string(nil), p.environment...), Runner: p.config.BashRunner,
-			ShellPath: resolvedShellPath, CommandPrefix: settings.ShellCommandPrefix,
-			ArtifactDirectory: p.config.BashArtifactDirectory,
-			MaxOutputLines:    p.config.BashMaxOutputLines, MaxOutputBytes: p.config.BashMaxOutputBytes,
+			WorkingDir:        cwd,
+			Env:               driver,
+			Environment:       localEnv,
+			Runner:            p.config.BashRunner,
+			ShellPath:         resolvedShellPath,
+			CommandPrefix:     commandPrefix,
+			ArtifactDirectory: artifactDir,
+			MaxOutputLines:    p.config.BashMaxOutputLines,
+			MaxOutputBytes:    p.config.BashMaxOutputBytes,
 		},
-		Filesystem: tool.FilesystemOptions{WorkingDir: cwd, AutoResizeImages: &autoResizeImages},
+		Filesystem: tool.FilesystemOptions{
+			WorkingDir:       cwd,
+			Env:              driver,
+			AutoResizeImages: &autoResizeImages,
+		},
 	}, nil
 }
 
-func (p productionRuntimePlan) buildToolRuntime(
+func (p productionRuntimePlan) terminalDefaultsForEnv(
+	driver env.Driver,
+	envID string,
+	cwd string,
+	settings modelcatalog.Settings,
+) (terminal.Defaults, error) {
+	if driver != nil && driver.Kind() != env.DriverLocal {
+		// CRITICAL SECURITY INVARIANT: Never forward Core host environment to
+		// non-local terminals. Only driver.Config.Env and ShellPath are passed.
+		cfg := driver.SnapshotInfo().Config
+		return terminal.Defaults{
+			CWD:           cwd,
+			Shell:         cfg.ShellPath,
+			Environment:   envMapToSlice(cfg.Env),
+			Env:           driver,
+			EnvironmentID: env.NormalizeID(envID),
+		}, nil
+	}
+	opts, err := p.toolRuntimeOptionsForEnv(driver, cwd, settings)
+	if err != nil {
+		return terminal.Defaults{}, err
+	}
+	return terminal.Defaults{
+		CWD:           cwd,
+		Shell:         opts.Bash.ShellPath,
+		Environment:   opts.Bash.Environment,
+		Env:           driver,
+		EnvironmentID: env.LocalID,
+	}, nil
+}
+
+func (p productionRuntimePlan) buildToolRuntimeForEnv(
+	driver env.Driver,
 	cwd string,
 	settings modelcatalog.Settings,
 	terminals *terminal.Service,
+	controlTool *controlToolBundle,
 ) (agent.ToolExecutor, []provider.ToolDefinition, []resource.Tool, agent.StandaloneBashExecutor, error) {
-	options, err := p.toolRuntimeOptions(cwd, settings)
+	options, err := p.toolRuntimeOptionsForEnv(driver, cwd, settings)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	options.Terminals = terminals
+	options.ControlTool = controlTool
 	return buildProductionToolRuntime(options)
 }
 
-func (p productionRuntimePlan) buildStandaloneBash(cwd string, settings modelcatalog.Settings) (agent.StandaloneBashExecutor, error) {
-	options, err := p.toolRuntimeOptions(cwd, settings)
+func (p productionRuntimePlan) buildStandaloneBashForEnv(
+	driver env.Driver,
+	cwd string,
+	settings modelcatalog.Settings,
+) (agent.StandaloneBashExecutor, error) {
+	options, err := p.toolRuntimeOptionsForEnv(driver, cwd, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -261,21 +454,114 @@ func resolveProductionShellPath(path string) (string, error) {
 }
 
 func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.CreateOptions) (agentruntime.CreateResult, error) {
-	cwd := options.SessionManager.Cwd()
-	if err := installation.InitializeProject(ctx, cwd); err != nil {
-		return agentruntime.CreateResult{}, fmt.Errorf("initialize project directory: %w", err)
+	envManager := p.config.EnvManager
+	ownsEnvManager := false
+	envManagerAttached := false
+	if envManager == nil {
+		localCWD := p.hostWorkingDir
+		if options.SessionManager.EnvironmentID() == env.LocalID && options.SessionManager.Cwd() != "" {
+			localCWD = options.SessionManager.Cwd()
+		}
+		var mgrErr error
+		envManager, mgrErr = env.NewManager(env.ManagerOptions{
+			AgentDir: p.agentDir,
+			LocalCWD: localCWD,
+		})
+		if mgrErr != nil {
+			return agentruntime.CreateResult{}, fmt.Errorf("initialize environment manager: %w", mgrErr)
+		}
+		ownsEnvManager = true
+		defer func() {
+			if ownsEnvManager && !envManagerAttached {
+				_ = envManager.Close()
+			}
+		}()
 	}
-	bootstrapToolOptions, err := p.toolRuntimeOptions(cwd, modelcatalog.Settings{})
+
+	primaryEnvID := env.NormalizeID(options.SessionManager.EnvironmentID())
+	primaryCWD := options.SessionManager.Cwd()
+
+	activeEnvID, activeCWD, _ := options.SessionManager.ActiveEnvironment()
+	activeEnvID = env.NormalizeID(activeEnvID)
+	if activeCWD == "" {
+		activeCWD = primaryCWD
+	}
+	activeDriver, err := envManager.Acquire(ctx, activeEnvID)
+	if err != nil {
+		return agentruntime.CreateResult{}, fmt.Errorf("acquire environment %q: %w", activeEnvID, err)
+	}
+	if activeCWD == "" {
+		activeCWD, err = env.ResolveEnvPath(ctx, activeDriver, "", "")
+		if err != nil {
+			return agentruntime.CreateResult{}, fmt.Errorf("resolve working directory for environment %q: %w", activeEnvID, err)
+		}
+	}
+	if activeEnvID == env.LocalID {
+		if err := installation.InitializeProject(ctx, activeCWD); err != nil {
+			return agentruntime.CreateResult{}, fmt.Errorf("initialize project directory: %w", err)
+		}
+	} else if fio := activeDriver.FileIO(); fio != nil {
+		info, statErr := fio.Stat(ctx, activeCWD)
+		if statErr != nil || !info.IsDir {
+			sessionFile, _ := options.SessionManager.SessionFile()
+			return agentruntime.CreateResult{}, &agentruntime.MissingSessionCwdError{Issue: agentruntime.SessionCwdIssue{
+				SessionFile:   sessionFile,
+				SessionCWD:    activeCWD,
+				FallbackCWD:   p.hostWorkingDir,
+				EnvironmentID: activeEnvID,
+			}}
+		}
+	}
+
+	// Anchor static session resources, project settings, and Services.CWD/EnvironmentID
+	// strictly to the PRIMARY session workspace (SessionManager.EnvironmentID/Cwd),
+	// even when reopening a session whose active branch switched elsewhere.
+	primaryDriver := activeDriver
+	if primaryEnvID != activeEnvID {
+		primaryDriver, err = envManager.Acquire(ctx, primaryEnvID)
+		if err != nil {
+			return agentruntime.CreateResult{}, fmt.Errorf("acquire primary environment %q: %w", primaryEnvID, err)
+		}
+	}
+	if primaryCWD == "" {
+		if primaryEnvID == activeEnvID {
+			primaryCWD = activeCWD
+		} else {
+			primaryCWD, err = env.ResolveEnvPath(ctx, primaryDriver, "", "")
+			if err != nil {
+				return agentruntime.CreateResult{}, fmt.Errorf("resolve primary working directory for environment %q: %w", primaryEnvID, err)
+			}
+		}
+	}
+	if primaryEnvID == env.LocalID && primaryCWD != activeCWD {
+		if err := installation.InitializeProject(ctx, primaryCWD); err != nil {
+			return agentruntime.CreateResult{}, fmt.Errorf("initialize primary project directory: %w", err)
+		}
+	}
+
+	activeEnv := newActiveEnvState(activeDriver, activeEnvID, activeCWD)
+	controlSession := newProductionControlSession(options.SessionManager)
+	coreAssets := productionCoreAssets{
+		agentDir:    p.agentDir,
+		docsDir:     p.docsDir,
+		readmePath:  p.readmePath,
+		artifactDir: p.effectiveArtifactDir(),
+	}
+	controlBundle := newProductionControlTool(envManager, controlSession, coreAssets, p.agentDir)
+
+	bootstrapToolOptions, err := p.toolRuntimeOptionsForEnv(activeDriver, activeCWD, modelcatalog.Settings{})
 	if err != nil {
 		return agentruntime.CreateResult{}, err
 	}
+	bootstrapToolOptions.ControlTool = controlBundle
 	_, _, resourceTools, _, err := buildProductionToolRuntime(bootstrapToolOptions)
 	if err != nil {
 		return agentruntime.CreateResult{}, fmt.Errorf("%w: initialize session tool metadata: %w", ErrInvalidProductionConfig, err)
 	}
 	activeToolNames := defaultActiveToolNames()
 	bootstrapResources, err := resource.New(resource.Config{
-		CWD: cwd, AgentDir: p.agentDir,
+		CWD: primaryCWD, AgentDir: p.agentDir,
+		Env: primaryDriver, EnvironmentID: primaryEnvID, HasControlTool: true,
 		ReadmePath: p.readmePath, DocsPath: p.docsDir,
 		Tools: resourceTools, SelectedTools: activeToolNames,
 	})
@@ -298,7 +584,8 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 		return agentruntime.CreateResult{}, err
 	}
 	catalog, err := modelcatalog.NewRuntime(modelcatalog.Options{
-		AgentDir: p.agentDir, WorkingDir: cwd, ProjectTrusted: resourceSnapshot.Trusted,
+		AgentDir: p.agentDir, WorkingDir: primaryCWD, ProjectTrusted: resourceSnapshot.Trusted,
+		Env:      primaryDriver,
 		Adapters: adapters, AuthResolver: authResolver,
 	})
 	if err != nil {
@@ -308,16 +595,23 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 		return agentruntime.CreateResult{}, fmt.Errorf("%w: %w", ErrInvalidProductionConfig, err)
 	}
 	snapshot := catalog.Snapshot()
-	terminals := terminal.New(terminal.Options{Resolve: func() (terminal.Defaults, error) {
-		options, err := p.toolRuntimeOptions(cwd, catalog.Snapshot().Settings)
-		return terminal.Defaults{CWD: cwd, Shell: options.Bash.ShellPath, Environment: options.Bash.Environment}, err
-	}})
-	executor, definitions, resourceTools, standaloneBash, err := p.buildToolRuntime(cwd, snapshot.Settings, terminals)
+	terminals := terminal.New(terminal.Options{
+		ArtifactDir: p.effectiveArtifactDir(),
+		Resolve: func() (terminal.Defaults, error) {
+			curDriver, curEnvID, curCWD, offlineErr := activeEnv.get()
+			if offlineErr != nil {
+				return terminal.Defaults{}, fmt.Errorf("%w: environment %q is unavailable (%v)", env.ErrOffline, curEnvID, offlineErr)
+			}
+			return p.terminalDefaultsForEnv(curDriver, curEnvID, curCWD, catalog.Snapshot().Settings)
+		},
+	})
+	executor, definitions, resourceTools, standaloneBash, err := p.buildToolRuntimeForEnv(activeDriver, activeCWD, snapshot.Settings, terminals, controlBundle)
 	if err != nil {
 		return agentruntime.CreateResult{}, fmt.Errorf("%w: initialize session tool runtime: %w", ErrInvalidProductionConfig, err)
 	}
 	resources, err := resource.New(resource.Config{
-		CWD: cwd, AgentDir: p.agentDir,
+		CWD: primaryCWD, AgentDir: p.agentDir,
+		Env: primaryDriver, EnvironmentID: primaryEnvID, HasControlTool: true,
 		ReadmePath: p.readmePath, DocsPath: p.docsDir,
 		Tools: resourceTools, SelectedTools: activeToolNames,
 		SkillPaths:  append([]string(nil), snapshot.Settings.Skills...),
@@ -404,17 +698,91 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 	for _, diagnostic := range scope.Diagnostics {
 		diagnostics = append(diagnostics, agentruntime.Diagnostic{Kind: agentruntime.DiagnosticWarning, Message: diagnostic.Message})
 	}
+	resolveAndValidateEnvTarget := func(targetCtx context.Context, targetEnvID, targetCWD string) (env.Driver, string, string, error) {
+		normalizedID := env.NormalizeID(targetEnvID)
+		targetDriver, acquireErr := envManager.Acquire(targetCtx, normalizedID)
+		if acquireErr != nil {
+			return nil, "", "", acquireErr
+		}
+		baseDir := ""
+		_, curEnvID, curCWD, _ := activeEnv.get()
+		if normalizedID == curEnvID {
+			baseDir = curCWD
+		}
+		resolvedCWD, resolveErr := env.ResolveEnvPath(targetCtx, targetDriver, baseDir, strings.TrimSpace(targetCWD))
+		if resolveErr != nil {
+			return nil, "", "", resolveErr
+		}
+		fio := targetDriver.FileIO()
+		if fio == nil {
+			return nil, "", "", fmt.Errorf("%w: environment %q does not support filesystem inspection", env.ErrUnsupported, normalizedID)
+		}
+		info, statErr := fio.Stat(targetCtx, resolvedCWD)
+		if statErr != nil {
+			return nil, "", "", fmt.Errorf("working directory %q on environment %q: %w", resolvedCWD, normalizedID, statErr)
+		}
+		if !info.IsDir {
+			return nil, "", "", fmt.Errorf("working directory %q on environment %q is not a directory", resolvedCWD, normalizedID)
+		}
+		if normalizedID == env.LocalID {
+			if absLocal, absErr := filepath.Abs(resolvedCWD); absErr == nil {
+				resolvedCWD = filepath.Clean(absLocal)
+			}
+		}
+		return targetDriver, normalizedID, resolvedCWD, nil
+	}
+	envPreflight := func(preflightCtx context.Context, targetEnvID, targetCWD string) error {
+		_, _, _, err := resolveAndValidateEnvTarget(preflightCtx, targetEnvID, targetCWD)
+		return err
+	}
+	envSwitcher := func(switchCtx context.Context, targetEnvID, targetCWD string) (agent.EnvironmentSwitchTarget, error) {
+		targetDriver, normalizedID, resolvedCWD, valErr := resolveAndValidateEnvTarget(switchCtx, targetEnvID, targetCWD)
+		if valErr != nil {
+			return agent.EnvironmentSwitchTarget{}, valErr
+		}
+		nextExecutor, _, _, nextStandalone, buildErr := p.buildToolRuntimeForEnv(targetDriver, resolvedCWD, catalog.Snapshot().Settings, terminals, controlBundle)
+		if buildErr != nil {
+			return agent.EnvironmentSwitchTarget{}, buildErr
+		}
+		if cause := context.Cause(switchCtx); cause != nil {
+			return agent.EnvironmentSwitchTarget{}, cause
+		}
+		return agent.EnvironmentSwitchTarget{
+			EnvironmentID:  normalizedID,
+			CWD:            resolvedCWD,
+			PathStyle:      targetDriver.PathStyle(),
+			Executor:       nextExecutor,
+			StandaloneBash: nextStandalone,
+			OnCommit: func() {
+				activeEnv.set(targetDriver, normalizedID, resolvedCWD)
+			},
+		}, nil
+	}
+	knownToolNames := make(map[string]struct{}, len(definitions))
+	for _, def := range definitions {
+		knownToolNames[def.Name()] = struct{}{}
+	}
 	services := &agentruntime.Services{
-		CWD: cwd, AgentDir: p.agentDir, ModelRuntime: catalog, ResourceService: resources,
+		CWD: primaryCWD, EnvironmentID: primaryEnvID, AgentDir: p.agentDir,
+		Envs: envManager, ModelRuntime: catalog, ResourceService: resources,
 		ResolveResourcePaths: func() ([]string, []string) {
 			settings := catalog.Snapshot().Settings
 			return append([]string(nil), settings.Skills...), append([]string(nil), settings.Prompts...)
 		},
 		AuthRuntime: authResolver.runtime, Provider: catalog, Tool: executor,
 		Tools: append([]provider.ToolDefinition(nil), definitions...), StandaloneBash: standaloneBash,
-		Terminals: terminals,
+		Terminals: terminals, EnvironmentSwitcher: envSwitcher,
 		ReloadTools: func(_ context.Context) (agent.ToolRuntime, error) {
-			reloadedExecutor, reloadedDefinitions, reloadedResources, reloadedStandalone, reloadErr := p.buildToolRuntime(cwd, catalog.Snapshot().Settings, terminals)
+			curDriver, curEnvID, curCWD, offlineErr := activeEnv.get()
+			if offlineErr != nil {
+				return agent.ToolRuntime{
+					Executor:       agent.NewOfflineEnvironmentToolExecutor(curEnvID, curCWD, offlineErr, controlBundle.executor, knownToolNames),
+					Tools:          append([]provider.ToolDefinition(nil), definitions...),
+					Metadata:       productionToolMetadata(resourceTools),
+					StandaloneBash: agent.NewOfflineStandaloneBashExecutor(curEnvID, offlineErr),
+				}, nil
+			}
+			reloadedExecutor, reloadedDefinitions, reloadedResources, reloadedStandalone, reloadErr := p.buildToolRuntimeForEnv(curDriver, curCWD, catalog.Snapshot().Settings, terminals, controlBundle)
 			if reloadErr != nil {
 				return agent.ToolRuntime{}, reloadErr
 			}
@@ -460,12 +828,37 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 			SystemPrompt: resourceSnapshot.SystemPrompt, Tool: executor, Tools: activeDefinitions,
 			AllTools: definitions, ActiveToolNames: activeToolNames,
 			ToolMetadata: productionToolMetadata(resourceTools), Stream: stream,
-			ResolveBashCommandPrefix: func() string { return catalog.Snapshot().Settings.ShellCommandPrefix },
+			EnvironmentSwitcher:  envSwitcher,
+			EnvironmentPreflight: envPreflight,
+			OnEnvironmentOffline: func(offlineEnvID, offlineCWD string, cause error) {
+				activeEnv.setOffline(offlineEnvID, offlineCWD, cause)
+			},
+			ResolveBashCommandPrefix: func() string {
+				curDriver, _, _, offlineErr := activeEnv.get()
+				if offlineErr != nil {
+					return ""
+				}
+				if curDriver != nil && curDriver.Kind() != env.DriverLocal {
+					return curDriver.SnapshotInfo().Config.CommandPrefix
+				}
+				prefix := catalog.Snapshot().Settings.ShellCommandPrefix
+				if prefix == "" && curDriver != nil {
+					prefix = curDriver.SnapshotInfo().Config.CommandPrefix
+				}
+				return prefix
+			},
 			ResolveStandaloneBash: func(resolveCtx context.Context) (agent.StandaloneBashExecutor, error) {
 				if cause := context.Cause(resolveCtx); cause != nil {
 					return nil, cause
 				}
-				return p.buildStandaloneBash(cwd, catalog.Snapshot().Settings)
+				curDriver, curEnvID, curCWD, offlineErr := activeEnv.get()
+				if offlineErr != nil {
+					if errors.Is(offlineErr, env.ErrOffline) {
+						return nil, fmt.Errorf("environment %q is unavailable: %w", curEnvID, offlineErr)
+					}
+					return nil, fmt.Errorf("%w: environment %q is unavailable: %v", env.ErrOffline, curEnvID, offlineErr)
+				}
+				return p.buildStandaloneBashForEnv(curDriver, curCWD, catalog.Snapshot().Settings)
 			},
 			CompactionEnabled: &compactionEnabled,
 			ContextReserve:    snapshot.Settings.Compaction.ReserveTokensOrDefault(),
@@ -517,6 +910,13 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 		},
 		SessionStartEvent: options.SessionStartEvent, Diagnostics: diagnostics, DocsDir: p.docsDir,
 	})
+	if err == nil {
+		controlSession.bind(created.Session)
+		if ownsEnvManager {
+			created.Session.AddCloser(envManager)
+			envManagerAttached = true
+		}
+	}
 	if err == nil && p.config.AttachSession != nil {
 		if err = p.config.AttachSession(created.Session, p.agentDir, p.docsDir); err != nil {
 			_ = created.Session.Close(context.Background())
@@ -994,20 +1394,28 @@ func validateProductionSessionID(value string) error {
 }
 
 func productionSessionPathFactory(agentDir string, createdAt time.Time, sessionID string) SessionPathFactory {
+	return productionSessionPathFactoryForEnv(agentDir, env.LocalID, env.LocalPathStyle(), createdAt, sessionID)
+}
+
+func productionSessionPathFactoryForEnv(agentDir, envID string, style env.PathStyle, createdAt time.Time, sessionID string) SessionPathFactory {
 	fileTimestamp := createdAt.UTC().Truncate(time.Millisecond).Format("2006-01-02T15-04-05.000Z")
 	fileTimestamp = strings.ReplaceAll(fileTimestamp, ".", "-")
 	fileName := fileTimestamp + "_" + sessionID + ".jsonl"
+	normalizedEnvID := env.NormalizeID(envID)
 	return func(workingDir string) (string, error) {
-		resolvedWorkingDir, err := filepath.Abs(workingDir)
-		if err != nil {
-			return "", err
+		if normalizedEnvID == env.LocalID {
+			resolvedWorkingDir, err := filepath.Abs(workingDir)
+			if err != nil {
+				return "", err
+			}
+			projectDirectory := env.EncodePathBucket(env.LocalID, env.LocalPathStyle(), resolvedWorkingDir)
+			return filepath.Join(agentDir, "sessions", projectDirectory, fileName), nil
 		}
-		encoded := filepath.Clean(resolvedWorkingDir)
-		if len(encoded) > 0 && (encoded[0] == '/' || encoded[0] == '\\') {
-			encoded = encoded[1:]
+		effectiveStyle := style
+		if effectiveStyle == "" {
+			effectiveStyle = env.PathStylePOSIX
 		}
-		encoded = strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(encoded)
-		projectDirectory := "--" + encoded + "--"
+		projectDirectory := env.EncodePathBucket(normalizedEnvID, effectiveStyle, workingDir)
 		return filepath.Join(agentDir, "sessions", projectDirectory, fileName), nil
 	}
 }
