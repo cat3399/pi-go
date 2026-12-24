@@ -137,7 +137,7 @@ func (s *Service) loadResourceSnapshot(ctx context.Context, envID, cwd string) (
 			return resource.Snapshot{}, nil, "", "", err
 		}
 	}
-	envResolver := func(resolveCtx context.Context) (env.Driver, error) {
+	envResolver := func(resolveCtx context.Context) (env.FileSource, error) {
 		return s.envs.Acquire(resolveCtx, normID)
 	}
 	bootstrap, err := resource.New(resource.Config{

@@ -83,7 +83,7 @@ func (a SessionContextAccess) Info() SessionInfo {
 	return discoveredSessionInfo(a.current.SessionManager().Summary(), nil)
 }
 func (a SessionContextAccess) LiveState() (State, error) {
-	return snapshotSession(a.current, nil, false)
+	return snapshotSession(a.current, false)
 }
 func (a SessionContextAccess) ReadHistoryView(query session.HistoryViewQuery) (session.HistoryView, error) {
 	return a.current.SessionManager().ReadHistoryView(query)

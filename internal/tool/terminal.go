@@ -114,6 +114,9 @@ func (t terminalTool) ExecuteJSON(ctx context.Context, arguments []byte) (ToolRe
 }
 
 func (t terminalTool) activeEnvironmentIsRemote(ctx context.Context) bool {
+	if target, ok := env.TargetFrom(ctx); ok {
+		return target.EnvironmentID != env.LocalID
+	}
 	if execution := bashExecutionContextFromContext(ctx); len(execution.Environment) > 0 {
 		if activeEnvID := strings.TrimSpace(execution.Environment["PI_ENVIRONMENT_ID"]); activeEnvID != "" {
 			return env.NormalizeID(activeEnvID) != env.LocalID

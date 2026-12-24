@@ -387,9 +387,9 @@ func TestProductionAssemblyWithRemoteWorkerControlToolEnvSwitchSecurityAndArtifa
 	if !strings.Contains(outputsCopy["call_list"], "remote-box") {
 		t.Fatalf("call_list = %q", outputsCopy["call_list"])
 	}
-	wantUseOut := "Switched active environment to remote-box (cwd: " + realWorkerDir + "). Subsequent tool calls now run in remote-box"
-	if !strings.Contains(outputsCopy["call_use"], wantUseOut) {
-		t.Fatalf("call_use = %q, want substring %q", outputsCopy["call_use"], wantUseOut)
+	wantUseOut := "Queued environment switch to remote-box (cwd: " + realWorkerDir + ") [worker,"
+	if !strings.Contains(outputsCopy["call_use"], wantUseOut) || !strings.Contains(outputsCopy["call_use"], "It takes effect after this tool batch") {
+		t.Fatalf("call_use = %q, want %q + subsequent tool calls guidance", outputsCopy["call_use"], wantUseOut)
 	}
 	if !strings.Contains(outputsCopy["call_same_batch"], "pwd="+realLocalDir) || !strings.Contains(outputsCopy["call_same_batch"], "worker=\n") {
 		t.Fatalf("same-batch bash should have stayed on local env: %q", outputsCopy["call_same_batch"])
@@ -984,7 +984,7 @@ func TestProductionPreflightMidTurnAndNavigateTreeOfflineFailClosed(t *testing.T
 	recoverOut := allToolOutputs["call_pi_recover_local"]
 	recoveredBashOut := allToolOutputs["call_recovered_bash"]
 	mu.Unlock()
-	if wantRecover := "Switched active environment to local (cwd: " + realLocalDir + ")"; !strings.Contains(recoverOut, wantRecover) {
+	if wantRecover := "Queued environment switch to local (cwd: " + realLocalDir + ")"; !strings.Contains(recoverOut, wantRecover) {
 		t.Fatalf("call_pi_recover_local = %q, want resolved cwd confirmation %q", recoverOut, wantRecover)
 	}
 	if !strings.Contains(strings.ToLower(offlineBashOut), "offline") {
@@ -1008,7 +1008,7 @@ func TestProductionProbeRemoteWorkingDirWhenEnvManagerNil(t *testing.T) {
 	fakeDocker := filepath.Join(fakeBin, "docker")
 	script := `#!/bin/sh
 if [ "$1" = "inspect" ]; then
-  echo "true"
+  echo "$4 started true"
   exit 0
 fi
 if [ "$1" = "exec" ]; then
@@ -1169,7 +1169,7 @@ func TestProductionSaveConfigDriverReplacementLiveEnvResolver(t *testing.T) {
 	script := `#!/bin/sh
 ACTIVE_CTR=$(cat "` + activeCtrFile + `")
 if [ "$1" = "inspect" ]; then
-  echo "true"
+  echo "$4 started true"
   exit 0
 fi
 if [ "$1" = "exec" ]; then
@@ -1340,7 +1340,13 @@ exit 1
 		t.Fatal(err)
 	}
 
-	// Without reloading or reopening: bash & read tools MUST acquire the new v2 driver live!
+	// Retargeting a container invalidates execution even if its ID did not change.
+	if _, err := rt.Session().ExecuteBash(ctx, "pwd", nil, agent.ExecuteBashOptions{}); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("retargeted without explicit switch: %v", err)
+	}
+	if _, err := rt.Session().SwitchEnvironment(ctx, "docker-live", realWorkDir); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	phase = 2
 	turn = 0
@@ -1818,17 +1824,18 @@ func TestProductionOfflineReopenAndRecovery(t *testing.T) {
 		if !strings.Contains(strings.ToLower(offlineBashOut), "offline") {
 			t.Fatalf("call_offline_bash = %q, want offline error", offlineBashOut)
 		}
-		if !strings.Contains(recoverOut, "Switched active environment to local (cwd: "+realLocalDir+")") {
+		if !strings.Contains(recoverOut, "Queued environment switch to local (cwd: "+realLocalDir+")") {
 			t.Fatalf("call_recover_local = %q", recoverOut)
 		}
 		if !strings.Contains(recoveredBashOut, "RECOVERED_AFTER_REOPEN="+realLocalDir) {
 			t.Fatalf("call_recovered_bash = %q", recoveredBashOut)
 		}
-		if len(turn1Notices) != 1 || !strings.Contains(turn1Notices[0], "Active: remote-box (offline") {
+		if len(turn1Notices) != 1 || !strings.Contains(turn1Notices[0], "remote-box is currently offline") {
 			t.Fatalf("turn 1 offline execution notice = %#v", turn1Notices)
 		}
-		if len(turn2Notices) != 2 || !strings.Contains(turn2Notices[1], "Active: local (local,") || !strings.Contains(turn2Notices[1], realLocalDir) {
-			t.Fatalf("turn 2 recovered execution notices = %#v", turn2Notices)
+		// Turn 2 follows the agent's own pi-go env use local: no redundant notice appended (count remains 1).
+		if len(turn2Notices) != 1 {
+			t.Fatalf("turn 2 after agent env use recovery should not duplicate notice = %#v", turn2Notices)
 		}
 		if offline, reason := rt2.Session().ActiveEnvironmentOffline(); offline {
 			t.Fatalf("expected ActiveEnvironmentOffline false after recovery, got reason %q", reason)
@@ -1923,9 +1930,9 @@ func TestProductionDynamicExecutionEnvironmentNoticeEndToEnd(t *testing.T) {
 	if res, err := rt.Session().Run(ctx, "initial local prompt"); err != nil || !res.Succeeded() {
 		t.Fatalf("Run 1 = %#v, %v", res, err)
 	}
-	// 2. Manual SwitchEnvironment while idle -> remote-box, then Run 2.
-	if _, err := rt.Session().SwitchEnvironment(ctx, "remote-box", realWorkerDir); err != nil {
-		t.Fatalf("idle SwitchEnvironment: %v", err)
+	// 2. Manual user SwitchEnvironment while idle -> remote-box, then Run 2.
+	if _, err := rt.Session().SwitchEnvironmentWithSource(ctx, "remote-box", realWorkerDir, "user"); err != nil {
+		t.Fatalf("idle SwitchEnvironmentWithSource: %v", err)
 	}
 	if res, err := rt.Session().Run(ctx, "after idle switch prompt"); err != nil || !res.Succeeded() {
 		t.Fatalf("Run 2 = %#v, %v", res, err)
@@ -1957,20 +1964,20 @@ func TestProductionDynamicExecutionEnvironmentNoticeEndToEnd(t *testing.T) {
 	if n := noticesCopy[1]; len(n) != 0 {
 		t.Fatalf("turn 1 notices = %#v, want empty for plain untouched local", n)
 	}
-	// Turn 2: after idle SwitchEnvironment -> remote-box notice appended.
-	if n := noticesCopy[2]; len(n) != 1 || !strings.Contains(n[0], "Active: remote-box (worker,") || !strings.Contains(n[0], "Working directory: "+realWorkerDir) {
+	// Turn 2: after idle user switch -> explicit user-switch notice inserted before user prompt.
+	if n := noticesCopy[2]; len(n) != 1 || !strings.Contains(n[0], "User switched execution environment: local ("+realLocalDir+") -> remote-box ("+realWorkerDir+") [worker,") {
 		t.Fatalf("turn 2 notices = %#v", n)
 	}
 	// Turn 3: still on remote-box -> NO duplicate notice emitted (count stays 1).
 	if n := noticesCopy[3]; len(n) != 1 {
 		t.Fatalf("turn 3 should not duplicate unchanged notice, got %#v", n)
 	}
-	// Turn 4: after mid-run pi-go env use local -> local notice appended (count becomes 2).
-	if n := noticesCopy[4]; len(n) != 2 || !strings.Contains(n[1], "Active: local (local,") || !strings.Contains(n[1], "Working directory: "+realLocalDir) {
-		t.Fatalf("turn 4 notices after mid-run switch = %#v", n)
+	// Turn 4: after mid-run pi-go env use local -> agent already got full metadata in tool result, zero duplicate notice (count stays 1).
+	if n := noticesCopy[4]; len(n) != 1 {
+		t.Fatalf("turn 4 after agent env use should not duplicate notice = %#v", n)
 	}
-	// Turn 5: fresh post-handoff context window (branch had env switches) -> exactly 1 fresh notice with active local env!
-	if n := noticesCopy[5]; len(n) != 1 || !strings.Contains(n[0], "Active: local (local,") || !strings.Contains(n[0], "Working directory: "+realLocalDir) {
+	// Turn 5: fresh post-handoff context window (branch had env switches) -> exactly 1 fresh Current notice with active local env!
+	if n := noticesCopy[5]; len(n) != 1 || !strings.Contains(n[0], "Current: local (local,") || !strings.Contains(n[0], "Working directory: "+realLocalDir) {
 		t.Fatalf("turn 5 notices in post-handoff window = %#v", n)
 	}
 }
@@ -2263,7 +2270,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		if !strings.Contains(onlineOut, "ONLINE_PWD="+realWorkerDir) {
 			t.Fatalf("online bash output = %q", onlineOut)
 		}
-		if len(turn1Notices) != 1 || !strings.Contains(turn1Notices[0], "Active: remote-drop (worker,") || strings.Contains(turn1Notices[0], "offline") {
+		if len(turn1Notices) != 1 || !strings.Contains(turn1Notices[0], "Current: remote-drop (worker,") || strings.Contains(turn1Notices[0], "offline") {
 			t.Fatalf("turn 1 online notices = %#v", turn1Notices)
 		}
 
@@ -2277,11 +2284,11 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		mu.Lock()
 		turn3Notices := append([]string(nil), noticesPerCall[3]...)
 		mu.Unlock()
-		if len(turn3Notices) != 2 || !strings.Contains(turn3Notices[1], "Active: remote-drop (offline") {
-			t.Fatalf("post-disconnect notices = %#v, want second notice with Active: remote-drop (offline...)", turn3Notices)
+		if len(turn3Notices) != 2 || !strings.Contains(turn3Notices[1], "remote-drop is currently offline") {
+			t.Fatalf("post-disconnect notices = %#v, want second notice with remote-drop is currently offline", turn3Notices)
 		}
 
-		// Reload while disconnected installs fail-closed offline tools and updates ActiveEnvironmentOffline.
+		// Reload keeps execution suspended while the transport is down.
 		if err := rt.Session().Reload(ctx, agent.ReloadOptions{}); err != nil {
 			t.Fatalf("Reload while offline: %v", err)
 		}
@@ -2293,7 +2300,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		}
 	})
 
-	t.Run("OfflineOpenThenReconnectAutoRecoversOnNextTurnAndManualReload", func(t *testing.T) {
+	t.Run("OfflineOpenThenReconnectRequiresExplicitSelection", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 
@@ -2353,7 +2360,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 				}
 				emitFinalTextSSE(t, w, "acknowledged offline")
 			case 3:
-				// Worker reconnected before this turn: prepareTurn auto-recovers live tools!
+				// Worker explicitly selected after the reconnect.
 				if curTurn == 1 {
 					bashArgs, _ := json.Marshal(map[string]any{"command": `printf 'RECONNECTED_LIVE=%s\n' "$(pwd)"`})
 					emitToolCallsSSE(t, w, struct{ id, name, args string }{"call_reconnected", "bash", string(bashArgs)})
@@ -2426,12 +2433,18 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		if !strings.Contains(strings.ToLower(offlineToolOut), "offline") {
 			t.Fatalf("call_still_offline = %q, want offline error", offlineToolOut)
 		}
-		if len(phase2Notices) == 0 || !strings.Contains(phase2Notices[len(phase2Notices)-1], "Active: remote-rec (offline") {
+		if len(phase2Notices) == 0 || !strings.Contains(phase2Notices[len(phase2Notices)-1], "remote-rec is currently offline") {
 			t.Fatalf("phase 2 notices = %#v", phase2Notices)
 		}
 
-		// Phase 3: reconnect remote-rec; next turn MUST auto-recover live tools without manual Reload!
+		// Phase 3: reconnect alone must leave workspace operations suspended.
 		stopSecond := startStoppableTestWorker(t, mgr, "remote-rec", realWorkerDir)
+		if _, err := rt2.Session().ExecuteBash(ctx, "pwd", nil, agent.ExecuteBashOptions{}); !errors.Is(err, env.ErrOffline) {
+			t.Fatalf("automatic recovery: %v", err)
+		}
+		if _, err := rt2.Session().SwitchEnvironment(ctx, "remote-rec", realWorkerDir); err != nil {
+			t.Fatal(err)
+		}
 		mu.Lock()
 		phase = 3
 		turn = 0
@@ -2450,9 +2463,9 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		}
 		if offline, reason := rt2.Session().ActiveEnvironmentOffline(); offline {
 			stopSecond()
-			t.Fatalf("expected ActiveEnvironmentOffline false after auto-recovery, got reason %q", reason)
+			t.Fatalf("expected ActiveEnvironmentOffline false after explicit selection, got reason %q", reason)
 		}
-		if len(phase3Notices) == 0 || !strings.Contains(phase3Notices[len(phase3Notices)-1], "Active: remote-rec (worker,") || strings.Contains(phase3Notices[len(phase3Notices)-1], "offline") {
+		if len(phase3Notices) == 0 || !strings.Contains(phase3Notices[len(phase3Notices)-1], "remote-rec is back online (worker,") || strings.Contains(phase3Notices[len(phase3Notices)-1], "offline") {
 			stopSecond()
 			t.Fatalf("phase 3 recovered notices = %#v", phase3Notices)
 		}
@@ -2461,7 +2474,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 			t.Fatalf("rt2.Dispose: %v", err)
 		}
 
-		// Phase 4: stop worker, reopen offline (rt3), reconnect worker, and verify explicit Reload() recovers live tools!
+		// Phase 4: stop worker, reopen offline (rt3), reconnect worker, and verify even explicit Reload cannot restore execution.
 		stopSecond()
 		rt3, err := app.OpenProductionRuntime(ctx, cfg, app.ProductionRuntimeOptions{
 			SessionPath: sessionPath,
@@ -2484,8 +2497,11 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		if err := rt3.Session().Reload(ctx, agent.ReloadOptions{}); err != nil {
 			t.Fatalf("rt3 Reload after reconnect: %v", err)
 		}
-		if offline, reason := rt3.Session().ActiveEnvironmentOffline(); offline {
-			t.Fatalf("rt3 ActiveEnvironmentOffline after Reload = (true, %q), want false", reason)
+		if offline, _ := rt3.Session().ActiveEnvironmentOffline(); !offline {
+			t.Fatal("reload bypassed interrupted state")
+		}
+		if _, err := rt3.Session().SwitchEnvironment(ctx, "remote-rec", realWorkerDir); err != nil {
+			t.Fatal(err)
 		}
 		bashRes, err := rt3.Session().ExecuteBash(ctx, `printf 'MANUAL_RELOAD_LIVE=%s\n' "$(pwd)"`, nil, agent.ExecuteBashOptions{})
 		if err != nil || !strings.Contains(bashRes.Output, "MANUAL_RELOAD_LIVE="+realWorkerDir) {

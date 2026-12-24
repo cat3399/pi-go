@@ -123,23 +123,9 @@ func (s *Service) ReadSessionMetadata(id string) (SessionSnapshot, error) {
 		result.Version, result.FilePath, result.LeafID = value.Version, value.Info.Path, value.LeafID
 		result.LatestUsage = value.LatestUsage
 		result.Info = discoveredSessionInfo(value.Info, pathIDs)
-		result.ActiveEnvironmentID = env.NormalizeID(result.Info.EnvironmentID)
-		result.ActiveCWD = result.Info.CWD
-		switch typed := reader.(type) {
-		case *session.SessionManager:
-			activeEnvID, activeCWD, _ := typed.ActiveEnvironment()
-			result.ActiveEnvironmentID = env.NormalizeID(activeEnvID)
-			if activeCWD != "" {
-				result.ActiveCWD = activeCWD
-			}
-		case *session.ReadIndex:
-			if activeEnvID, activeCWD, _, activeErr := typed.ActiveEnvironment(); activeErr == nil {
-				result.ActiveEnvironmentID = env.NormalizeID(activeEnvID)
-				if activeCWD != "" {
-					result.ActiveCWD = activeCWD
-				}
-			}
-		}
+		result.ActiveEnvironmentID = value.Execution.Target.EnvironmentID
+		result.ActiveCWD = value.Execution.Target.CWD
+		result.Interruption = value.Execution.Interruption
 		if !s.nativeOnly && backendID(id) {
 			b, err := s.binding(id)
 			if err != nil {

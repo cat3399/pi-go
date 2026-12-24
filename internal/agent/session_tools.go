@@ -17,6 +17,14 @@ type sessionToolExecutor struct {
 	executor ToolExecutor
 }
 
+// ToolExecutor binds direct Runtime service calls to the same admission,
+// target selection and tool context used inside the loop.
+func (s *AgentSession) ToolExecutor() ToolExecutor {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.toolsWithSessionContext(s.toolExecutor)
+}
+
 func (s *AgentSession) toolsWithSessionContext(executor ToolExecutor) ToolExecutor {
 	if isNilInterface(executor) {
 		return executor
@@ -42,15 +50,36 @@ func (t *sessionToolExecutor) ToolExecutionMode(name string) (ToolExecutionMode,
 	return 0, false
 }
 func (t *sessionToolExecutor) Execute(ctx context.Context, id string, arguments []byte, report func(ToolUpdate)) (ToolOutput, error) {
-	return t.executor.Execute(t.executionContext(ctx), id, arguments, report)
+	return t.ExecuteNamed(ctx, id, t.Name(), arguments, report)
 }
+
+// ControlToolSet identifies control tools with command-specific admission. Ordinary
+// workspace tools share one gate, including user-provided executors.
+type ControlToolSet interface{ IsControlTool(string) bool }
+
 func (t *sessionToolExecutor) ExecuteNamed(ctx context.Context, id, name string, arguments []byte, report func(ToolUpdate)) (ToolOutput, error) {
-	return executeNamedToolSafely(t.executor, t.executionContext(ctx), id, name, arguments, report)
-}
-func (t *sessionToolExecutor) executionContext(ctx context.Context) context.Context {
 	s := t.session
-	activeEnvID, _ := s.ActiveEnvironment()
-	activeEnvID = env.NormalizeID(activeEnvID)
+	s.checkEnvironment()
+	v := s.ExecutionState()
+	controls, ok := t.executor.(ControlToolSet)
+	if ok && controls.IsControlTool(name) {
+		return executeNamedToolSafely(t.executor, ctx, id, name, arguments, report)
+	}
+	ctx, err := v.Admit(ctx)
+	if err != nil {
+		return ToolOutput{Text: err.Error()}, err
+	}
+	result, err := executeNamedToolSafely(t.executor, t.executionContext(ctx, v.EnvironmentID), id, name, arguments, report)
+	if !v.binding.Valid() {
+		s.checkEnvironment()
+		_, failure := v.Admit(ctx)
+		result.Text += "\nExecution result may be incomplete. " + failure.Error()
+		return result, failure
+	}
+	return result, err
+}
+func (t *sessionToolExecutor) executionContext(ctx context.Context, activeEnvID string) context.Context {
+	s := t.session
 	isRemote := activeEnvID != env.LocalID
 	s.selectionMu.RLock()
 	state := s.loop.State()

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cat3399/pi-go/internal/product"
 )
 
 type runnerFunc func(context.Context, RunRequest, OutputSink) (ExitStatus, error)
@@ -101,7 +103,7 @@ func TestBashSuccessUsesFixedConfigurationAndMergedRunnerOrder(t *testing.T) {
 	if !strings.Contains(gotEnvironment, "KEEP=original") || strings.Contains(gotEnvironment, "KEEP=mutated") {
 		t.Fatalf("environment snapshot was not immutable:\n%s", gotEnvironment)
 	}
-	for name := range strippedSessionEnvironment {
+	for _, name := range product.SessionEnvKeys() {
 		if strings.Contains(gotEnvironment, name+"=") {
 			t.Fatalf("environment leaked %s:\n%s", name, gotEnvironment)
 		}

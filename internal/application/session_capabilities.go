@@ -12,6 +12,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/agentmsg"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/session"
 )
@@ -295,12 +296,12 @@ func (s *Service) OpenBashOutput(ctx context.Context, id, path string) (BashOutp
 	if err != nil || !pathInfo.Mode().IsRegular() || pathInfo.Mode()&os.ModeSymlink != 0 {
 		return BashOutput{}, os.ErrNotExist
 	}
-	file, err := os.Open(resolved)
+	file, err := fileio.OpenRegular(resolved, pathInfo)
 	if err != nil {
 		return BashOutput{}, os.ErrNotExist
 	}
 	fileInfo, err := file.Stat()
-	if err != nil || !fileInfo.Mode().IsRegular() || !os.SameFile(pathInfo, fileInfo) {
+	if err != nil {
 		_ = file.Close()
 		return BashOutput{}, os.ErrNotExist
 	}

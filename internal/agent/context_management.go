@@ -360,15 +360,7 @@ func (s *AgentSession) executeContextChange(ctx context.Context, pending *pendin
 	}
 	entry := compacted.Entry
 	result.State, result.WindowID = "completed", entry.ID()
-	s.mu.RLock()
-	var observers []SessionObserver
-	for _, observer := range s.observers {
-		if observer.observer != nil {
-			observers = append(observers, observer.observer)
-		}
-	}
-	s.mu.RUnlock()
-	s.emitToObservers(ctx, observers, EntryAppendedEvent{Entry: entry})
+	s.emitEntryAppended(ctx, entry)
 	return result, nil
 }
 

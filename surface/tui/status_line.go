@@ -62,7 +62,7 @@ func (m *Model) activeEnvironmentTag() string {
 				suffix = ":offline"
 			default:
 				if m.state.ActiveEnvOffline {
-					suffix = ":offline"
+					suffix = ":suspended"
 				}
 			}
 		} else if displayID != env.LocalID || m.state.ActiveEnvOffline {

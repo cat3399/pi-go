@@ -42,6 +42,9 @@ type SessionLiveInfo struct {
 
 // SessionAccess is the narrow live session contract consumed by control commands.
 type SessionAccess interface {
+	// AdmitExecution must be called for every workspace operation. Control
+	// discovery, history and explicit selection remain available offline.
+	AdmitExecution(context.Context) (context.Context, error)
 	SessionID() string
 	EnvironmentID() string
 	ActiveEnvironment() (envID string, cwd string)

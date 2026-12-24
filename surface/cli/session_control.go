@@ -237,16 +237,7 @@ func sessionControlHandler(access application.SessionControlTarget, token string
 			response.Info = &info
 			if state, stateErr := access.LiveState(); stateErr == nil {
 				live := liveInfoFromState(state)
-				if executor, ok := access.(application.SessionControlExecutor); ok {
-					if raw, ctrlErr := executor.ExecuteControl(r.Context(), []string{"session", "info", "--json"}, "", nil); ctrlErr == nil {
-						var ctrlInfo struct {
-							ActiveOffline bool `json:"activeOffline"`
-						}
-						if json.Unmarshal([]byte(raw), &ctrlInfo) == nil && ctrlInfo.ActiveOffline {
-							live.ActiveEnvOffline = true
-						}
-					}
-				}
+				live.ActiveEnvOffline = state.ActiveEnvOffline
 				response.Live = &live
 			} else {
 				err = stateErr

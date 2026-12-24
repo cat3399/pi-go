@@ -362,7 +362,7 @@ type Options struct {
 	// Env is the optional execution environment driver. When non-local, trusted
 	// project .pi-go/settings.json is read via Env.FileIO() using lexical
 	// paths, and Core global ShellPath/ShellCommandPrefix are not inherited.
-	Env env.Driver
+	Env env.FileSource
 	// EnvResolver dynamically resolves the current execution environment driver
 	// on NewRuntime, Reload, and SetGlobalSettings. When non-nil it takes
 	// precedence over static Env so replacing or closing an old driver never
@@ -413,6 +413,12 @@ type Runtime struct {
 }
 
 func NewRuntime(options Options) (*Runtime, error) {
+	return NewRuntimeContext(context.Background(), options)
+}
+
+// NewRuntimeContext scopes the initial settings and model discovery to the
+// caller. Subsequent reloads use their own context.
+func NewRuntimeContext(ctx context.Context, options Options) (*Runtime, error) {
 	if strings.TrimSpace(options.AgentDir) == "" {
 		return nil, fmt.Errorf("%w: agent directory is required", ErrInvalidConfig)
 	}
@@ -451,7 +457,7 @@ func NewRuntime(options Options) (*Runtime, error) {
 		adapters: adapters, auth: options.AuthResolver, refreshers: refreshers,
 		filters: filters, remoteEnv: isRemoteEnv(options.Env), refreshing: make(map[string]*providerRefreshCall),
 	}
-	if err := r.Reload(context.Background()); err != nil {
+	if err := r.Reload(ctx); err != nil {
 		return nil, err
 	}
 	return r, nil
@@ -468,7 +474,7 @@ func LoadEffectiveSettings(agentDir, workingDir string, projectTrusted bool) (Se
 // LoadEffectiveSettings. For non-local environments, trusted project settings
 // are read through driver.FileIO() and Core global ShellPath/ShellCommandPrefix
 // are not inherited.
-func LoadEffectiveSettingsForEnv(ctx context.Context, agentDir, workingDir string, projectTrusted bool, driver env.Driver) (Settings, error) {
+func LoadEffectiveSettingsForEnv(ctx context.Context, agentDir, workingDir string, projectTrusted bool, driver env.FileSource) (Settings, error) {
 	if strings.TrimSpace(agentDir) == "" {
 		return Settings{}, fmt.Errorf("%w: agent directory is required", ErrInvalidConfig)
 	}
@@ -1674,11 +1680,11 @@ func parseModel(providerID, providerAPI string, index int, raw json.RawMessage) 
 	return m, nil
 }
 
-func isRemoteEnv(driver env.Driver) bool {
+func isRemoteEnv(driver env.FileSource) bool {
 	return driver != nil && driver.Kind() != env.DriverLocal
 }
 
-func effectiveProjectWorkingDir(driver env.Driver, workingDir string) string {
+func effectiveProjectWorkingDir(driver env.FileSource, workingDir string) string {
 	if isRemoteEnv(driver) {
 		if workingDir == "" {
 			if defaultCWD := driver.SnapshotInfo().DefaultCWD; defaultCWD != "" {
@@ -1695,7 +1701,20 @@ func effectiveProjectWorkingDir(driver env.Driver, workingDir string) string {
 	return workingDir
 }
 
-func (r *Runtime) resolveProjectEnv(ctx context.Context) (env.Driver, bool, error) {
+// LocalToolSettings exposes local process options only. A remote primary
+// workspace can define project settings, but never the shell on the Core host.
+func (r *Runtime) LocalToolSettings() Settings {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	settings := r.snapshot.Settings
+	if r.remoteEnv {
+		settings.ShellPath = r.globalSettings.ShellPath
+		settings.ShellCommandPrefix = r.globalSettings.ShellCommandPrefix
+	}
+	return Settings{ShellPath: settings.ShellPath, ShellCommandPrefix: settings.ShellCommandPrefix, Images: settings.Images}
+}
+
+func (r *Runtime) resolveProjectEnv(ctx context.Context) (env.FileSource, bool, error) {
 	if r.options.EnvResolver != nil {
 		if ctx == nil {
 			ctx = context.Background()
@@ -1733,7 +1752,7 @@ func loadSettings(path, label string) (Settings, error) {
 	return settingsFromRaw(root, label)
 }
 
-func loadProjectSettings(ctx context.Context, driver env.Driver, workingDir string) (Settings, error) {
+func loadProjectSettings(ctx context.Context, driver env.FileSource, workingDir string) (Settings, error) {
 	if !isRemoteEnv(driver) {
 		return loadSettings(filepath.Join(workingDir, product.DirectoryName, "settings.json"), "project settings.json")
 	}

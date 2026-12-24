@@ -16,6 +16,7 @@ import (
 	"time"
 
 	pty "github.com/aymanbagabas/go-pty"
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 const localPostExitIdleGrace = 100 * time.Millisecond
@@ -367,28 +368,34 @@ func (d *LocalDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink
 		cfgPrefix := d.cfg.CommandPrefix
 		d.mu.RUnlock()
 
-		shellPath := req.ShellPath
-		if shellPath == "" {
-			shellPath = cfgShell
-		}
-		prefix := req.CommandPrefix
-		if prefix == "" {
-			prefix = cfgPrefix
-		}
+		shellPath, prefix := req.shellOptions(cfgShell, cfgPrefix)
 		commandStr := prependCommandPrefix(prefix, req.Command)
 
-		shell, shellArgs, err := resolveLocalShell(shellPath, envSlice)
+		shell, err := resolveShell(shellPath, workDir, envSlice)
 		if err != nil {
-			return ExitStatus{}, err
+			return ExitStatus{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
-		args := append(append([]string(nil), shellArgs...), commandStr)
-		cmd = exec.Command(shell, args...)
+		if shell.commandOnStdin {
+			cmd = exec.Command(shell.path, shell.arguments...)
+			cmd.Stdin = strings.NewReader(commandStr + "\n")
+		} else {
+			cmd = exec.Command(shell.path, append(shell.arguments, commandStr)...)
+		}
 	}
 	cmd.Dir = workDir
 	cmd.Env = envSlice
-	configureExecProcessGroup(cmd)
 
 	return runLocalCmdStreaming(ctx, cmd, sink, req.StdoutOnly)
+}
+
+// localProcessTree is the platform-owned lifetime handle for a started shell
+// and every descendant that remains in its controllable process tree. On a
+// normal successful return release must leave background descendants alone;
+// terminate is used only for cancellation or execution failure.
+type localProcessTree interface {
+	terminate() error
+	settleTermination() error
+	release() error
 }
 
 type localPipeEventKind uint8
@@ -440,7 +447,8 @@ func runLocalCmdStreaming(ctx context.Context, cmd *exec.Cmd, sink OutputSink, s
 		return ExitStatus{}, interruptedErr(ctx)
 	}
 
-	if err := cmd.Start(); err != nil {
+	tree, err := startLocalProcess(cmd)
+	if err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		if stderrR != nil {
@@ -526,8 +534,11 @@ func runLocalCmdStreaming(ctx context.Context, cmd *exec.Cmd, sink OutputSink, s
 		}
 		idleTimerC = idleTimer.C
 	}
+	var terminationErr error
+	terminated := false
 	terminate := func() {
-		_ = killProcessTree(cmd.Process)
+		terminated = true
+		terminationErr = errors.Join(terminationErr, tree.terminate())
 	}
 	observeCancel := func() {
 		if ctx.Err() == nil || interrupted != nil || sinkErr != nil {
@@ -542,15 +553,19 @@ func runLocalCmdStreaming(ctx context.Context, cmd *exec.Cmd, sink OutputSink, s
 		observeCancel()
 		closeReaders()
 		observeCancel()
+		if terminated {
+			terminationErr = errors.Join(terminationErr, tree.settleTermination())
+		}
+		cleanupErr := errors.Join(terminationErr, tree.release())
 		switch {
 		case sinkErr != nil:
-			return status, sinkErr
+			return status, errors.Join(sinkErr, cleanupErr)
 		case interrupted != nil:
-			return status, interrupted
+			return status, errors.Join(interrupted, cleanupErr)
 		case waitErr != nil:
-			return status, waitErr
+			return status, errors.Join(waitErr, cleanupErr)
 		default:
-			return status, nil
+			return status, cleanupErr
 		}
 	}
 	handleEvent := func(ev localPipeEvent) {
@@ -767,7 +782,8 @@ func startLocalPTYCommand(bin string, args []string, workDir string, envSlice []
 	cmd := term.Command(bin, args...)
 	cmd.Dir = workDir
 	cmd.Env = envSlice
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if err != nil {
 		_ = term.Close()
 		return nil, fmt.Errorf("start PTY command: %w", err)
 	}
@@ -1081,15 +1097,26 @@ func fileInfoFromOS(absPath string, info os.FileInfo, linkTarget string) FileInf
 }
 
 func envLookup(env []string, name string, foldCase bool) string {
-	val := ""
-	for _, entry := range env {
-		k, v, ok := splitEnvEntry(entry)
-		if !ok {
-			continue
-		}
-		if (foldCase && strings.EqualFold(k, name)) || (!foldCase && k == name) {
-			val = v
-		}
-	}
+	val, _ := environmentValue(env, name, foldCase)
 	return val
+}
+
+func openRegularLocalReadFile(path string) (*os.File, os.FileInfo, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := fileio.OpenRegular(path, info)
+	if errors.Is(err, fileio.ErrNotRegular) || errors.Is(err, fs.ErrInvalid) {
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	return file, opened, nil
 }

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -52,6 +53,7 @@ type Manager struct {
 	localCWD     string
 	configs      map[string]Config
 	drivers      map[string]Driver
+	epochs       map[string]*atomic.Uint64
 	subscribers  map[uint64]func(Event)
 	nextSubID    uint64
 	closed       bool
@@ -77,6 +79,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		localCWD:     opts.LocalCWD,
 		configs:      make(map[string]Config),
 		drivers:      make(map[string]Driver),
+		epochs:       make(map[string]*atomic.Uint64),
 		subscribers:  make(map[uint64]func(Event)),
 		idleTimeout:  idleTimeout,
 		reapInterval: reapInterval,
@@ -93,7 +96,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	m.configs[LocalID] = localCfg
 	localDrv := NewLocalDriver(localCfg)
 	localDrv.setFallbackCWD(m.localCWD)
-	m.drivers[LocalID] = localDrv
+	m.installDriverLocked(LocalID, localDrv, false)
 
 	if m.agentDir != "" {
 		loaded, err := loadConfigsLenient(m.agentDir)
@@ -110,7 +113,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 				m.configs[LocalID] = cfg
 				drv := NewLocalDriver(cfg)
 				drv.setFallbackCWD(m.localCWD)
-				m.drivers[LocalID] = drv
+				m.installDriverLocked(LocalID, drv, false)
 				continue
 			}
 			if entry.err != nil {
@@ -133,7 +136,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 				continue
 			}
 			m.configs[cfg.ID] = cfg
-			m.drivers[cfg.ID] = drv
+			m.installDriverLocked(cfg.ID, drv, false)
 		}
 	}
 
@@ -273,8 +276,14 @@ func (m *Manager) Acquire(ctx context.Context, id string) (Driver, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	id = NormalizeID(id)
+	if err := ValidateID(id); err != nil {
+		return nil, err
+	}
 	m.mu.RLock()
+	if err := checkBinding(ctx); err != nil {
+		m.mu.RUnlock()
+		return nil, err
+	}
 	if m.closed {
 		m.mu.RUnlock()
 		return nil, ErrOffline
@@ -431,7 +440,7 @@ func (m *Manager) saveConfigUnderPersistMu(next Config) (Info, Driver, *WorkerDr
 		if hasExistingDrv {
 			oldToClose = existingDrv
 		}
-		m.drivers[next.ID] = newDrv
+		m.installDriverLocked(next.ID, newDrv, !sameEndpoint(existing, next))
 		info = newDrv.SnapshotInfo()
 	}
 	m.configs[next.ID] = next
@@ -519,6 +528,10 @@ func (m *Manager) DeleteConfig(id string) error {
 		return fmt.Errorf("%w: environment %q", ErrNotFound, id)
 	}
 	info := drv.SnapshotInfo()
+	if epoch := m.epochs[id]; epoch != nil {
+		epoch.Add(1)
+	}
+	delete(m.epochs, id)
 	delete(m.drivers, id)
 	delete(m.configs, id)
 	m.mu.Unlock()

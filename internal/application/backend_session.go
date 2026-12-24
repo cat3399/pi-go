@@ -982,7 +982,7 @@ func (x *externalSession) stateLocked() State {
 	state := State{
 		SessionID: x.id, EnvironmentID: envID, CWD: b.Info.CWD,
 		ActiveEnvironmentID: envID, ActiveCWD: b.Info.CWD,
-		ActiveEnvOffline: isActiveEnvOffline(envs, envID, false),
+		ActiveEnvOffline: externalEnvironmentOffline(envs, envID),
 		Backend:          backend, Phase: agent.PhaseIdle,
 		ThinkingLevel: provider.ThinkingLevel(thought.Current()), MessageCount: v.history.manager.Summary().MessageCount,
 		PendingMessageCount: len(steering) + len(followUp), QueuedMessages: agent.QueueState{Steering: steering, FollowUp: followUp}, ContextUsage: v.usage,
@@ -2363,10 +2363,7 @@ func (s *Service) loadExternalAppendSystemPrompt(ctx context.Context, envID, rem
 	// Remote environment is temporarily unreachable: degrade gracefully by
 	// reading only Core-global AgentDir/APPEND_SYSTEM.md (never the empty
 	// Core scratch directory).
-	fallbackDriver := offlineAppendSystemDriver{
-		id:    normID,
-		style: s.envPathStyleNoIO(normID, remoteCWD),
-	}
+	fallbackDriver := env.UnavailableFiles{Target: env.Target{EnvironmentID: normID, CWD: remoteCWD, PathStyle: s.envPathStyleNoIO(normID, remoteCWD)}}
 	extra, err := resource.LoadAppendSystemPromptForEnv(ctx, fallbackDriver, normID, remoteCWD, s.paths.AgentDir, trustStore)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -2376,26 +2373,3 @@ func (s *Service) loadExternalAppendSystemPrompt(ctx context.Context, envID, rem
 	}
 	return extra, nil
 }
-
-type offlineAppendSystemDriver struct {
-	id    string
-	style env.PathStyle
-}
-
-func (d offlineAppendSystemDriver) ID() string               { return d.id }
-func (d offlineAppendSystemDriver) Kind() env.DriverKind     { return env.DriverWorker }
-func (d offlineAppendSystemDriver) PathStyle() env.PathStyle { return d.style }
-func (d offlineAppendSystemDriver) SnapshotInfo() env.Info {
-	return env.Info{ID: d.id, Driver: env.DriverWorker, PathStyle: d.style, Status: env.StatusOffline}
-}
-func (d offlineAppendSystemDriver) Exec(context.Context, env.ExecRequest, env.OutputSink) (env.ExitStatus, error) {
-	return env.ExitStatus{}, env.ErrOffline
-}
-func (d offlineAppendSystemDriver) OpenPTY(context.Context, env.PTYOptions) (env.PTYSession, error) {
-	return nil, env.ErrOffline
-}
-func (d offlineAppendSystemDriver) FileIO() env.FileIO { return nil }
-func (d offlineAppendSystemDriver) Ping(context.Context) (env.Info, error) {
-	return d.SnapshotInfo(), env.ErrOffline
-}
-func (d offlineAppendSystemDriver) Close() error { return nil }

@@ -40,7 +40,7 @@ func (s *FilesystemSuite) Edit(ctx context.Context, input EditInput) (ToolResult
 	if err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}

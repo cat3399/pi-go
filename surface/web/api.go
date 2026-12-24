@@ -474,7 +474,7 @@ func handleSessionRename(api application.API) http.HandlerFunc {
 
 func handleModels(api application.API) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
-		models, err := models(request.Context(), api, request.URL.Query().Get("cwd"))
+		models, err := surfacewire.WorkspaceModels(request.Context(), api, queryEnvID(request), request.URL.Query().Get("cwd"))
 		if err != nil {
 			writeAPIError(writer, http.StatusBadRequest, err)
 			return

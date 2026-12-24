@@ -181,6 +181,10 @@ func (s *fakeSessionAccess) EnvironmentID() string { return s.primaryEnvID }
 func (s *fakeSessionAccess) ActiveEnvironment() (string, string) {
 	return s.activeEnvID, s.activeCWD
 }
+func (s *fakeSessionAccess) AdmitExecution(ctx context.Context) (context.Context, error) {
+	return ctx, nil
+}
+
 func (s *fakeSessionAccess) SwitchEnvironment(ctx context.Context, envID, cwd string) (agent.EnvironmentChangeResult, error) {
 	if s.switchFn != nil {
 		return s.switchFn(ctx, envID, cwd)
@@ -334,7 +338,7 @@ func TestControlEnvCommands(t *testing.T) {
 	if lastSwitch.envID != "gpu-1" || lastSwitch.cwd != remoteDir {
 		t.Fatalf("switch args = %+v", lastSwitch)
 	}
-	wantUse := "Switched active environment to gpu-1 (cwd: " + remoteDir + "). Subsequent tool calls now run in gpu-1"
+	wantUse := "Queued environment switch to gpu-1 (cwd: " + remoteDir + ") [worker, linux/amd64, posix]. It takes effect after this tool batch"
 	if !strings.Contains(useOut, wantUse) || strings.Contains(strings.ToLower(useOut), "next turn") {
 		t.Fatalf("env use output = %q, want %q without confusing 'next turn'", useOut, wantUse)
 	}

@@ -16,6 +16,7 @@ import (
 	modelcatalog "github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/provider"
+	"github.com/cat3399/pi-go/internal/resource"
 )
 
 const maxModelsConfigBytes int64 = 4 << 20
@@ -159,6 +160,54 @@ func (s *Service) ListModels(ctx context.Context, cwd string) (ModelsSnapshot, e
 	if err != nil {
 		return ModelsSnapshot{}, err
 	}
+	return projectModels(ctx, runtime)
+}
+
+// ListWorkspaceModels uses the primary workspace's trust decision and project
+// settings. Global credential and provider management remains Core-local.
+func (s *Service) ListWorkspaceModels(ctx context.Context, envID, cwd string) (ModelsSnapshot, error) {
+	id, err := validateOptionalEnvID(envID)
+	if err != nil {
+		return ModelsSnapshot{}, err
+	}
+	if id == env.LocalID {
+		return s.ListModels(ctx, cwd)
+	}
+	ctx = normalizeContext(ctx)
+	style := s.envPathStyleNoIO(id, cwd)
+	if cwd == "" {
+		if info, ok := s.GetEnvironment(id); ok {
+			cwd = info.DefaultCWD
+			if cwd == "" {
+				cwd = info.HomeDir
+			}
+		}
+	}
+	trusted := false
+	if cwd != "" {
+		cwd, err = s.normalizeProjectPathInEnv(id, style, cwd)
+		if err != nil {
+			return ModelsSnapshot{}, err
+		}
+		store, err := resource.NewTrustStore(s.AgentDir())
+		if err != nil {
+			return ModelsSnapshot{}, err
+		}
+		trusted, _, err = store.GetForEnv(ctx, id, style, cwd)
+		if err != nil {
+			return ModelsSnapshot{}, err
+		}
+	}
+	config := cloneProductionConfig(s.production)
+	config.AgentDir, config.EnvironmentID, config.EnvManager = s.AgentDir(), id, s.envs
+	runtime, err := app.OpenProductionModelRuntime(ctx, config, cwd, trusted)
+	if err != nil {
+		return ModelsSnapshot{}, err
+	}
+	return projectModels(ctx, runtime)
+}
+
+func projectModels(ctx context.Context, runtime *modelcatalog.Runtime) (ModelsSnapshot, error) {
 	available, err := runtime.GetAvailable(normalizeContext(ctx))
 	if err != nil {
 		return ModelsSnapshot{}, err

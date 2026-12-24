@@ -484,6 +484,8 @@ export interface SessionRuntimeState {
   environmentId?: string;
   activeEnvironmentId?: string;
   activeCwd?: string;
+  activeEnvOffline?: boolean;
+  activeEnvOfflineReason?: string;
   cwd?: string;
   thinkingLevel?: string;
   phase?: string;
@@ -530,6 +532,8 @@ export interface SessionView {
   environmentId?: string;
   activeEnvironmentId?: string;
   activeCwd?: string;
+  activeEnvOffline?: boolean;
+  activeEnvOfflineReason?: string;
   filePath: string;
   info: SessionInfo;
   leafId: string | null;
@@ -685,6 +689,8 @@ export interface SessionMetadata {
   environmentId?: string;
   activeEnvironmentId?: string;
   activeCwd?: string;
+  activeEnvOffline?: boolean;
+  activeEnvOfflineReason?: string;
   version: SessionVersion;
   info: SessionInfo;
   filePath: string;
@@ -858,7 +864,7 @@ export interface ApplicationClient {
   saveTranslationSettings?(settings: TranslationSettingsUpdate): Promise<TranslationSettingsView>;
   translateThinking?(request: TranslationTranslateRequest, signal?: AbortSignal): Promise<TranslationTranslateResult>;
   testTranslation?(settings: TranslationSettingsUpdate, sample?: string): Promise<TranslationTestResult>;
-  models(cwd: string): Promise<ModelsView>;
+  models(cwd: string, environmentId?: string): Promise<ModelsView>;
   syncBuiltinModels(): Promise<ModelSyncResult>;
   modelProviders(cwd: string): Promise<ModelProviderInfo[]>;
   providerModels(cwd: string, providerId: string): Promise<ProviderModelInfo[]>;

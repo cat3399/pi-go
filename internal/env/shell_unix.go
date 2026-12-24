@@ -1,13 +1,13 @@
 //go:build !windows
 
-package tool
+package env
 
 import (
 	"fmt"
 	"os"
 )
 
-func resolveShell(customPath string, request RunRequest) (shellConfig, error) {
+func resolveShell(customPath, workingDir string, environment []string) (shellConfig, error) {
 	if customPath != "" {
 		if err := existingShell(customPath); err != nil {
 			return shellConfig{}, err
@@ -17,11 +17,14 @@ func resolveShell(customPath string, request RunRequest) (shellConfig, error) {
 	if executableAt("/bin/bash") {
 		return shellConfig{path: "/bin/bash", arguments: []string{"-c"}}, nil
 	}
-	if path, ok := lookPathInEnvironment("bash", request.environment, request.workingDir, false); ok {
+	if path, ok := lookPathInEnvironment("bash", environment, workingDir, false); ok {
 		return shellConfig{path: path, arguments: []string{"-c"}}, nil
 	}
-	if path, ok := lookPathInEnvironment("sh", request.environment, request.workingDir, false); ok {
+	if path, ok := lookPathInEnvironment("sh", environment, workingDir, false); ok {
 		return shellConfig{path: path, arguments: []string{"-c"}}, nil
+	}
+	if executableAt("/bin/sh") {
+		return shellConfig{path: "/bin/sh", arguments: []string{"-c"}}, nil
 	}
 	return shellConfig{}, fmt.Errorf("no bash or sh shell found")
 }

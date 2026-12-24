@@ -39,7 +39,7 @@ func (s *Service) ReadLiveSession(id string) (LiveSnapshot, bool, error) {
 		state, err := current.ReadSnapshot()
 		promptRunning := managed.session.promptRunning()
 		headerEnvID := env.NormalizeID(current.EnvironmentID())
-		activeEnvID, activeCWD := current.ActiveEnvironment()
+		activeEnvID, activeCWD := state.Execution.EnvironmentID, state.Execution.CWD
 		activeEnvID = env.NormalizeID(activeEnvID)
 		if activeCWD == "" {
 			activeCWD = state.History.Info.Cwd

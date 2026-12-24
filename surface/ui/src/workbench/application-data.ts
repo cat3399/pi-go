@@ -1377,7 +1377,7 @@ export class ApplicationDataStore {
       this.cache.invalidate((key) => {
         const [kind, scope, id] = JSON.parse(key);
         if (kind !== "configuration") return false;
-        if (scope === "models") return Boolean(event.models) && (!cwd || projectMatches(cwd, { cwd: id, projectRoot: id } as SessionInfo));
+        if (scope === "models" || scope.startsWith("models:")) return Boolean(event.models) && (!cwd || projectMatches(cwd, { cwd: id, projectRoot: id } as SessionInfo));
         const owner = this.session(id)?.metadata.info;
         return Boolean(event.resources) && (!cwd || !owner || projectMatches(cwd, owner));
       });

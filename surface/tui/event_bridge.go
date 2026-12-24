@@ -241,12 +241,12 @@ func loadCommandsCmd(ctx context.Context, api application.API, sessionID string,
 func loadModelSelectorCmd(
 	ctx context.Context,
 	api application.API,
-	cwd, sessionID string,
+	envID, cwd, sessionID string,
 	sessionGeneration, selectorGeneration uint64,
 	kind selectorKind,
 ) tea.Cmd {
 	return func() tea.Msg {
-		models, err := api.ListModels(ctx, cwd)
+		models, err := api.ListWorkspaceModels(ctx, env.NormalizeID(envID), cwd)
 		return selectorLoadedMsg{
 			kind: kind, selectorGeneration: selectorGeneration,
 			sessionID: sessionID, sessionGeneration: sessionGeneration,

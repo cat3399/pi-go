@@ -14,6 +14,7 @@ import (
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/control"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/session"
 )
 
@@ -120,10 +121,7 @@ func (s *Service) CreateWorkerPairingToken(ctx context.Context, cfg env.Config) 
 	return s.envs.SaveAndCreatePairingToken(cfg)
 }
 
-func isActiveEnvOffline(envs *env.Manager, activeEnvID string, sessionOffline bool) bool {
-	if sessionOffline {
-		return true
-	}
+func externalEnvironmentOffline(envs *env.Manager, activeEnvID string) bool {
 	normID := env.NormalizeID(activeEnvID)
 	if envs == nil || normID == env.LocalID {
 		return false
@@ -132,7 +130,7 @@ func isActiveEnvOffline(envs *env.Manager, activeEnvID string, sessionOffline bo
 	if !ok {
 		return true
 	}
-	return info.Status == env.StatusOffline
+	return info.Status == env.StatusOffline || info.Status == env.StatusError
 }
 
 // ExecuteControl runs an in-process internal/control command (env, session,
@@ -179,6 +177,9 @@ func (s *Service) ExecuteControl(ctx context.Context, sessionID string, args []s
 	}
 	if trimmedID := strings.TrimSpace(sessionID); trimmedID != "" {
 		access, disableEnvSwitch := s.controlSessionDeps(trimmedID)
+		if access == nil {
+			return "", fmt.Errorf("%w: %q", ErrSessionUnavailable, trimmedID)
+		}
 		deps.Session = access
 		deps.DisableEnvSwitch = disableEnvSwitch
 	}
@@ -247,8 +248,8 @@ func (s *Service) controlSessionDeps(sessionID string) (control.SessionAccess, b
 			return &serviceReadonlyControlSession{service: s, info: b.Info}, true
 		}
 	}
-	if info, found, err := s.findSession(sessionID); err == nil && found {
-		return &serviceReadonlyControlSession{service: s, info: discoveredSessionInfo(info, nil)}, true
+	if snapshot, err := s.ReadSessionMetadata(sessionID); err == nil {
+		return &serviceReadonlyControlSession{service: s, info: snapshot.Info, activeID: snapshot.ActiveEnvironmentID, activeCWD: snapshot.ActiveCWD, interruption: snapshot.Interruption}, true
 	}
 	return nil, false
 }
@@ -275,6 +276,12 @@ func (a *serviceExternalControlSession) ActiveEnvironment() (string, string) {
 		return env.LocalID, ""
 	}
 	return env.NormalizeID(a.ext.view.binding.Info.EnvironmentID), a.ext.view.binding.Info.CWD
+}
+
+// External runtimes own their own execution context. The bridge supports
+// explicit, stateless environment commands only.
+func (a *serviceExternalControlSession) AdmitExecution(ctx context.Context) (context.Context, error) {
+	return ctx, nil
 }
 
 func (a *serviceExternalControlSession) SwitchEnvironment(context.Context, string, string) (agent.EnvironmentChangeResult, error) {
@@ -327,8 +334,9 @@ func (a *serviceExternalControlSession) LiveInfo() control.SessionLiveInfo {
 }
 
 type serviceReadonlyControlSession struct {
-	service *Service
-	info    SessionInfo
+	activeID, activeCWD, interruption string
+	service                           *Service
+	info                              SessionInfo
 }
 
 func (a *serviceReadonlyControlSession) SessionID() string { return a.info.ID }
@@ -336,10 +344,19 @@ func (a *serviceReadonlyControlSession) EnvironmentID() string {
 	return env.NormalizeID(a.info.EnvironmentID)
 }
 func (a *serviceReadonlyControlSession) ActiveEnvironment() (string, string) {
+	if a.activeID != "" {
+		return a.activeID, a.activeCWD
+	}
 	return env.NormalizeID(a.info.EnvironmentID), a.info.CWD
 }
 func (a *serviceReadonlyControlSession) SwitchEnvironment(context.Context, string, string) (agent.EnvironmentChangeResult, error) {
 	return agent.EnvironmentChangeResult{}, errors.New("session is not currently active")
+}
+func (a *serviceReadonlyControlSession) AdmitExecution(ctx context.Context) (context.Context, error) {
+	if a.interruption != "" {
+		return ctx, fmt.Errorf("%w: %s. Explicitly select an environment with env use", env.ErrOffline, a.interruption)
+	}
+	return ctx, nil
 }
 func (a *serviceReadonlyControlSession) ContextStatus() (agent.ContextStatus, error) {
 	return agent.ContextStatus{}, errors.New("session is not currently active")
@@ -352,13 +369,14 @@ func (a *serviceReadonlyControlSession) ReadHistoryView(query session.HistoryVie
 }
 func (a *serviceReadonlyControlSession) LiveInfo() control.SessionLiveInfo {
 	envID := env.NormalizeID(a.info.EnvironmentID)
+	activeID, cwd := a.ActiveEnvironment()
 	return control.SessionLiveInfo{
 		SessionID:           a.info.ID,
 		EnvironmentID:       envID,
-		ActiveEnvironmentID: envID,
-		ActiveCWD:           a.info.CWD,
-		SessionName:         a.info.Name,
-		MessageCount:        a.info.MessageCount,
+		ActiveEnvironmentID: activeID,
+		ActiveCWD:           cwd, ActiveOffline: a.interruption != "", ActiveOfflineReason: a.interruption,
+		SessionName:  a.info.Name,
+		MessageCount: a.info.MessageCount,
 	}
 }
 
@@ -417,29 +435,11 @@ func validateCWDWithDriver(ctx context.Context, normID string, driver env.Driver
 			return "", "", errors.New("cwd is required")
 		}
 	}
-	fio := driver.FileIO()
-	if fio == nil {
-		return "", "", fmt.Errorf("%w: environment %q does not support file inspection", env.ErrUnsupported, normID)
+	target, err := env.ResolveTarget(ctx, driver, "", value)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return "", "", fmt.Errorf("directory does not exist: %s", value)
 	}
-	style := driver.PathStyle()
-	resolved, err := env.ResolveEnvPath(ctx, driver, "", value)
-	if err != nil {
-		return "", "", err
-	}
-	if !env.IsAbsPath(style, resolved) {
-		return "", "", fmt.Errorf("cwd must be an absolute path on environment %q: %s", normID, value)
-	}
-	info, err := fio.Stat(ctx, resolved)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("directory does not exist: %s", value)
-		}
-		return "", "", err
-	}
-	if !info.IsDir {
-		return "", "", fmt.Errorf("path is not a directory: %s", value)
-	}
-	return resolved, style, nil
+	return target.CWD, target.PathStyle, err
 }
 
 // envPathStyleNoIO resolves the PathStyle for envID with strictly zero network
@@ -533,6 +533,7 @@ func runEnvArgs(ctx context.Context, driver env.Driver, cwd string, timeout time
 		Args:       append([]string(nil), args...),
 		WorkingDir: cwd,
 		EnvOverlay: []string{"LC_ALL=C"},
+		UnsetEnv:   product.SessionEnvKeys(),
 		StdoutOnly: stdoutOnly,
 	}, func(chunk []byte) error {
 		if maxBytes > 0 && buf.Len()+len(chunk) > maxBytes {
@@ -555,9 +556,7 @@ func runEnvArgs(ctx context.Context, driver env.Driver, cwd string, timeout time
 }
 
 func runGitRawInEnv(ctx context.Context, driver env.Driver, cwd string, maxBytes int, args ...string) ([]byte, error) {
-	if driver == nil || driver.Kind() == env.DriverLocal {
-		return runGitRaw(ctx, cwd, maxBytes, args...)
-	}
+
 	argv := make([]string, 0, len(args)+1)
 	argv = append(argv, "git")
 	argv = append(argv, args...)

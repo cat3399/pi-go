@@ -1,4 +1,4 @@
-package tool
+package env
 
 import "testing"
 

@@ -11,6 +11,7 @@ import {
 export interface EnvironmentSwitchPanelProps {
   environments: EnvironmentInfo[];
   activeEnvironmentId: string;
+  interrupted?: boolean;
   sessionEnvironmentId?: string;
   targetEnvironmentId: string;
   targetCwd: string;
@@ -70,6 +71,7 @@ export function EnvironmentSwitchPanel(props: EnvironmentSwitchPanelProps) {
         <div className="pi-env-panel-title">执行环境</div>
       )}
 
+      {props.interrupted && <p className="pi-env-switcher-hint" role="status">执行已暂停。请重新选择当前环境或切换到其他环境。</p>}
       {props.hasActiveSession && sessionOriginEnv !== activeEnvId && (
         <p className="pi-env-panel-origin">
           原会话环境：{environmentDisplayName(props.environments, sessionOriginEnv)}
@@ -169,7 +171,7 @@ export function EnvironmentSwitchPanel(props: EnvironmentSwitchPanelProps) {
         <button type="button" disabled={switching} onClick={props.onCancel}>取消</button>
         <button type="submit" className="pi-env-primary-btn" disabled={!canSwitch}>
           {switching && <LoaderCircle size={13} className="pi-loading-spinner" />}
-          <span>{switching ? "切换中…" : "切换环境"}</span>
+          <span>{switching ? "切换中…" : props.interrupted && activeEnvId === targetEnvId ? "重新选择" : "切换环境"}</span>
         </button>
       </div>
     </form>

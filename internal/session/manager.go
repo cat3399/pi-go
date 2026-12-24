@@ -891,10 +891,22 @@ func (m *SessionManager) cloneBranchedManagerLocked(ctx context.Context, leafID 
 		parentID, hasParent = id, true
 	}
 	next := newVolatileSession(header, retained, m.runtime)
+	// A normal branch clone has no explicit destination. It inherits the
+	// session-wide interruption even if its selected path predates the loss.
+	m.store.mu.RLock()
+	execution := m.executionLocked(m.store, m.store.leaf)
+	m.store.mu.RUnlock()
+	if execution.Interruption != "" {
+		if _, err := next.appendGeneratedPayload(ctx, nil, false, interruptionPayload(header.ID(), execution.Target.EnvironmentID, execution.Interruption)); err != nil {
+			return nil, err
+		}
+		retained = next.Entries()
+	}
+	flush := m.persist && (execution.Interruption != "" || managerHasAssistant(retained))
 	newFile := ""
 	if m.persist {
 		newFile = filepath.Join(m.sessionDir, managerSessionFilename(header.Timestamp(), header.ID()))
-		if managerHasAssistant(retained) {
+		if flush {
 			durable, err := createSessionSnapshot(newFile, header, retained, m.runtime)
 			if err != nil {
 				return nil, err
@@ -904,7 +916,7 @@ func (m *SessionManager) cloneBranchedManagerLocked(ctx context.Context, leafID 
 	}
 	return &SessionManager{
 		cwd: m.cwd, envID: m.envIDLocked(), pathStyle: m.pathStyle, sessionDir: m.sessionDir, sessionFile: newFile,
-		persist: m.persist, flushed: m.persist && managerHasAssistant(retained),
+		persist: m.persist, flushed: flush,
 		runtime: m.runtime, store: next,
 	}, nil
 }

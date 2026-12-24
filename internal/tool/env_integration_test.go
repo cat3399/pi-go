@@ -2217,3 +2217,13 @@ func TestTerminalToolLocalTerminalUsesCoreHintWhenActiveEnvRemote(t *testing.T) 
 		t.Fatalf("local terminal read after remote switch leaked Core host path %q:\n%s", logPath, switchedReadRes.Text)
 	}
 }
+
+func TestMissingRemoteDriverCannotSelectLocal(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := NewBash(BashOptions{WorkingDir: dir, EnvID: "missing"}); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("bash: %v", err)
+	}
+	if _, err := NewFilesystemSuite(FilesystemOptions{WorkingDir: dir, EnvID: "missing"}); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("filesystem: %v", err)
+	}
+}

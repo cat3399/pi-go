@@ -14,20 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/product"
 )
-
-var strippedSessionEnvironment = map[string]struct{}{
-	"PI_EXECUTABLE":        {},
-	"PI_SESSION_ID":        {},
-	"PI_SESSION_FILE":      {},
-	"PI_SESSION_ENDPOINT":  {},
-	"PI_SESSION_TOKEN":     {},
-	"PI_SESSION_AGENT_DIR": {},
-	"PI_ENVIRONMENT_ID":    {},
-	"PI_PROVIDER":          {},
-	"PI_MODEL":             {},
-	"PI_REASONING_LEVEL":   {},
-}
 
 const BashToolName = "bash"
 
@@ -40,6 +28,7 @@ type BashOptions struct {
 	Runner            Runner
 	ShellPath         string
 	CommandPrefix     string
+	StandalonePrefix  string
 	ArtifactDirectory string
 	MaxOutputLines    int
 	MaxOutputBytes    int
@@ -48,19 +37,20 @@ type BashOptions struct {
 // Bash is the production built-in Bash tool. It owns immutable execution
 // configuration but no agent or session state.
 type Bash struct {
-	workingDir     string
-	rawWorkingDir  string
-	environment    []string
-	hasExplicitEnv bool
-	env            env.Driver
-	envResolver    func(ctx context.Context) (env.Driver, error)
-	envID          string
-	runner         Runner
-	shellPath      string
-	commandPrefix  string
-	store          artifactFactory
-	maxLines       int
-	maxBytes       int
+	workingDir       string
+	rawWorkingDir    string
+	environment      []string
+	hasExplicitEnv   bool
+	env              env.Driver
+	envResolver      func(ctx context.Context) (env.Driver, error)
+	envID            string
+	runner           Runner
+	shellPath        string
+	commandPrefix    string
+	standalonePrefix string
+	store            artifactFactory
+	maxLines         int
+	maxBytes         int
 }
 
 func NewBash(options BashOptions) (*Bash, error) {
@@ -80,6 +70,9 @@ func NewBash(options BashOptions) (*Bash, error) {
 		return nil, err
 	}
 
+	if options.EnvResolver == nil && options.Env == nil && env.NormalizeID(options.EnvID) != env.LocalID {
+		return nil, fmt.Errorf("%w: missing driver for %q", env.ErrOffline, options.EnvID)
+	}
 	initialDriver := options.Env
 	deferred := initialDriver == nil && options.EnvResolver != nil
 	knownRemote := isRemoteEnv(initialDriver) ||
@@ -178,41 +171,42 @@ func NewBash(options BashOptions) (*Bash, error) {
 	}
 
 	return &Bash{
-		workingDir:     workingDir,
-		rawWorkingDir:  options.WorkingDir,
-		environment:    environment,
-		hasExplicitEnv: options.Environment != nil,
-		env:            initialDriver,
-		envResolver:    options.EnvResolver,
-		envID:          strings.TrimSpace(options.EnvID),
-		runner:         options.Runner,
-		shellPath:      shellPath,
-		commandPrefix:  options.CommandPrefix,
-		store:          store,
-		maxLines:       maxLines,
-		maxBytes:       maxBytes,
+		workingDir:       workingDir,
+		rawWorkingDir:    options.WorkingDir,
+		environment:      environment,
+		hasExplicitEnv:   options.Environment != nil,
+		env:              initialDriver,
+		envResolver:      options.EnvResolver,
+		envID:            strings.TrimSpace(options.EnvID),
+		runner:           options.Runner,
+		shellPath:        shellPath,
+		commandPrefix:    options.CommandPrefix,
+		standalonePrefix: options.StandalonePrefix,
+		store:            store,
+		maxLines:         maxLines,
+		maxBytes:         maxBytes,
 	}, nil
 }
 
 func (b *Bash) resolveDriver(ctx context.Context) (env.Driver, error) {
-	if b.envResolver != nil {
-		driver, err := b.envResolver(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if driver == nil {
-			return nil, fmt.Errorf("%w: resolved environment driver is nil", env.ErrInvalidConfig)
-		}
-		return driver, nil
+	return resolveToolDriver(ctx, b.env, b.envResolver, b.envID)
+}
+
+// A long-lived tool registry keeps the local settings. A remote call
+// must never inherit those options, even when the primary workspace is local.
+func (b *Bash) forTarget(ctx context.Context, driver env.Driver) *Bash {
+	target, ok := env.TargetFrom(ctx)
+	if !ok || b.envResolver == nil || target.EnvironmentID != driver.ID() {
+		return b
 	}
-	if b.env != nil {
-		return b.env, nil
+	copy := *b
+	copy.envID = target.EnvironmentID
+	copy.workingDir, copy.rawWorkingDir = target.CWD, target.CWD
+	if isRemoteEnv(driver) {
+		copy.environment, copy.runner = nil, nil
+		copy.shellPath, copy.commandPrefix, copy.standalonePrefix = "", "", ""
 	}
-	return env.NewLocalDriver(env.Config{
-		ID:         env.LocalID,
-		Driver:     env.DriverLocal,
-		DefaultCWD: b.workingDir,
-	}), nil
+	return &copy
 }
 
 func (b *Bash) WorkingDir() string {
@@ -289,6 +283,7 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 		return failure.Result(), failure
 	}
 
+	b = b.forTarget(ctx, driver)
 	resolved, err := b.resolveExecutionForDriver(driver, cloneBashExecutionContext(execution))
 	if err != nil {
 		kind := FailureInvalidInput
@@ -350,7 +345,7 @@ func (b *Bash) ExecuteWithContext(ctx context.Context, input BashInput, executio
 			CommandPrefix:  b.commandPrefix,
 			InheritHostEnv: false,
 			BaseEnv:        resolved.baseEnv,
-			UnsetEnv:       strippedSessionEnvKeys(),
+			UnsetEnv:       product.SessionEnvKeys(),
 			EnvOverlay:     resolved.envOverlay,
 		}
 		status, runErr = execOnEnvDriver(runContext, driver, execReq, state.append)
@@ -479,11 +474,11 @@ func snapshotBashEnvironment(source []string) ([]string, error) {
 		if strings.IndexByte(entry, 0) >= 0 {
 			return nil, fmt.Errorf("%w: environment entry %d contains NUL", ErrInvalidBashOptions, index)
 		}
-		key, _, ok := splitEnvironmentEntry(entry)
+		key, _, ok := env.SplitEnvEntry(entry)
 		if !ok || key == "" {
 			return nil, fmt.Errorf("%w: environment entry %d is malformed", ErrInvalidBashOptions, index)
 		}
-		if !isStrippedSessionEnvFold(key, foldCase) {
+		if !product.IsSessionEnv(key, foldCase) {
 			snapshot = append(snapshot, entry)
 		}
 	}

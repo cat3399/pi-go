@@ -13,10 +13,6 @@ type environmentSwitchWithSource interface {
 	SwitchEnvironmentWithSource(ctx context.Context, envID, cwd, source string) (agent.EnvironmentChangeResult, error)
 }
 
-type environmentOfflineReporter interface {
-	ActiveEnvironmentOffline() (bool, string)
-}
-
 type agentSessionAccess struct {
 	loadSession     func() *agent.AgentSession
 	fallbackManager *session.SessionManager
@@ -112,6 +108,13 @@ func switchSessionEnvironment(ctx context.Context, target any, envID, cwd string
 	return agent.EnvironmentChangeResult{}, errors.New("session does not support environment switching")
 }
 
+func (a *agentSessionAccess) AdmitExecution(ctx context.Context) (context.Context, error) {
+	if current := a.current(); current != nil {
+		return current.AdmitExecution(ctx)
+	}
+	return ctx, errors.New("session is not initialized")
+}
+
 func (a *agentSessionAccess) ContextStatus() (agent.ContextStatus, error) {
 	current := a.current()
 	if current == nil {
@@ -160,20 +163,11 @@ func (a *agentSessionAccess) LiveInfo() SessionLiveInfo {
 		}
 	}
 	state := current.State()
-	activeEnvID, activeCWD := a.ActiveEnvironment()
-	var (
-		sessionID string
-		name      string
-		pathStyle env.PathStyle
-	)
-	if mgr := current.SessionManager(); mgr != nil {
-		sessionID = mgr.SessionID()
-		name, _ = mgr.SessionName()
-		mgrEnvID, _, mgrStyle := mgr.ActiveEnvironment()
-		if env.NormalizeID(mgrEnvID) == activeEnvID {
-			pathStyle = mgrStyle
-		}
-	}
+	execution := current.ExecutionState()
+	activeEnvID, activeCWD, pathStyle := execution.EnvironmentID, execution.CWD, execution.PathStyle
+	mgr := current.SessionManager()
+	sessionID := mgr.SessionID()
+	name, _ := mgr.SessionName()
 	info := SessionLiveInfo{
 		SessionID:           sessionID,
 		EnvironmentID:       env.NormalizeID(current.EnvironmentID()),
@@ -189,9 +183,7 @@ func (a *agentSessionAccess) LiveInfo() SessionLiveInfo {
 		info.Provider = state.Model.Provider()
 		info.Model = state.Model.ID()
 	}
-	if reporter, ok := any(current).(environmentOfflineReporter); ok {
-		info.ActiveOffline, info.ActiveOfflineReason = reporter.ActiveEnvironmentOffline()
-	}
+	info.ActiveOffline, info.ActiveOfflineReason = execution.Interrupted, execution.Reason
 	if usage, ok, err := current.GetContextUsage(); err == nil && ok {
 		copyUsage := usage
 		info.ContextUsage = &copyUsage

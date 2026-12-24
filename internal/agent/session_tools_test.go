@@ -141,7 +141,7 @@ func (e namedTagExec) ExecuteNamed(context.Context, string, string, []byte, func
 	return ToolOutput{Text: e.name}, nil
 }
 
-func TestRecoverOfflineEnvironmentGuardsConcurrentSwitchEnvironment(t *testing.T) {
+func TestSuspendedEnvironmentReloadGuardsConcurrentSwitch(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	manager, err := session.InMemorySessionManager(cwd, session.NewSessionOptions{})
@@ -194,7 +194,9 @@ func TestRecoverOfflineEnvironmentGuardsConcurrentSwitchEnvironment(t *testing.T
 			}, nil
 		},
 		ReloadTools: func(context.Context) (ToolRuntime, error) {
-			if reloadCalls.Add(1) == 1 {
+			if reloadCalls.Add(1) != 1 {
+				return ToolRuntime{Executor: switchedLocalExec, Tools: []provider.ToolDefinition{workDef}}, nil
+			} else {
 				close(reloadStarted)
 				<-switchDone
 			}
@@ -217,17 +219,21 @@ func TestRecoverOfflineEnvironmentGuardsConcurrentSwitchEnvironment(t *testing.T
 	}
 	done := make(chan turnRes, 1)
 	go func() {
-		snap, prepErr := coordinator.prepareTurn(ctx, TurnContext{})
+		prepErr := coordinator.Reload(ctx, ReloadOptions{})
+		snap, snapErr := coordinator.prepareTurn(ctx, TurnContext{})
+		if prepErr == nil {
+			prepErr = snapErr
+		}
 		done <- turnRes{snapshot: snap, err: prepErr}
 	}()
 
 	select {
 	case <-reloadStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("ReloadTools did not start during prepareTurn")
+		t.Fatal("ReloadTools did not start during reload")
 	}
 
-	// Switch to local while reconnect recovery for worker-1 is still in flight!
+	// Switch to local while a registry refresh for worker-1 is still in flight!
 	if _, err := coordinator.SwitchEnvironment(ctx, env.LocalID, cwd); err != nil {
 		t.Fatalf("concurrent SwitchEnvironment: %v", err)
 	}

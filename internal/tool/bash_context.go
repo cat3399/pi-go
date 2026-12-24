@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/product"
 )
 
 // BashSessionEnvironment is the per-call session metadata and pi-go executable
@@ -158,7 +159,7 @@ func (b *Bash) resolveExecutionForDriver(driver env.Driver, execution BashExecut
 		shellPath = filepath.Clean(filepath.Join(baseDir, shellPath))
 	}
 
-	overlay := make(map[string]string, len(execution.Environment)+len(strippedSessionEnvironment))
+	overlay := make(map[string]string, len(execution.Environment)+6)
 	if session := execution.SessionEnvironment; session != nil {
 		values := []struct {
 			name  string
@@ -175,7 +176,7 @@ func (b *Bash) resolveExecutionForDriver(driver env.Driver, execution BashExecut
 			if item.value == "" {
 				continue
 			}
-			if remote && isRemoteStrippedSessionEnv(item.name, foldCase) {
+			if remote && product.CoreOnlyEnv(item.name, foldCase) {
 				continue
 			}
 			if err := validateExecutionText(item.name, item.value); err != nil {
@@ -191,7 +192,7 @@ func (b *Bash) resolveExecutionForDriver(driver env.Driver, execution BashExecut
 		if err := validateExecutionText("environment value for "+key, value); err != nil {
 			return resolvedBashExecution{}, err
 		}
-		if remote && isRemoteStrippedSessionEnv(key, foldCase) {
+		if remote && product.CoreOnlyEnv(key, foldCase) {
 			continue
 		}
 		overlay[key] = value
@@ -284,7 +285,7 @@ func overlayEnvironmentFold(base []string, overlay map[string]string, foldCase b
 	for _, key := range keys {
 		filtered := result[:0]
 		for _, entry := range result {
-			existing, _, ok := splitEnvironmentEntry(entry)
+			existing, _, ok := env.SplitEnvEntry(entry)
 			if ok && (existing == key || foldCase && strings.EqualFold(existing, key)) {
 				continue
 			}
@@ -304,7 +305,7 @@ func overlayEnvironmentEntriesFold(base []string, overlay []string, foldCase boo
 	}
 	overlayMap := make(map[string]string, len(overlay))
 	for _, entry := range overlay {
-		key, value, ok := splitEnvironmentEntry(entry)
+		key, value, ok := env.SplitEnvEntry(entry)
 		if !ok {
 			continue
 		}

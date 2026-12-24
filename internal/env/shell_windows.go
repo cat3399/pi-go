@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package env
 
 import (
 	"fmt"
@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-func resolveShell(customPath string, request RunRequest) (shellConfig, error) {
+func resolveShell(customPath, workingDir string, environment []string) (shellConfig, error) {
 	if customPath != "" {
 		if err := existingShell(customPath); err != nil {
 			return shellConfig{}, err
@@ -19,7 +19,7 @@ func resolveShell(customPath string, request RunRequest) (shellConfig, error) {
 
 	var searched []string
 	for _, variable := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-		if root, ok := environmentValue(request.environment, variable, true); ok && root != "" {
+		if root, ok := environmentValue(environment, variable, true); ok && root != "" {
 			path := filepath.Join(root, "Git", "bin", "bash.exe")
 			searched = append(searched, path)
 			if executableAt(path) {
@@ -27,10 +27,13 @@ func resolveShell(customPath string, request RunRequest) (shellConfig, error) {
 			}
 		}
 	}
-	if path, ok := lookPathInEnvironment("bash.exe", request.environment, request.workingDir, true); ok {
+	if path, ok := lookPathInEnvironment("bash.exe", environment, workingDir, true); ok {
 		return windowsBashConfig(path), nil
 	}
-	return shellConfig{}, fmt.Errorf("no bash shell found; searched Git Bash paths: %s", strings.Join(searched, ", "))
+	if path, ok := lookPathInEnvironment("cmd.exe", environment, workingDir, true); ok {
+		return shellConfig{path: path, arguments: []string{"/C"}}, nil
+	}
+	return shellConfig{}, fmt.Errorf("no shell found, searched Git Bash paths %s", strings.Join(searched, ", "))
 }
 
 func windowsBashConfig(path string) shellConfig {

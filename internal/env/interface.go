@@ -94,14 +94,20 @@ type PTYSession interface {
 	Wait() (ExitStatus, error)
 }
 
-type Driver interface {
+// FileSource permits project discovery without granting process or PTY access.
+// A known, unavailable workspace retains its identity but has no FileIO.
+type FileSource interface {
 	ID() string
 	Kind() DriverKind
 	SnapshotInfo() Info
 	PathStyle() PathStyle
+	FileIO() FileIO
+}
+
+type Driver interface {
+	FileSource
 	Exec(ctx context.Context, req ExecRequest, sink OutputSink) (ExitStatus, error)
 	OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession, error)
-	FileIO() FileIO
 	Ping(ctx context.Context) (Info, error)
 	Close() error
 }
@@ -316,6 +322,21 @@ func (c *ctxCountingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// shellOptions resolves request overrides before driver defaults. Worker
+// forwards these fields separately and the executing host applies the prefix.
+func (r ExecRequest) shellOptions(shell, prefix string) (string, string) {
+	if len(r.Args) > 0 {
+		return "", ""
+	}
+	if r.ShellPath != "" {
+		shell = r.ShellPath
+	}
+	if r.CommandPrefix != "" {
+		prefix = r.CommandPrefix
+	}
+	return shell, prefix
+}
+
 func prependCommandPrefix(prefix, cmd string) string {
 	if prefix == "" {
 		return cmd
@@ -372,7 +393,7 @@ func filterUnsetEnv(entries []string, unsetEnv []string, foldCase bool) []string
 	}
 	out := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		k, _, ok := splitEnvEntry(entry)
+		k, _, ok := SplitEnvEntry(entry)
 		if !ok {
 			continue
 		}
@@ -399,7 +420,7 @@ func dedupeEnv(entries []string, foldCase bool) []string {
 	index := make(map[string]int, len(entries))
 	items := make([]item, 0, len(entries))
 	for _, entry := range entries {
-		k, _, ok := splitEnvEntry(entry)
+		k, _, ok := SplitEnvEntry(entry)
 		if !ok {
 			continue
 		}
@@ -421,7 +442,7 @@ func dedupeEnv(entries []string, foldCase bool) []string {
 	return out
 }
 
-func splitEnvEntry(entry string) (string, string, bool) {
+func SplitEnvEntry(entry string) (string, string, bool) {
 	if entry == "" {
 		return "", "", false
 	}

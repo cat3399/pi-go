@@ -18,46 +18,6 @@ func configureExecProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func killProcessTree(proc *os.Process) error {
-	if proc == nil || proc.Pid <= 0 {
-		return nil
-	}
-	groupErr := syscall.Kill(-proc.Pid, syscall.SIGKILL)
-	if groupErr == nil || errors.Is(groupErr, syscall.ESRCH) {
-		return nil
-	}
-	directErr := proc.Kill()
-	if directErr == nil || errors.Is(directErr, os.ErrProcessDone) {
-		return nil
-	}
-	return errors.Join(groupErr, directErr)
-}
-
-func openRegularLocalReadFile(path string) (*os.File, os.FileInfo, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("%w: %s (%s)", ErrNotRegularFile, path, info.Mode().Type())
-	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	file := os.NewFile(uintptr(fd), path)
-	opened, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return nil, nil, err
-	}
-	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		_ = file.Close()
-		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
-	}
-	return file, opened, nil
-}
-
 type pollableUnixPTY struct {
 	pty.UnixPty
 	file *os.File
@@ -112,30 +72,6 @@ func terminateLocalPTY(term pty.Pty, proc *os.Process) {
 	_ = unix.Kill(-proc.Pid, unix.SIGHUP)
 	time.Sleep(50 * time.Millisecond)
 	_ = unix.Kill(-proc.Pid, unix.SIGKILL)
-}
-
-func resolveLocalShell(custom string, env []string) (string, []string, error) {
-	if custom != "" {
-		if info, err := os.Stat(custom); err != nil {
-			return "", nil, fmt.Errorf("shell %q: %w", custom, err)
-		} else if info.IsDir() {
-			return "", nil, fmt.Errorf("shell %q is a directory", custom)
-		}
-		return custom, []string{"-c"}, nil
-	}
-	if isExecutableFile("/bin/bash") {
-		return "/bin/bash", []string{"-c"}, nil
-	}
-	if p, err := exec.LookPath("bash"); err == nil {
-		return p, []string{"-c"}, nil
-	}
-	if isExecutableFile("/bin/sh") {
-		return "/bin/sh", []string{"-c"}, nil
-	}
-	if p, err := exec.LookPath("sh"); err == nil {
-		return p, []string{"-c"}, nil
-	}
-	return "", nil, errors.New("no bash or sh shell found")
 }
 
 func resolveLocalPTYShell(custom string, env []string) (string, []string, error) {

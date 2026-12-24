@@ -34,51 +34,21 @@ func TestOperationsNeverCreateAnImplicitTerminal(t *testing.T) {
 	}
 }
 
-func TestBuildEnvironmentStripsStaleSessionVariablesAndAppliesOverlay(t *testing.T) {
-	base := []string{
-		"KEEP=value",
-		"PI_EXECUTABLE=stale-bin",
-		"PI_SESSION_ID=stale-id",
-		"PI_SESSION_FILE=stale-file",
-		"PI_SESSION_ENDPOINT=stale-endpoint",
-		"PI_SESSION_TOKEN=stale-token",
-		"PI_SESSION_AGENT_DIR=stale-dir",
-		"PI_PROVIDER=stale-provider",
-		"PI_MODEL=stale-model",
-		"PI_REASONING_LEVEL=stale-reasoning",
-		"OVERRIDE=old",
-	}
-	toMap := func(entries []string) map[string]string {
-		out := make(map[string]string, len(entries))
+func TestTerminalOverlaySeparatesUserAndAgentMetadata(t *testing.T) {
+	cfg := map[string]string{"KEEP": "value", "OVERRIDE": "old", "PI_MODEL": "stale", "PI_SESSION_TOKEN": "secret"}
+	overlay := map[string]string{"OVERRIDE": "new", "PI_SESSION_ID": "sess-1", "PI_EXECUTABLE": "/bin/pi-go", "PI_SESSION_TOKEN": "secret"}
+	for _, remote := range []bool{true, false} {
+		entries := terminalOverlay(cfg, overlay, false, remote)
+		values := map[string]string{}
 		for _, entry := range entries {
-			key, value, _ := strings.Cut(entry, "=")
-			out[key] = value
+			k, v, _ := strings.Cut(entry, "=")
+			values[k] = v
 		}
-		return out
-	}
-
-	userEnv := toMap(buildEnvironment(base, nil))
-	if userEnv["KEEP"] != "value" || userEnv["OVERRIDE"] != "old" {
-		t.Fatalf("base entries missing: %v", userEnv)
-	}
-	for name := range strippedSessionEnvironment {
-		if _, exists := userEnv[name]; exists {
-			t.Fatalf("stale session variable %s leaked into user terminal environment", name)
+		if values["KEEP"] != "value" || values["OVERRIDE"] != "new" || values["PI_MODEL"] != "" || values["PI_SESSION_ID"] != "sess-1" {
+			t.Fatalf("unexpected metadata %v", values)
 		}
-	}
-
-	agentEnv := toMap(buildEnvironment(base, map[string]string{
-		"PI_EXECUTABLE":        "/bin/pi-go",
-		"PI_SESSION_ID":        "sess-1",
-		"PI_SESSION_AGENT_DIR": "/tmp/agent",
-		"OVERRIDE":             "new",
-	}))
-	if agentEnv["PI_EXECUTABLE"] != "/bin/pi-go" || agentEnv["PI_SESSION_ID"] != "sess-1" || agentEnv["PI_SESSION_AGENT_DIR"] != "/tmp/agent" || agentEnv["OVERRIDE"] != "new" {
-		t.Fatalf("overlay not applied cleanly: %v", agentEnv)
-	}
-	for _, omitted := range []string{"PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL", "PI_SESSION_ENDPOINT", "PI_SESSION_TOKEN"} {
-		if _, exists := agentEnv[omitted]; exists {
-			t.Fatalf("unexpected variable %s present in agent terminal environment", omitted)
+		if (values["PI_SESSION_TOKEN"] == "secret") == remote || (values["PI_EXECUTABLE"] != "") == remote {
+			t.Fatalf("unexpected Core metadata for remote=%t: %v", remote, values)
 		}
 	}
 }

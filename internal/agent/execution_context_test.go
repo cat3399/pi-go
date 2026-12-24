@@ -177,15 +177,18 @@ func TestExecutionEnvironmentNoticeTurn1ManualSwitchAndKVCacheStability(t *testi
 		}
 	}
 
-	// req[3], req[4]: after manual switch to oci, exactly 1 oci notice total (and no duplicate on req[4]).
-	wantOCI := "[Execution environment]\nActive: oci (ssh, linux/arm64, posix)\nWorking directory: /srv/app"
+	// req[3], req[4]: after manual switch to oci, exactly 1 explicit user-switch oci notice BEFORE "third prompt on oci" (and no duplicate on req[4]).
+	wantOCI := "[Execution environment]\nUser switched execution environment: local (" + manager.Cwd() + ") -> oci (/srv/app) [ssh, linux/arm64, posix]"
 	for i := 3; i < 5; i++ {
 		txt := contextRequestText(t, reqs[i])
 		if got := executionEnvNoticeCount(t, reqs[i]); got != 1 {
 			t.Fatalf("req[%d] notice count = %d, want 1\n%s", i, got, txt)
 		}
 		if strings.Count(txt, wantOCI) != 1 {
-			t.Fatalf("req[%d] expected exactly 1 oci notice %q:\n%s", i, wantOCI, txt)
+			t.Fatalf("req[%d] expected exactly 1 user-switch oci notice %q:\n%s", i, wantOCI, txt)
+		}
+		if strings.Index(txt, wantOCI) > strings.Index(txt, "[User]: third prompt on oci") {
+			t.Fatalf("req[%d] expected execution environment notice BEFORE user prompt:\n%s", i, txt)
 		}
 	}
 
@@ -299,16 +302,115 @@ func TestExecutionEnvironmentNoticeMidRunSwitchAndPlatformOmission(t *testing.T)
 	if executionEnvNoticeCount(t, reqs[0]) != 0 {
 		t.Fatalf("turn 1 notice count = %d, want 0 for plain untouched local", executionEnvNoticeCount(t, reqs[0]))
 	}
-	if executionEnvNoticeCount(t, reqs[1]) != 1 {
-		t.Fatalf("turn 2 notice count = %d, want 1", executionEnvNoticeCount(t, reqs[1]))
+	// Agent self-switch via env use already carries target metadata in its tool result,
+	// so Turn 2 and Turn 3 emit ZERO duplicate [Execution environment] user messages.
+	if executionEnvNoticeCount(t, reqs[1]) != 0 {
+		t.Fatalf("turn 2 after agent env use should not emit duplicate notice, got %d:\n%s", executionEnvNoticeCount(t, reqs[1]), contextRequestText(t, reqs[1]))
 	}
-	wantOCI := "[Execution environment]\nActive: oci (ssh, posix)\nWorking directory: /srv/app"
-	if !strings.Contains(contextRequestText(t, reqs[1]), wantOCI) {
-		t.Fatalf("turn 2 missing formatted oci notice %q:\n%s", wantOCI, contextRequestText(t, reqs[1]))
+	if executionEnvNoticeCount(t, reqs[2]) != 0 {
+		t.Fatalf("turn 3 notice count = %d, want 0", executionEnvNoticeCount(t, reqs[2]))
 	}
-	// Turn 3 remains on oci -> zero extra notice!
-	if executionEnvNoticeCount(t, reqs[2]) != 1 {
-		t.Fatalf("turn 3 notice count = %d, want 1", executionEnvNoticeCount(t, reqs[2]))
+}
+
+func TestExecutionEnvironmentNoticeBounceAgentThenUserBackToLocal(t *testing.T) {
+	ctx := context.Background()
+	manager := newSessionManager(t)
+	model := sessionTestModel(t)
+
+	switchCall1, _ := llm.NewToolCallBlock("c-sw1", "pi-go", []byte(`{}`))
+	turnSw1, err := newAssistantToolUseMessage([]llm.AssistantBlock{switchCall1}, mustUsage(t, 100, 10), agentTestEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switchCall2, _ := llm.NewToolCallBlock("c-sw2", "pi-go", []byte(`{}`))
+	turnSw2, err := newAssistantToolUseMessage([]llm.AssistantBlock{switchCall2}, mustUsage(t, 100, 10), agentTestEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripted := newScriptedProvider(t,
+		turnSw1,
+		mustTextTerminal(t, "now on oci 1"),
+		mustTextTerminal(t, "back on local 1"),
+		turnSw2,
+		mustTextTerminal(t, "now on oci 2"),
+		mustTextTerminal(t, "back on local 2"),
+	)
+	piDef, _ := provider.NewToolDefinition("pi-go", "pi-go", false, []byte(`{"type":"object"}`))
+
+	var s *agent.AgentSession
+	toolExec := &taggedNamedTool{
+		tag: "both",
+		fn: func(callCtx context.Context, _, _ string, _ []byte) (agent.ToolOutput, error) {
+			res, err := s.SwitchEnvironmentWithSource(callCtx, "oci", "/srv/app", "agent")
+			if err != nil || res.State != "accepted" {
+				return agent.ToolOutput{}, err
+			}
+			return agent.ToolOutput{Text: "Switched active environment to oci"}, nil
+		},
+	}
+	s, err = agent.NewSession(agent.SessionConfig{
+		Provider:       scripted,
+		SessionManager: manager,
+		Model:          model,
+		Tool:           toolExec,
+		Tools:          []provider.ToolDefinition{piDef},
+		ResolveExecutionEnvironment: func() agent.ExecutionEnvironmentInfo {
+			id, cwd := s.ActiveEnvironment()
+			if id == "oci" {
+				return agent.ExecutionEnvironmentInfo{ID: id, Driver: env.DriverSSH, OS: "linux", Arch: "arm64", PathStyle: env.PathStylePOSIX, CWD: cwd}
+			}
+			return agent.ExecutionEnvironmentInfo{ID: id, Driver: env.DriverLocal, OS: "darwin", Arch: "arm64", PathStyle: env.PathStylePOSIX, CWD: cwd}
+		},
+		EnvironmentSwitcher: func(_ context.Context, envID, cwd string) (agent.EnvironmentSwitchTarget, error) {
+			return agent.EnvironmentSwitchTarget{EnvironmentID: envID, CWD: cwd, PathStyle: env.PathStylePOSIX, Executor: toolExec}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+
+	// Run 1: Agent switches local -> oci (0 notices).
+	if _, err := s.Run(ctx, "agent go oci 1"); err != nil {
+		t.Fatal(err)
+	}
+	// User manually switches oci -> local (must emit explicit user switch BEFORE user prompt).
+	if _, err := s.SwitchEnvironmentWithSource(ctx, env.LocalID, manager.Cwd(), "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(ctx, "user back local 1"); err != nil {
+		t.Fatal(err)
+	}
+	// Run 3: Agent switches local -> oci again (still 1 notice total in messages, no duplicate).
+	if _, err := s.Run(ctx, "agent go oci 2"); err != nil {
+		t.Fatal(err)
+	}
+	// User manually switches oci -> local AGAIN (must NOT be swallowed even though last notice in messages was local!).
+	if _, err := s.SwitchEnvironmentWithSource(ctx, env.LocalID, manager.Cwd(), "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Run(ctx, "user back local 2"); err != nil {
+		t.Fatal(err)
+	}
+
+	reqs := scripted.Requests()
+	if len(reqs) != 6 {
+		t.Fatalf("requests = %d, want 6", len(reqs))
+	}
+	wantBackLocal := "[Execution environment]\nUser switched execution environment: oci (/srv/app) -> local (" + manager.Cwd() + ") [local, darwin/arm64, posix]"
+	if executionEnvNoticeCount(t, reqs[1]) != 0 {
+		t.Fatalf("req[1] after agent switch 1 should have 0 notices:\n%s", contextRequestText(t, reqs[1]))
+	}
+	txt2 := contextRequestText(t, reqs[2])
+	if executionEnvNoticeCount(t, reqs[2]) != 1 || !strings.Contains(txt2, wantBackLocal) || strings.Index(txt2, wantBackLocal) > strings.Index(txt2, "[User]: user back local 1") {
+		t.Fatalf("req[2] missing pre-user switch back to local:\n%s", txt2)
+	}
+	if executionEnvNoticeCount(t, reqs[4]) != 1 {
+		t.Fatalf("req[4] after agent switch 2 should stay at 1 notice:\n%s", contextRequestText(t, reqs[4]))
+	}
+	txt5 := contextRequestText(t, reqs[5])
+	if executionEnvNoticeCount(t, reqs[5]) != 2 || strings.Count(txt5, wantBackLocal) != 2 || strings.LastIndex(txt5, wantBackLocal) > strings.Index(txt5, "[User]: user back local 2") {
+		t.Fatalf("req[5] swallowed second user switch back to local or misplaced it:\n%s", txt5)
 	}
 }
 
@@ -405,7 +507,7 @@ func TestExecutionEnvironmentNoticePostHandoffAndReopen(t *testing.T) {
 	if executionEnvNoticeCount(t, reqs[1]) != 1 {
 		t.Fatalf("post-handoff turn 2 notice count = %d, want 1\n%s", executionEnvNoticeCount(t, reqs[1]), contextRequestText(t, reqs[1]))
 	}
-	if !strings.Contains(contextRequestText(t, reqs[1]), "Active: oci (ssh, linux/arm64, posix)") {
+	if !strings.Contains(contextRequestText(t, reqs[1]), "Current: oci (ssh, linux/arm64, posix)") {
 		t.Fatalf("post-handoff turn 2 missing oci notice:\n%s", contextRequestText(t, reqs[1]))
 	}
 	// Turn 3: still in post-handoff window -> still 1 notice (cache-stable).
@@ -490,7 +592,7 @@ func TestExecutionEnvironmentNoticeOfflineOpenNavigateTreeAndRecovery(t *testing
 		tag: "local",
 		fn: func(callCtx context.Context, _, name string, _ []byte) (agent.ToolOutput, error) {
 			if name == "pi-go" {
-				res, err := s.SwitchEnvironment(callCtx, env.LocalID, manager.Cwd())
+				res, err := s.SwitchEnvironmentWithSource(callCtx, env.LocalID, manager.Cwd(), "agent")
 				if err != nil {
 					return agent.ToolOutput{}, err
 				}
@@ -569,17 +671,18 @@ func TestExecutionEnvironmentNoticeOfflineOpenNavigateTreeAndRecovery(t *testing
 	if len(reqs) != 3 {
 		t.Fatalf("requests = %d, want 3", len(reqs))
 	}
-	wantOffline := "[Execution environment]\nActive: oci (offline: ssh host unreachable)\nWorking directory: /srv/app\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments."
-	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(contextRequestText(t, reqs[0]), wantOffline) {
-		t.Fatalf("req[0] missing offline notice:\n%s", contextRequestText(t, reqs[0]))
+	wantOffline := "[Execution environment]\noci is currently offline (ssh host unreachable)\nWorking directory: /srv/app\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments."
+	req0Text := contextRequestText(t, reqs[0])
+	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(req0Text, wantOffline) || strings.Index(req0Text, wantOffline) > strings.Index(req0Text, "[User]: check status") {
+		t.Fatalf("req[0] missing pre-user offline notice:\n%s", req0Text)
 	}
 	// req[1] (still offline before pi-go commits): zero duplicate offline notice!
 	if executionEnvNoticeCount(t, reqs[1]) != 1 {
 		t.Fatalf("req[1] duplicated offline notice:\n%s", contextRequestText(t, reqs[1]))
 	}
-	// req[2] (after recovery to local): appends online local notice!
-	if executionEnvNoticeCount(t, reqs[2]) != 2 || !strings.Contains(contextRequestText(t, reqs[2]), "Active: local (local, darwin/arm64, posix)") {
-		t.Fatalf("req[2] missing online local notice after recovery:\n%s", contextRequestText(t, reqs[2]))
+	// req[2] (after agent's own pi-go env use local): agent already acknowledged recovery via tool result, no redundant notice!
+	if executionEnvNoticeCount(t, reqs[2]) != 1 {
+		t.Fatalf("req[2] after agent env use recovery should not duplicate notice:\n%s", contextRequestText(t, reqs[2]))
 	}
 }
 
@@ -683,10 +786,10 @@ func TestExecutionEnvironmentNoticeAfterNavigateTreeOnlineAndOffline(t *testing.
 	if len(reqs) != 2 {
 		t.Fatalf("requests = %d, want 2", len(reqs))
 	}
-	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(contextRequestText(t, reqs[0]), "Active: oci (ssh, linux/arm64, posix)") {
+	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(contextRequestText(t, reqs[0]), "Current: oci (ssh, linux/arm64, posix)") {
 		t.Fatalf("online NavigateTree request missing online oci notice:\n%s", contextRequestText(t, reqs[0]))
 	}
-	if executionEnvNoticeCount(t, reqs[1]) != 1 || !strings.Contains(contextRequestText(t, reqs[1]), "Active: oci (offline: worker disconnected)") {
+	if executionEnvNoticeCount(t, reqs[1]) != 1 || !strings.Contains(contextRequestText(t, reqs[1]), "oci is currently offline (worker disconnected)") {
 		t.Fatalf("offline NavigateTree request missing offline oci notice:\n%s", contextRequestText(t, reqs[1]))
 	}
 }
@@ -757,11 +860,11 @@ func TestGenerateSessionTitleDoesNotEmitExecutionNoticeOrMutateParentSession(t *
 	}
 	// The title request (req[1]) must NOT have had an oci notice appended!
 	reqs := scripted.Requests()
-	if strings.Contains(contextRequestText(t, reqs[1]), "Active: oci") {
+	if strings.Contains(contextRequestText(t, reqs[1]), "Current: oci") {
 		t.Fatalf("GenerateSessionTitle unexpectedly triggered oci execution-context notice:\n%s", contextRequestText(t, reqs[1]))
 	}
 
-	// Next real turn MUST now emit the oci notice cleanly!
+	// Next real turn MUST now emit the oci notice cleanly BEFORE "continue on oci"!
 	if _, err := s.Run(ctx, "continue on oci"); err != nil {
 		t.Fatal(err)
 	}
@@ -769,8 +872,9 @@ func TestGenerateSessionTitleDoesNotEmitExecutionNoticeOrMutateParentSession(t *
 	if len(reqs) != 3 {
 		t.Fatalf("requests = %d, want 3", len(reqs))
 	}
-	if !strings.Contains(contextRequestText(t, reqs[2]), "Active: oci (ssh, linux/arm64, posix)") {
-		t.Fatalf("real turn after GenerateSessionTitle missing oci notice:\n%s", contextRequestText(t, reqs[2]))
+	req2Text := contextRequestText(t, reqs[2])
+	if !strings.Contains(req2Text, "Current: oci (ssh, linux/arm64, posix)") || strings.Index(req2Text, "Current: oci") > strings.Index(req2Text, "[User]: continue on oci") {
+		t.Fatalf("real turn after GenerateSessionTitle missing pre-user oci notice:\n%s", req2Text)
 	}
 }
 

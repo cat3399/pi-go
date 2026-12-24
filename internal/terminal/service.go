@@ -18,40 +18,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/artifact"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/product"
 )
-
-var strippedSessionEnvironment = map[string]struct{}{
-	"PI_EXECUTABLE":        {},
-	"PI_SESSION_ID":        {},
-	"PI_SESSION_FILE":      {},
-	"PI_SESSION_ENDPOINT":  {},
-	"PI_SESSION_TOKEN":     {},
-	"PI_SESSION_AGENT_DIR": {},
-	"PI_ENVIRONMENT_ID":    {},
-	"PI_PROVIDER":          {},
-	"PI_MODEL":             {},
-	"PI_REASONING_LEVEL":   {},
-}
-
-// remoteStrippedSessionEnvironment lists Core-host-local paths and loopback
-// session credentials that must never be forwarded to a remote environment.
-var remoteStrippedSessionEnvironment = map[string]struct{}{
-	"PI_EXECUTABLE":        {},
-	"PI_SESSION_FILE":      {},
-	"PI_SESSION_ENDPOINT":  {},
-	"PI_SESSION_TOKEN":     {},
-	"PI_SESSION_AGENT_DIR": {},
-}
-
-func strippedSessionEnvKeys() []string {
-	keys := make([]string, 0, len(strippedSessionEnvironment))
-	for k := range strippedSessionEnvironment {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
 
 type Service struct {
 	mu        sync.Mutex
@@ -431,6 +401,9 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 	} else if defaults.Env != nil {
 		driver = defaults.Env
 	} else {
+		if targetEnvID != env.LocalID {
+			return nil, fmt.Errorf("%w: missing terminal driver for %q", env.ErrOffline, targetEnvID)
+		}
 		driver = env.NewLocalDriver(env.Config{
 			ID:         targetEnvID,
 			Driver:     env.DriverLocal,
@@ -439,6 +412,9 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 		})
 	}
 
+	if driver.ID() != targetEnvID {
+		return nil, fmt.Errorf("%w: terminal requested %q, resolved %q", env.ErrInvalidConfig, targetEnvID, driver.ID())
+	}
 	remote := driver.Kind() != env.DriverLocal
 	style := driver.PathStyle()
 	info := driver.SnapshotInfo()
@@ -495,7 +471,7 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 	ptyOpts := env.PTYOptions{
 		WorkingDir: cwd,
 		ShellPath:  shell,
-		UnsetEnv:   strippedSessionEnvKeys(),
+		UnsetEnv:   product.SessionEnvKeys(),
 		Cols:       cols,
 		Rows:       rows,
 	}
@@ -504,7 +480,7 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 		// defaults.Environment to a remote environment PTY.
 		ptyOpts.InheritHostEnv = false
 		ptyOpts.BaseEnv = nil
-		ptyOpts.EnvOverlay = buildRemoteEnvironment(info.Config.Env, req.Environment, foldCase)
+		ptyOpts.EnvOverlay = terminalOverlay(info.Config.Env, req.Environment, foldCase, true)
 	} else {
 		if defaults.Environment != nil {
 			ptyOpts.InheritHostEnv = false
@@ -513,7 +489,7 @@ func (s *Service) start(ctx context.Context, req Request, actor Actor) (*termina
 			ptyOpts.InheritHostEnv = true
 			ptyOpts.BaseEnv = nil
 		}
-		ptyOpts.EnvOverlay = buildLocalTerminalOverlay(req.Environment, foldCase)
+		ptyOpts.EnvOverlay = terminalOverlay(nil, req.Environment, foldCase, false)
 	}
 
 	session, err := driver.OpenPTY(ctx, ptyOpts)
@@ -602,68 +578,11 @@ func lookupEnv(entries []string, name string, foldCase bool) string {
 	return val
 }
 
-func buildLocalTerminalOverlay(reqOverlay map[string]string, foldCase bool) []string {
-	merged := make(map[string]string, len(reqOverlay)+2)
-	canonicalKey := make(map[string]string, len(reqOverlay)+2)
-	put := func(key, value string) {
-		lookup := key
-		if foldCase {
-			lookup = strings.ToLower(key)
-		}
-		canonicalKey[lookup] = key
-		merged[lookup] = value
-	}
-	if len(reqOverlay) > 0 {
-		keys := make([]string, 0, len(reqOverlay))
-		for k := range reqOverlay {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			put(k, reqOverlay[k])
-		}
-	}
-	termKey := "TERM"
-	colorTermKey := "COLORTERM"
-	if foldCase {
-		termKey = "term"
-		colorTermKey = "colorterm"
-	}
-	if _, ok := merged[termKey]; !ok {
-		put("TERM", "xterm-256color")
-	}
-	if _, ok := merged[colorTermKey]; !ok {
-		put("COLORTERM", "truecolor")
-	}
-	lookups := make([]string, 0, len(merged))
-	for lookup := range merged {
-		lookups = append(lookups, lookup)
-	}
-	sort.Strings(lookups)
-	result := make([]string, 0, len(lookups))
-	for _, lookup := range lookups {
-		result = append(result, canonicalKey[lookup]+"="+merged[lookup])
-	}
-	return result
-}
-
 func (s *Service) createLogFile(id string) (*os.File, error) {
-	dir := strings.TrimSpace(s.options.ArtifactDir)
-	if dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-	} else {
-		var err error
-		dir, err = os.MkdirTemp("", "pi-terminal-")
-		if err != nil {
-			return nil, err
-		}
-	}
-	return os.OpenFile(filepath.Join(dir, id+".log"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	return artifact.CreateLog(strings.TrimSpace(s.options.ArtifactDir), id)
 }
 
-func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]string, foldCase bool) []string {
+func terminalOverlay(cfgEnv map[string]string, reqOverlay map[string]string, foldCase, remote bool) []string {
 	merged := make(map[string]string, len(cfgEnv)+len(reqOverlay)+2)
 	canonicalKey := make(map[string]string, len(cfgEnv)+len(reqOverlay)+2)
 	put := func(key, value string) {
@@ -687,7 +606,7 @@ func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]stri
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if isStrippedSessionEnvFold(k, foldCase) || isRemoteStrippedSessionEnv(k, foldCase) {
+			if product.IsSessionEnv(k, foldCase) {
 				continue
 			}
 			put(k, cfgEnv[k])
@@ -700,7 +619,7 @@ func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]stri
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if isRemoteStrippedSessionEnv(k, foldCase) {
+			if remote && product.CoreOnlyEnv(k, foldCase) {
 				continue
 			}
 			put(k, reqOverlay[k])
@@ -728,80 +647,6 @@ func buildRemoteEnvironment(cfgEnv map[string]string, reqOverlay map[string]stri
 		result = append(result, canonicalKey[lookup]+"="+merged[lookup])
 	}
 	return result
-}
-
-func isRemoteStrippedSessionEnv(key string, foldCase bool) bool {
-	if _, ok := remoteStrippedSessionEnvironment[key]; ok {
-		return true
-	}
-	if foldCase {
-		for name := range remoteStrippedSessionEnvironment {
-			if strings.EqualFold(key, name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func buildEnvironment(base []string, overlay map[string]string) []string {
-	if base == nil {
-		base = os.Environ()
-	}
-	result := make([]string, 0, len(base)+len(overlay)+2)
-	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok && (isStrippedSessionEnv(key) || hasEnvKey(overlay, key)) {
-			continue
-		}
-		result = append(result, entry)
-	}
-	if len(overlay) > 0 {
-		keys := make([]string, 0, len(overlay))
-		for key := range overlay {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			result = append(result, key+"="+overlay[key])
-		}
-	}
-	return append(result, "TERM=xterm-256color", "COLORTERM=truecolor")
-}
-
-func isStrippedSessionEnv(key string) bool {
-	return isStrippedSessionEnvFold(key, runtime.GOOS == "windows")
-}
-
-func isStrippedSessionEnvFold(key string, foldCase bool) bool {
-	if _, ok := strippedSessionEnvironment[key]; ok {
-		return true
-	}
-	if foldCase {
-		for name := range strippedSessionEnvironment {
-			if strings.EqualFold(key, name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasEnvKey(values map[string]string, key string) bool {
-	if len(values) == 0 {
-		return false
-	}
-	if _, ok := values[key]; ok {
-		return true
-	}
-	if runtime.GOOS == "windows" {
-		for candidate := range values {
-			if strings.EqualFold(candidate, key) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (t *terminal) snapshot() Info {

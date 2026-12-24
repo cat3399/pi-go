@@ -21,6 +21,7 @@ export interface TopbarActionsMenuProps {
   showEnvironment: boolean;
   environments: EnvironmentInfo[];
   activeEnvironmentId: string;
+  interrupted?: boolean;
   sessionEnvironmentId?: string;
   workingDirectory: string;
   hasActiveSession: boolean;
@@ -43,7 +44,7 @@ export function TopbarActionsMenu(props: TopbarActionsMenuProps) {
   const envLabel = environmentDisplayName(props.environments, activeEnvId);
   const cwdTail = environmentPathTail(props.workingDirectory);
   const fullEnvTooltip = props.workingDirectory ? `${envLabel}:${props.workingDirectory}` : envLabel;
-  const status: EnvironmentStatus = resolveEnvironmentStatus(activeEnv, activeEnvId);
+  const status: EnvironmentStatus = props.interrupted ? "offline" : resolveEnvironmentStatus(activeEnv, activeEnvId);
   const remoteActive = isRemoteEnvironment(activeEnvId);
   const showStatusDot = props.showEnvironment && (remoteActive || status === "error" || status === "offline");
 
@@ -140,7 +141,7 @@ export function TopbarActionsMenu(props: TopbarActionsMenuProps) {
               >
                 <span className="pi-topbar-menu-row-main">
                   {remoteActive ? <Server size={15} strokeWidth={1.8} aria-hidden="true" /> : <Laptop size={15} strokeWidth={1.8} aria-hidden="true" />}
-                  <span>执行环境</span>
+                  <span>{props.interrupted ? "执行已暂停" : "执行环境"}</span>
                 </span>
                 <span className="pi-topbar-menu-row-meta">
                   <span className={`pi-env-dot is-${status}`} aria-hidden="true" />
@@ -154,6 +155,7 @@ export function TopbarActionsMenu(props: TopbarActionsMenuProps) {
           <EnvironmentSwitchPanel
             environments={props.environments}
             activeEnvironmentId={activeEnvId}
+            interrupted={props.interrupted}
             sessionEnvironmentId={props.sessionEnvironmentId}
             targetEnvironmentId={targetEnvId}
             targetCwd={targetCwd}

@@ -18,7 +18,7 @@ func TestEnvExecOutputBufferSpillCapUTF8AndGiantSingleLine(t *testing.T) {
 
 	// 1. Hard spill cap (e.g. 1024 bytes) caps disk artifact cleanly while keeping
 	// tail display and exact Core artifact continuation hint.
-	buf := newEnvExecOutputBuffer(50, 512, 1024, true)
+	buf := newEnvExecOutputBuffer(50, 512, 1024, artifactDir)
 	// Multi-byte UTF-8 rune ("世" = 0xe4 0xb8 0x96) split across chunks.
 	var streamed strings.Builder
 	streamed.WriteString(buf.append([]byte("hello \xe4\xb8")))
@@ -31,18 +31,18 @@ func TestEnvExecOutputBufferSpillCapUTF8AndGiantSingleLine(t *testing.T) {
 	if !strings.HasPrefix(streamed.String(), "hello 世\n") {
 		t.Fatalf("split UTF-8 rune corrupted: %q", streamed.String()[:min(32, len(streamed.String()))])
 	}
-	if !buf.spillCapped {
-		t.Fatal("expected spillCapped=true when exceeding maxSpillBytes")
+	if !buf.Capped() || buf.Path() == "" {
+		t.Fatal("expected streaming archive before finalization")
 	}
-	if buf.spillBuf.Len() != 1024 {
-		t.Fatalf("spillBuf length = %d, want exact cap 1024", buf.spillBuf.Len())
+	if info, err := os.Stat(buf.Path()); err != nil || info.Size() != 1024 {
+		t.Fatalf("spill file before close: %v %v", info, err)
 	}
 
-	out := buf.finalize(artifactDir)
+	out := buf.finalize()
 	if len(out) > 512 {
 		t.Fatalf("finalized output exceeded maxBytes 512: got %d", len(out))
 	}
-	if !strings.Contains(out, "spill cap") || !strings.Contains(out, "Full output archived on Core as pi-control-") {
+	if !strings.Contains(out, "spill cap") || !strings.Contains(out, "Partial output archived on Core as pi-control-") {
 		t.Fatalf("finalized output missing cap notice or Core artifact hint:\n%s", out)
 	}
 	entries, err := os.ReadDir(artifactDir)
@@ -59,10 +59,10 @@ func TestEnvExecOutputBufferSpillCapUTF8AndGiantSingleLine(t *testing.T) {
 	if err := os.MkdirAll(giantArtifactDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	giant := newEnvExecOutputBuffer(20, 512, 64*1024, true)
+	giant := newEnvExecOutputBuffer(20, 512, 64*1024, giantArtifactDir)
 	giant.append([]byte(strings.Repeat("X", 2048) + "TAIL_MARKER\n"))
 	giant.finish()
-	giantOut := giant.finalize(giantArtifactDir)
+	giantOut := giant.finalize()
 	if !strings.Contains(giantOut, "TAIL_MARKER") {
 		t.Fatalf("giant single line with trailing newline lost tail:\n%s", giantOut)
 	}

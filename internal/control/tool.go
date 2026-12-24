@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/agent"
+	"github.com/cat3399/pi-go/internal/artifact"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/resource"
 	"github.com/cat3399/pi-go/internal/tool"
@@ -49,7 +50,8 @@ type controlToolExecutor struct {
 	deps Deps
 }
 
-func (e *controlToolExecutor) Name() string { return ToolName }
+func (e *controlToolExecutor) IsControlTool(name string) bool { return name == ToolName }
+func (e *controlToolExecutor) Name() string                   { return ToolName }
 
 func (e *controlToolExecutor) Supports(name string) bool {
 	return name == ToolName
@@ -103,7 +105,7 @@ func (e *controlToolExecutor) truncateControlOutput(output string) string {
 	if e.deps.Assets != nil {
 		artifactDir = e.deps.Assets.ArtifactDir()
 	}
-	fullPath, err := tool.WriteCoreArtifact(artifactDir, "pi-control-", []byte(output))
+	fullPath, err := artifact.Write(artifactDir, "pi-control-", []byte(output))
 	if err != nil {
 		// Fall back to bounded truncation without spill path if artifact store fails.
 		if len(output) > maxBytes {
@@ -135,15 +137,7 @@ func (e *controlToolExecutor) truncateControlOutput(output string) string {
 	ref := filepath.Base(fullPath)
 	return fmt.Sprintf(
 		"%s\n\n[Showing lines %d-%d of %d (%d bytes total). %s]",
-		shown, start+1, len(lines), len(lines), len(output), formatCoreArtifactHint(ref),
-	)
-}
-
-func formatCoreArtifactHint(ref string) string {
-	return fmt.Sprintf(
-		`Full output archived on Core as %s (read via pi-go tool args ["artifact", "read", %q, "--offset", "1", "--limit", "100"]).`,
-		ref,
-		ref,
+		shown, start+1, len(lines), len(lines), len(output), artifact.Hint(ref, false),
 	)
 }
 

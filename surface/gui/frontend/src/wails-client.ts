@@ -276,8 +276,8 @@ export class WailsApplicationClient implements ApplicationClient {
     return call("TestTranslation", JSON.stringify({ settings, sample }));
   }
 
-  models(cwd: string): Promise<ModelsView> {
-    return call("Models", cwd);
+  models(cwd: string, environmentId?: string): Promise<ModelsView> {
+    return call("WorkspaceModels", environmentId || "local", cwd);
   }
 
   syncBuiltinModels(): Promise<ModelSyncResult> { return call("SyncBuiltinModels"); }

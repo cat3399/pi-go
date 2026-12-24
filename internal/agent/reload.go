@@ -194,6 +194,7 @@ func (s *AgentSession) Reload(ctx context.Context, options ReloadOptions) error 
 	if err != nil {
 		return fmt.Errorf("reload active tools and system prompt: %w", err)
 	}
+	s.checkEnvironment()
 	if options.BeforeSessionStart != nil {
 		if err := options.BeforeSessionStart(ctx); err != nil {
 			return err

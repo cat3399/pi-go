@@ -46,7 +46,8 @@ func (r *ReadIndex) projectEntry(entry Entry, offset int64) Entry {
 	if entry.compaction != nil {
 		entry.compaction = &CompactionRecord{FirstKeptEntryID: entry.compaction.FirstKeptEntryID}
 	}
-	if _, label := entry.payload.(LabelPayload); !label && !handoff && !envChange {
+	custom, _ := entry.payload.(CustomPayload)
+	if _, label := entry.payload.(LabelPayload); !label && !handoff && !envChange && custom.CustomType != EnvironmentInterruptedType {
 		entry.payload = nil
 	}
 	entry.raw, entry.message, entry.diagnostics = nil, nil, nil

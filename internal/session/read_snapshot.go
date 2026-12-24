@@ -40,6 +40,7 @@ type ReadSnapshot struct {
 	Context     Context
 	Tree        []TreeNode
 	LatestUsage *AssistantUsage
+	Execution   Execution
 }
 
 // AssistantUsage is the latest successful, nonzero assistant usage on the
@@ -64,6 +65,7 @@ func (m *SessionManager) ReadSnapshot(options SnapshotOptions) (ReadSnapshot, er
 			}
 		}
 		result = metadata
+		result.Execution = m.executionLocked(store, leaf)
 		result.LatestUsage = store.latestAssistantUsageLocked(leaf)
 		if options.IncludeContext {
 			if leaf >= 0 {

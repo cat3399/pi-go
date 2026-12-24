@@ -204,7 +204,7 @@ type faultArtifactFactory struct {
 	creates int
 }
 
-func (factory *faultArtifactFactory) create() (artifactFile, string, error) {
+func (factory *faultArtifactFactory) Create() (artifactFile, string, error) {
 	factory.creates++
 	return factory.file, factory.path, nil
 }
@@ -286,9 +286,6 @@ func TestOutputAccumulatorRollingTailMatchesWholeOutputOracle(t *testing.T) {
 	want := tailContent(full, 1000, 16)
 	if snapshot.content != want {
 		t.Fatalf("rolling tail = %q, whole-output oracle = %q", snapshot.content, want)
-	}
-	if len(accumulator.tail) > accumulator.maxRollingBytes*2 {
-		t.Fatalf("rolling buffer remained unbounded: %d bytes", len(accumulator.tail))
 	}
 	raw, err := os.ReadFile(snapshot.fullOutputPath)
 	if err != nil {

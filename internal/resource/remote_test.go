@@ -696,7 +696,7 @@ func TestEnvResolverPrecedenceFreshDriverAndFaultIsolation(t *testing.T) {
 		AgentDir: agentDir,
 		HomeDir:  homeDir,
 		Env:      staleDrv,
-		EnvResolver: func(context.Context) (env.Driver, error) {
+		EnvResolver: func(context.Context) (env.FileSource, error) {
 			resolverCalls.Add(1)
 			mu.Lock()
 			defer mu.Unlock()
@@ -783,7 +783,7 @@ func TestEnvResolverPrecedenceFreshDriverAndFaultIsolation(t *testing.T) {
 		AgentDir:  agentDir,
 		HomeDir:   homeDir,
 		PathStyle: env.PathStyleWindows,
-		EnvResolver: func(context.Context) (env.Driver, error) {
+		EnvResolver: func(context.Context) (env.FileSource, error) {
 			return winDrv, nil
 		},
 	})

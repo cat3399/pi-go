@@ -1,6 +1,6 @@
 //go:build windows && (386 || arm)
 
-package tool
+package env
 
 // jobObjectBasicLimit mirrors JOBOBJECT_BASIC_LIMIT_INFORMATION. The trailing
 // padding is part of the Windows 32-bit ABI: the structure is padded to an

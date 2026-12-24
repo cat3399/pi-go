@@ -101,7 +101,7 @@ func (m *SessionManager) ReadHistoryView(query HistoryViewQuery) (HistoryView, e
 		}
 		headerEnvID := store.header.EnvironmentID()
 		activeEnvID := headerEnvID
-		activeCWD := store.header.WorkingDir()
+		activeCWD := source.Info.Cwd
 		result = HistoryView{
 			SessionID:           source.Info.ID,
 			LeafID:              anchor,

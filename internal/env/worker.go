@@ -424,6 +424,7 @@ func (c *workerHubConn) serve(ctx context.Context) error {
 
 // WorkerDriver represents a reverse-connected remote execution worker on the Hub.
 type WorkerDriver struct {
+	connectionEpoch
 	mu             sync.Mutex
 	configPushMu   sync.Mutex
 	cfg            Config
@@ -553,9 +554,12 @@ func (d *WorkerDriver) isOnline() bool {
 	return d.conn != nil && d.info.Status == StatusOnline && !d.closed
 }
 
-func (d *WorkerDriver) currentConn() (*workerHubConn, error) {
+func (d *WorkerDriver) currentConn(ctx context.Context) (*workerHubConn, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := checkBinding(ctx); err != nil {
+		return nil, err
+	}
 	if d.closed || d.conn == nil {
 		return nil, ErrOffline
 	}
@@ -701,6 +705,9 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 		}
 
 		old = d.conn
+		if old != nil {
+			d.invalidate()
+		}
 		d.conn = wc
 		if hello.OS != "" {
 			d.info.OS = hello.OS
@@ -742,6 +749,7 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 	d.mu.Lock()
 	replaced := d.conn != wc
 	if !replaced {
+		d.invalidate()
 		d.conn = nil
 		if serveErr != nil {
 			d.info.Status = StatusError
@@ -781,7 +789,7 @@ func (d *WorkerDriver) Ping(ctx context.Context) (Info, error) {
 	if err := ctx.Err(); err != nil {
 		return d.SnapshotInfo(), interruptedErr(ctx)
 	}
-	wc, err := d.currentConn()
+	wc, err := d.currentConn(ctx)
 	if err != nil {
 		return d.SnapshotInfo(), err
 	}
@@ -843,7 +851,7 @@ func (d *WorkerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	if err := ctx.Err(); err != nil {
 		return ExitStatus{}, interruptedErr(ctx)
 	}
-	wc, err := d.currentConn()
+	wc, err := d.currentConn(ctx)
 	if err != nil {
 		return ExitStatus{}, err
 	}
@@ -871,14 +879,7 @@ func (d *WorkerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	if len(req.Args) > 0 && strings.TrimSpace(req.Args[0]) == "" {
 		return ExitStatus{}, fmt.Errorf("%w: exec args[0] is empty", ErrInvalidConfig)
 	}
-	shellPath := req.ShellPath
-	if shellPath == "" {
-		shellPath = cfgShell
-	}
-	prefix := req.CommandPrefix
-	if prefix == "" {
-		prefix = cfgPrefix
-	}
+	shellPath, prefix := req.shellOptions(cfgShell, cfgPrefix)
 
 	streamID, st, err := wc.registerStream()
 	if err != nil {
@@ -958,7 +959,7 @@ func (d *WorkerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 	if err := ctx.Err(); err != nil {
 		return nil, interruptedErr(ctx)
 	}
-	wc, err := d.currentConn()
+	wc, err := d.currentConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1165,7 +1166,7 @@ func (f *workerFileIO) unaryRPC(ctx context.Context, req workerRPCRequest) (work
 			return workerRPCResponse{}, err
 		}
 	}
-	wc, err := f.driver.currentConn()
+	wc, err := f.driver.currentConn(ctx)
 	if err != nil {
 		return workerRPCResponse{}, err
 	}
@@ -1257,7 +1258,7 @@ func (f *workerFileIO) ReadDir(ctx context.Context, path string) ([]DirEntry, er
 	if err := f.driver.checkAllowedPath(path); err != nil {
 		return nil, err
 	}
-	wc, err := f.driver.currentConn()
+	wc, err := f.driver.currentConn(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1325,7 +1326,7 @@ func (f *workerFileIO) OpenRead(ctx context.Context, path string) (io.ReadCloser
 	if err := f.driver.checkAllowedPath(path); err != nil {
 		return nil, FileInfo{}, err
 	}
-	wc, err := f.driver.currentConn()
+	wc, err := f.driver.currentConn(ctx)
 	if err != nil {
 		return nil, FileInfo{}, err
 	}
@@ -1447,7 +1448,7 @@ func (f *workerFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader
 	if err := f.driver.checkAllowedPath(path); err != nil {
 		return err
 	}
-	wc, err := f.driver.currentConn()
+	wc, err := f.driver.currentConn(ctx)
 	if err != nil {
 		return err
 	}

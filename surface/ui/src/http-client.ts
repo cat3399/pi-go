@@ -463,8 +463,9 @@ export class RemoteApplicationClient implements ApplicationClient {
     return this.request("/api/v1/translation/test", { method: "POST", body: JSON.stringify({ settings, sample }) });
   }
 
-  models(cwd: string): Promise<ModelsView> {
+  models(cwd: string, environmentId?: string): Promise<ModelsView> {
     const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
     return this.request(`/api/v1/models?${query.toString()}`);
   }
 

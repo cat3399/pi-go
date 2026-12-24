@@ -470,8 +470,18 @@ func TestWorkerClientAutoReconnect(t *testing.T) {
 	mgr.mu.RLock()
 	wd := mgr.drivers["reconn-worker"].(*WorkerDriver)
 	mgr.mu.RUnlock()
-	if wc, err := wd.currentConn(); err == nil {
-		wc.close()
+	// The client's handshake ACK precedes publication on the Hub.
+	deadlineForDrop := time.Now().Add(5 * time.Second)
+	for {
+		wc, err := wd.currentConn(ctx)
+		if err == nil {
+			wc.close()
+			break
+		}
+		if time.Now().After(deadlineForDrop) {
+			t.Fatal("Hub never published initial worker connection")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// WorkerClient MUST reconnect automatically!

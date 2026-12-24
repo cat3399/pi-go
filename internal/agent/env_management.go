@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,7 +14,6 @@ import (
 )
 
 const (
-	controlToolName            = "pi-go"
 	executionContextCustomType = "pi-go.execution-context"
 )
 
@@ -35,10 +33,6 @@ type ExecutionEnvironmentInfo struct {
 
 func isExecutionEnvLiveOffline(info ExecutionEnvironmentInfo) bool {
 	return info.Offline || info.Status == env.StatusOffline || info.Status == env.StatusError
-}
-
-func isExecutionEnvLiveOnline(info ExecutionEnvironmentInfo) bool {
-	return !info.Offline && (info.Status == env.StatusOnline || info.Status == env.StatusReady)
 }
 
 type executionContextFingerprint struct {
@@ -78,8 +72,9 @@ type EnvironmentChangeResult struct {
 }
 
 // EnvironmentSwitchTarget contains the validated target environment metadata
-// and rebuilt execution runtime returned by an EnvironmentSwitcher.
+// and optional executor overrides for embedded sessions.
 type EnvironmentSwitchTarget struct {
+	Binding        env.Binding
 	EnvironmentID  string
 	CWD            string
 	PathStyle      env.PathStyle
@@ -90,15 +85,17 @@ type EnvironmentSwitchTarget struct {
 	OnCommit func()
 }
 
-// EnvironmentSwitcher resolves, validates, and rebuilds the tool execution
-// backend for a target execution environment and working directory without
-// altering the primary session's static SystemPrompt or resource anchors.
+// EnvironmentSwitcher validates an execution target once, before queuing or
+// committing it. Only OnCommit may publish changes to the live session.
 type EnvironmentSwitcher func(ctx context.Context, envID, cwd string) (EnvironmentSwitchTarget, error)
 
-// EnvironmentPreflight validates that a target environment and working
-// directory are reachable and valid before queuing a mid-turn switch,
-// returning the resolved working directory when available.
-type EnvironmentPreflight func(ctx context.Context, envID, cwd string) (resolvedCWD string, err error)
+type envTransitionRecord struct {
+	source  string // "user", "agent", "fork", ""
+	fromID  string
+	fromCWD string
+	toID    string
+	toCWD   string
+}
 
 type pendingEnvironmentChange struct {
 	envID   string
@@ -106,6 +103,7 @@ type pendingEnvironmentChange struct {
 	source  string
 	run     *sessionRun
 	started bool
+	target  EnvironmentSwitchTarget
 }
 
 // EnvironmentID returns the session header's primary environment identifier,
@@ -123,27 +121,18 @@ func (s *AgentSession) ActiveEnvironment() (envID string, cwd string) {
 	if s == nil {
 		return env.LocalID, ""
 	}
-	s.mu.RLock()
-	envID = s.activeEnvID
-	cwd = s.activeCWD
-	s.mu.RUnlock()
-	if envID == "" {
-		return env.LocalID, cwd
-	}
-	return envID, cwd
+	state := s.ExecutionState()
+	return state.EnvironmentID, state.CWD
 }
 
-// ActiveEnvironmentOffline reports whether the session's active execution
-// environment is currently in fail-closed offline mode and, if so, the reason.
-func (s *AgentSession) ActiveEnvironmentOffline() (offline bool, reason string) {
+// ActiveEnvironmentOffline includes suspended sessions even when a new
+// connection to the same environment is already available.
+func (s *AgentSession) ActiveEnvironmentOffline() (bool, string) {
 	if s == nil {
 		return false, ""
 	}
-	s.mu.RLock()
-	offline = s.activeEnvOffline
-	reason = s.activeEnvOfflineReason
-	s.mu.RUnlock()
-	return offline, reason
+	state := s.ExecutionState()
+	return state.Interrupted, state.Reason
 }
 
 func (s *AgentSession) currentEnvGeneration() uint64 {
@@ -160,18 +149,23 @@ func (s *AgentSession) liveExecutionEnvironment() (ExecutionEnvironmentInfo, boo
 	if s == nil {
 		return ExecutionEnvironmentInfo{}, false
 	}
-	s.mu.RLock()
 	resolver := s.resolveExecutionEnv
-	activeID := s.activeEnvID
-	activeCWD := s.activeCWD
-	activeStyle := s.activePathStyle
-	offline := s.activeEnvOffline
-	offlineReason := s.activeEnvOfflineReason
-	s.mu.RUnlock()
-	if resolver == nil {
+	state := s.ExecutionState()
+	activeID, activeCWD, activeStyle := state.EnvironmentID, state.CWD, state.PathStyle
+	offline, offlineReason := state.Interrupted, state.Reason
+	var info ExecutionEnvironmentInfo
+	if s.environments != nil {
+		snap, ok := s.environments.GetInfo(activeID)
+		info = ExecutionEnvironmentInfo{Driver: snap.Driver, OS: snap.OS, Arch: snap.Arch, PathStyle: snap.PathStyle, Status: snap.Status, OfflineReason: snap.LastError}
+		if !ok {
+			info.Offline = true
+			info.OfflineReason = "environment is not configured"
+		}
+	} else if resolver != nil {
+		info = resolver()
+	} else {
 		return ExecutionEnvironmentInfo{}, false
 	}
-	info := resolver()
 	if activeID != "" {
 		info.ID = env.NormalizeID(activeID)
 	} else {
@@ -209,128 +203,9 @@ func (s *AgentSession) liveExecutionEnvironment() (ExecutionEnvironmentInfo, boo
 	return info, true
 }
 
-// recoverOfflineEnvironmentIfReconnected automatically rebuilds live tool
-// executors before a turn when the session is in fail-closed offline mode but
-// the live execution environment resolver now reports the environment online or
-// ready. It is guarded by envGeneration against concurrent SwitchEnvironment.
-func (s *AgentSession) recoverOfflineEnvironmentIfReconnected(ctx context.Context, snapshot *TurnSnapshot) error {
-	if s == nil || s.loop == nil || isSkipExecutionEnvNotice(ctx) {
-		return nil
-	}
-	s.mu.RLock()
-	offline := s.activeEnvOffline
-	resolver := s.resolveExecutionEnv
-	reloadTools := s.reloadTools
-	s.mu.RUnlock()
-	if !offline || resolver == nil || reloadTools == nil {
-		return nil
-	}
-	if !isExecutionEnvLiveOnline(resolver()) {
-		return nil
-	}
-	const maxToolReloadAttempts = 4
-	refreshed := false
-	for attempt := 0; attempt < maxToolReloadAttempts; attempt++ {
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
-		beforeGen := s.currentEnvGeneration()
-		rebuilt, err := reloadTools(ctx)
-		if err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
-			// Recovery could not re-acquire the environment; keep fail-closed
-			// offline executors installed so the turn can still proceed (e.g.
-			// to switch environments via the pi-go control tool).
-			return nil
-		}
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
-		if !rebuilt.HasEnvAvailability {
-			if _, stillOfflineExec := rebuilt.Executor.(*offlineEnvironmentToolExecutor); !stillOfflineExec {
-				rebuilt.HasEnvAvailability = true
-				rebuilt.ActiveEnvOffline = false
-				rebuilt.ActiveEnvOfflineReason = ""
-			}
-		}
-		s.controlMu.Lock()
-		if s.currentEnvGeneration() != beforeGen {
-			s.controlMu.Unlock()
-			s.mu.RLock()
-			stillOffline := s.activeEnvOffline
-			s.mu.RUnlock()
-			if !stillOffline {
-				refreshed = true
-				break
-			}
-			if !isExecutionEnvLiveOnline(resolver()) {
-				return nil
-			}
-			continue
-		}
-		s.mu.RLock()
-		stillOffline := s.activeEnvOffline
-		s.mu.RUnlock()
-		if !stillOffline {
-			s.controlMu.Unlock()
-			refreshed = true
-			break
-		}
-		activeToolNames := s.ActiveToolNames()
-		pubErr := s.replaceToolRuntime(rebuilt, activeToolNames)
-		s.controlMu.Unlock()
-		if pubErr != nil {
-			if errors.Is(pubErr, ErrInvalidRun) {
-				return pubErr
-			}
-			return nil
-		}
-		refreshed = true
-		break
-	}
-	if !refreshed || snapshot == nil {
-		return nil
-	}
-	s.selectionMu.RLock()
-	state, executor := s.loop.runtimeSnapshot()
-	s.selectionMu.RUnlock()
-	snapshot.Tool = executor
-	snapshot.Tools = state.Tools()
-	snapshot.SystemPrompt = state.SystemPrompt()
-	s.lifecycleMu.Lock()
-	if s.run != nil && s.run.extensionSystemPrompt != nil {
-		snapshot.SystemPrompt = *s.run.extensionSystemPrompt
-	}
-	s.unlockLifecycle()
-	return nil
-}
-
 func (s *AgentSession) isPlainUntouchedLocalSession(info ExecutionEnvironmentInfo) bool {
-	if s == nil || info.Offline || info.ID != env.LocalID {
-		return false
-	}
-	if s.sessionManager == nil {
-		return false
-	}
-	if s.sessionManager.EnvironmentID() != env.LocalID {
-		return false
-	}
-	primaryCWD := strings.TrimSpace(s.sessionManager.Cwd())
-	if primaryCWD != "" && info.CWD != "" && primaryCWD != info.CWD {
-		return false
-	}
-	path, err := s.sessionManager.BranchPath("")
-	if err != nil {
-		return false
-	}
-	for _, entry := range path {
-		if _, ok := entry.EnvironmentChange(); ok {
-			return false
-		}
-	}
-	return true
+	return !info.Offline && info.ID == env.LocalID && s.EnvironmentID() == env.LocalID &&
+		!s.sessionManager.Execution().Changed && s.sessionManager.Cwd() == info.CWD
 }
 
 func lastExecutionContextFingerprint(messages []agentmsg.Message) (executionContextFingerprint, bool) {
@@ -348,21 +223,7 @@ func lastExecutionContextFingerprint(messages []agentmsg.Message) (executionCont
 	return executionContextFingerprint{}, false
 }
 
-func formatExecutionEnvironmentNotice(info ExecutionEnvironmentInfo) string {
-	var b strings.Builder
-	b.WriteString("[Execution environment]\n")
-	if info.Offline {
-		if info.OfflineReason != "" {
-			fmt.Fprintf(&b, "Active: %s (offline: %s)", info.ID, info.OfflineReason)
-		} else {
-			fmt.Fprintf(&b, "Active: %s (offline)", info.ID)
-		}
-		if info.CWD != "" {
-			fmt.Fprintf(&b, "\nWorking directory: %s", info.CWD)
-		}
-		b.WriteString("\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments.")
-		return b.String()
-	}
+func formatEnvMeta(info ExecutionEnvironmentInfo) string {
 	var meta []string
 	if info.Driver != "" {
 		meta = append(meta, string(info.Driver))
@@ -377,10 +238,74 @@ func formatExecutionEnvironmentNotice(info ExecutionEnvironmentInfo) string {
 	if info.PathStyle != "" {
 		meta = append(meta, string(info.PathStyle))
 	}
-	if len(meta) > 0 {
-		fmt.Fprintf(&b, "Active: %s (%s)", info.ID, strings.Join(meta, ", "))
+	return strings.Join(meta, ", ")
+}
+
+func formatEnvEndpoint(id, cwd string) string {
+	id = env.NormalizeID(id)
+	cwd = strings.TrimSpace(cwd)
+	if cwd != "" {
+		return fmt.Sprintf("%s (%s)", id, cwd)
+	}
+	return id
+}
+
+func formatExecutionEnvironmentNotice(
+	info ExecutionEnvironmentInfo,
+	prev executionContextFingerprint,
+	hasPrev bool,
+	transition *envTransitionRecord,
+) string {
+	var b strings.Builder
+	b.WriteString("[Execution environment]\n")
+	if info.Offline {
+		if info.Status == env.StatusReady || info.Status == env.StatusOnline {
+			fmt.Fprintf(&b, "Execution is suspended for %s. Explicitly select the environment again to resume.", info.ID)
+		} else if info.OfflineReason != "" {
+			fmt.Fprintf(&b, "%s is currently offline (%s)", info.ID, info.OfflineReason)
+		} else {
+			fmt.Fprintf(&b, "%s is currently offline", info.ID)
+		}
+		if info.CWD != "" {
+			fmt.Fprintf(&b, "\nWorking directory: %s", info.CWD)
+		}
+		b.WriteString("\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments.")
+		return b.String()
+	}
+	meta := formatEnvMeta(info)
+	if transition != nil && transition.source == "user" && transition.toID == info.ID && transition.toCWD == info.CWD {
+		toStr := formatEnvEndpoint(transition.toID, transition.toCWD)
+		if transition.fromID != "" && (transition.fromID != transition.toID || transition.fromCWD != transition.toCWD) {
+			fromStr := formatEnvEndpoint(transition.fromID, transition.fromCWD)
+			if meta != "" {
+				fmt.Fprintf(&b, "User switched execution environment: %s -> %s [%s]", fromStr, toStr, meta)
+			} else {
+				fmt.Fprintf(&b, "User switched execution environment: %s -> %s", fromStr, toStr)
+			}
+			return b.String()
+		}
+		if meta != "" {
+			fmt.Fprintf(&b, "User selected execution environment: %s [%s]", toStr, meta)
+		} else {
+			fmt.Fprintf(&b, "User selected execution environment: %s", toStr)
+		}
+		return b.String()
+	}
+	if hasPrev && prev.Offline && !info.Offline && prev.ID == info.ID {
+		if meta != "" {
+			fmt.Fprintf(&b, "%s is back online (%s)", info.ID, meta)
+		} else {
+			fmt.Fprintf(&b, "%s is back online", info.ID)
+		}
+		if info.CWD != "" {
+			fmt.Fprintf(&b, "\nWorking directory: %s", info.CWD)
+		}
+		return b.String()
+	}
+	if meta != "" {
+		fmt.Fprintf(&b, "Current: %s (%s)", info.ID, meta)
 	} else {
-		fmt.Fprintf(&b, "Active: %s", info.ID)
+		fmt.Fprintf(&b, "Current: %s", info.ID)
 	}
 	if info.CWD != "" {
 		fmt.Fprintf(&b, "\nWorking directory: %s", info.CWD)
@@ -388,10 +313,37 @@ func formatExecutionEnvironmentNotice(info ExecutionEnvironmentInfo) string {
 	return b.String()
 }
 
-// prepareExecutionEnvironmentNotice appends a concise, hidden execution-context
-// message when the active context window has not yet signaled the live
-// execution environment (first turn, post-handoff/compaction, reopen, fork) or
-// when the live environment differs from the last signaled state.
+func insertBeforeTrailingUserMessages(messages []agentmsg.Message, notice agentmsg.Message) []agentmsg.Message {
+	insertAt := len(messages)
+	for insertAt > 0 && messages[insertAt-1].Role() == agentmsg.RoleUser {
+		insertAt--
+	}
+	cloned := agentmsg.Clone(messages)
+	updated := make([]agentmsg.Message, 0, len(cloned)+1)
+	updated = append(updated, cloned[:insertAt]...)
+	updated = append(updated, notice)
+	updated = append(updated, cloned[insertAt:]...)
+	return updated
+}
+
+func (s *AgentSession) currentContextWindowID() string {
+	if s == nil || s.sessionManager == nil {
+		return ""
+	}
+	windowID, err := s.sessionManager.CurrentContextWindow()
+	if err != nil {
+		return ""
+	}
+	return windowID
+}
+
+// prepareExecutionEnvironmentNotice injects a concise, hidden execution-context
+// message ahead of trailing user messages (or after tool results mid-run) when
+// the active context window has not yet signaled the live execution environment
+// or when the live environment / user selection / offline status changed.
+// Agent-initiated mid-run switches (`env use`) already carry full target
+// metadata in the tool result and do not emit a duplicate notice in the same
+// context window.
 func (s *AgentSession) prepareExecutionEnvironmentNotice(ctx context.Context, snapshot *TurnSnapshot, messages []agentmsg.Message) error {
 	if isSkipExecutionEnvNotice(ctx) {
 		return nil
@@ -412,11 +364,40 @@ func (s *AgentSession) prepareExecutionEnvironmentNotice(ctx context.Context, sn
 		CWD:       info.CWD,
 		Offline:   info.Offline,
 	}
-	if last, found := lastExecutionContextFingerprint(messages); found {
-		if last == current {
-			return nil
+	windowID := s.currentContextWindowID()
+
+	s.mu.Lock()
+	if current.Offline {
+		s.agentAcknowledgedEnv = nil
+		s.agentAcknowledgedWindowID = ""
+	}
+	ack := s.agentAcknowledgedEnv
+	ackWindow := s.agentAcknowledgedWindowID
+	var transition *envTransitionRecord
+	if s.lastEnvTransition != nil {
+		copied := *s.lastEnvTransition
+		transition = &copied
+	}
+	s.mu.Unlock()
+
+	if !current.Offline && ack != nil && *ack == current && ackWindow == windowID {
+		return nil
+	}
+	last, hasLast := lastExecutionContextFingerprint(messages)
+	hasExplicitUserSwitch := transition != nil && transition.source == "user" &&
+		transition.toID == current.ID && transition.toCWD == current.CWD &&
+		(transition.fromID != transition.toID || transition.fromCWD != transition.toCWD)
+	if hasLast && last == current && !hasExplicitUserSwitch {
+		if transition != nil {
+			s.mu.Lock()
+			if s.lastEnvTransition != nil && s.lastEnvTransition.toID == current.ID && s.lastEnvTransition.toCWD == current.CWD {
+				s.lastEnvTransition = nil
+			}
+			s.mu.Unlock()
 		}
-	} else if s.isPlainUntouchedLocalSession(info) {
+		return nil
+	}
+	if !hasLast && s.isPlainUntouchedLocalSession(info) {
 		// Plain single-machine local sessions that have never switched
 		// environments already have their working directory in the static
 		// prompt and stay zero-overhead / zero-degradation (no extra Turn-1
@@ -428,24 +409,42 @@ func (s *AgentSession) prepareExecutionEnvironmentNotice(ctx context.Context, sn
 	if err != nil {
 		return err
 	}
-	text := formatExecutionEnvironmentNotice(info)
+	text := formatExecutionEnvironmentNotice(info, last, hasLast, transition)
 	now := time.Now
 	if s.loop != nil && s.loop.config.now != nil {
 		now = s.loop.config.now
+	}
+	noticeTime := now()
+	insertAt := len(messages)
+	for insertAt > 0 && messages[insertAt-1].Role() == agentmsg.RoleUser {
+		insertAt--
+	}
+	if insertAt < len(messages) {
+		if ts := messages[insertAt].Timestamp(); !ts.IsZero() && ts.Before(noticeTime) {
+			noticeTime = ts
+		}
 	}
 	notice, err := agentmsg.NewCustom(agentmsg.CustomSpec{
 		CustomType:    executionContextCustomType,
 		StringContent: &text,
 		Display:       false,
 		Details:       details,
-		At:            now(),
+		At:            noticeTime,
 	})
 	if err != nil {
 		return err
 	}
-	updated := append(agentmsg.Clone(messages), notice)
+	updated := insertBeforeTrailingUserMessages(messages, notice)
 	snapshot.Messages = updated
-	return s.loop.SetMessages(updated)
+	if err := s.loop.SetMessages(updated); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.lastEnvTransition != nil && s.lastEnvTransition.toID == current.ID && s.lastEnvTransition.toCWD == current.CWD {
+		s.lastEnvTransition = nil
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // AddCloser registers a cleanup closer invoked when the AgentSession shuts down.
@@ -483,7 +482,7 @@ func (s *AgentSession) SwitchEnvironmentWithSource(ctx context.Context, envID, c
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedID := env.NormalizeID(envID)
+	normalizedID := strings.TrimSpace(envID)
 	if cause := context.Cause(ctx); cause != nil {
 		return EnvironmentChangeResult{
 			State:         "cancelled",
@@ -502,7 +501,6 @@ func (s *AgentSession) SwitchEnvironmentWithSource(ctx context.Context, envID, c
 	}
 	s.mu.RLock()
 	switcher := s.envSwitcher
-	preflight := s.envPreflight
 	s.mu.RUnlock()
 	if switcher == nil {
 		err := fmt.Errorf("%w: environment switching is not configured", ErrInvalidConfig)
@@ -523,108 +521,72 @@ func (s *AgentSession) SwitchEnvironmentWithSource(ctx context.Context, envID, c
 		return EnvironmentChangeResult{}, session.ErrClosed
 	}
 	if pending := s.pendingEnvChange; pending != nil {
+		ready := pending.target.CWD != ""
+		requestedID, requestedCWD := pending.envID, pending.cwd
 		s.unlockLifecycle()
-		if pending.envID == normalizedID && (pending.cwd == cwd || cwd == "") {
+		if ready && requestedID == normalizedID && (requestedCWD == cwd || cwd == "") {
 			return EnvironmentChangeResult{
 				State:         "accepted",
 				EnvironmentID: normalizedID,
-				CWD:           pending.cwd,
+				CWD:           requestedCWD,
 			}, nil
 		}
 		return EnvironmentChangeResult{}, fmt.Errorf("%w: another environment change is pending", ErrBusy)
 	}
-	effectiveCWD := cwd
-	if run := s.run; run != nil {
-		if !run.agentPipeline || !run.acceptingQueues || context.Cause(run.ctx) != nil {
-			s.unlockLifecycle()
-			return EnvironmentChangeResult{}, ErrBusy
-		}
-		if preflight != nil {
-			// Run preflight reachability + CWD validation outside lifecycle locks
-			// so offline/invalid switches fail inside the tool call rather than
-			// aborting AgentLoop at the turn boundary.
-			s.unlockLifecycle()
-			resolvedCWD, err := preflight(ctx, normalizedID, cwd)
-			if err != nil {
-				state := "failed"
-				if context.Cause(ctx) != nil {
-					state = "cancelled"
-				}
-				return EnvironmentChangeResult{
-					State:         state,
-					EnvironmentID: normalizedID,
-					CWD:           cwd,
-					Error:         err.Error(),
-				}, err
-			}
-			if strings.TrimSpace(resolvedCWD) != "" {
-				effectiveCWD = resolvedCWD
-			}
-			s.lifecycleMu.Lock()
-			if s.closed || s.closing {
-				s.unlockLifecycle()
-				return EnvironmentChangeResult{}, session.ErrClosed
-			}
-			if pending := s.pendingEnvChange; pending != nil {
-				s.unlockLifecycle()
-				if pending.envID == normalizedID && (pending.cwd == cwd || pending.cwd == effectiveCWD || cwd == "") {
-					return EnvironmentChangeResult{
-						State:         "accepted",
-						EnvironmentID: normalizedID,
-						CWD:           pending.cwd,
-					}, nil
-				}
-				return EnvironmentChangeResult{}, fmt.Errorf("%w: another environment change is pending", ErrBusy)
-			}
-			if curRun := s.run; curRun != nil {
-				if !curRun.agentPipeline || !curRun.acceptingQueues || context.Cause(curRun.ctx) != nil {
-					s.unlockLifecycle()
-					return EnvironmentChangeResult{}, ErrBusy
-				}
-				s.pendingEnvChange = &pendingEnvironmentChange{
-					envID:  normalizedID,
-					cwd:    effectiveCWD,
-					source: source,
-					run:    curRun,
-				}
-				s.unlockLifecycle()
-				return EnvironmentChangeResult{
-					State:         "accepted",
-					EnvironmentID: normalizedID,
-					CWD:           effectiveCWD,
-				}, nil
-			}
-			// Run finished while preflight was executing; fall through to idle execution.
-		} else {
-			s.pendingEnvChange = &pendingEnvironmentChange{
-				envID:  normalizedID,
-				cwd:    effectiveCWD,
-				source: source,
-				run:    run,
-			}
-			s.unlockLifecycle()
-			return EnvironmentChangeResult{
-				State:         "accepted",
-				EnvironmentID: normalizedID,
-				CWD:           effectiveCWD,
-			}, nil
-		}
-	}
-	if s.standaloneMutation {
+	run := s.run
+	if s.standaloneMutation || (run != nil && (!run.agentPipeline || !run.acceptingQueues || context.Cause(run.ctx) != nil)) {
 		s.unlockLifecycle()
 		return EnvironmentChangeResult{}, ErrBusy
 	}
-	run := s.admitSessionRunLocked(ctx, false)
-	pending := &pendingEnvironmentChange{
-		envID:   normalizedID,
-		cwd:     effectiveCWD,
-		source:  source,
-		run:     run,
-		started: true,
+	// Reserve this request before I/O. Sibling tools still see the current
+	// target, and no competing request can replace a selection in flight.
+	idle := run == nil
+	if idle {
+		run = s.admitSessionRunLocked(ctx, false)
 	}
+	pending := &pendingEnvironmentChange{envID: normalizedID, cwd: cwd, source: source, run: run, started: true}
 	s.pendingEnvChange = pending
 	s.unlockLifecycle()
-	defer s.finishSessionRun(run)
+	if idle {
+		defer s.finishSessionRun(run)
+	}
+
+	target, err := switcher(ctx, normalizedID, cwd)
+	if err == nil {
+		target.CWD = strings.TrimSpace(target.CWD)
+		switch {
+		case context.Cause(ctx) != nil:
+			err = context.Cause(ctx)
+		case target.EnvironmentID != "" && target.EnvironmentID != normalizedID:
+			err = fmt.Errorf("%w: environment switch resolved a different ID", ErrInvalidConfig)
+		case target.CWD == "":
+			err = fmt.Errorf("%w: environment switch resolved empty working directory", ErrInvalidConfig)
+		case !target.Binding.Valid():
+			err = env.ErrOffline
+		}
+	}
+	s.lifecycleMu.Lock()
+	if err == nil && (s.pendingEnvChange != pending || s.run != run || s.closed || s.closing) {
+		err = ErrBusy
+	}
+	if err != nil {
+		if s.pendingEnvChange == pending {
+			s.pendingEnvChange = nil
+		}
+		s.unlockLifecycle()
+		state := "failed"
+		if context.Cause(ctx) != nil {
+			state = "cancelled"
+		}
+		return EnvironmentChangeResult{State: state, EnvironmentID: normalizedID, CWD: cwd, Error: err.Error()}, err
+	}
+	pending.target = target
+	pending.cwd = target.CWD
+	pending.started = idle
+	s.unlockLifecycle()
+	if !idle {
+		return EnvironmentChangeResult{State: "accepted", EnvironmentID: normalizedID, CWD: target.CWD}, nil
+	}
 	return s.executeEnvironmentChange(ctx, pending)
 }
 
@@ -671,51 +633,70 @@ func (s *AgentSession) executeEnvironmentChange(ctx context.Context, pending *pe
 		s.unlockLifecycle()
 	}()
 
-	s.mu.RLock()
-	switcher := s.envSwitcher
-	s.mu.RUnlock()
-	if switcher == nil {
-		return result, fmt.Errorf("%w: environment switching is not configured", ErrInvalidConfig)
-	}
-	target, err := switcher(ctx, pending.envID, pending.cwd)
-	if err != nil {
-		return result, err
-	}
-	targetEnvID := env.NormalizeID(target.EnvironmentID)
-	if strings.TrimSpace(target.EnvironmentID) == "" {
-		targetEnvID = pending.envID
-	}
-	targetCWD := strings.TrimSpace(target.CWD)
-	if targetCWD == "" {
-		return result, fmt.Errorf("%w: environment switch resolved empty working directory", ErrInvalidConfig)
-	}
-	result.EnvironmentID = targetEnvID
-	result.CWD = targetCWD
-
+	target := pending.target
+	targetEnvID, targetCWD := pending.envID, pending.cwd
 	if cause := context.Cause(ctx); cause != nil {
 		return result, cause
 	}
+	prevEnvID, prevCWD := s.ActiveEnvironment()
+	s.environmentMu.Lock()
+	if !target.Binding.Valid() {
+		s.environmentMu.Unlock()
+		return result, env.ErrOffline
+	}
 	entry, err := s.sessionManager.AppendEnvironmentChangeWithSource(ctx, targetEnvID, targetCWD, target.PathStyle, pending.source)
 	if err != nil {
+		s.environmentMu.Unlock()
 		return result, fmt.Errorf("%w: environment change: %w", ErrTranscriptCommit, err)
 	}
-	if err := s.publishEnvironmentRuntime(targetEnvID, targetCWD, target.PathStyle, target.Executor, target.StandaloneBash, false, ""); err != nil {
+	if err := s.publishEnvironmentRuntime(targetEnvID, targetCWD, target.PathStyle, target.Executor, target.StandaloneBash, target.Binding, false, ""); err != nil {
+		s.markInterruptedLocked("could not publish execution target")
+		s.environmentMu.Unlock()
 		return result, err
+	}
+	s.environmentMu.Unlock()
+	if pending.source == "agent" && pending.run != nil && pending.run.agentPipeline {
+		if liveInfo, hasLive := s.liveExecutionEnvironment(); hasLive {
+			ack := executionContextFingerprint{
+				ID:        liveInfo.ID,
+				Driver:    liveInfo.Driver,
+				OS:        liveInfo.OS,
+				Arch:      liveInfo.Arch,
+				PathStyle: liveInfo.PathStyle,
+				CWD:       liveInfo.CWD,
+				Offline:   false,
+			}
+			windowID := s.currentContextWindowID()
+			s.mu.Lock()
+			s.lastEnvTransition = nil
+			s.agentAcknowledgedEnv = &ack
+			s.agentAcknowledgedWindowID = windowID
+			s.mu.Unlock()
+		}
+	} else {
+		s.mu.Lock()
+		s.agentAcknowledgedEnv = nil
+		s.agentAcknowledgedWindowID = ""
+		fromID, fromCWD := prevEnvID, prevCWD
+		if s.lastEnvTransition != nil && s.lastEnvTransition.fromID != "" {
+			fromID = s.lastEnvTransition.fromID
+			fromCWD = s.lastEnvTransition.fromCWD
+		}
+		s.lastEnvTransition = &envTransitionRecord{
+			source:  pending.source,
+			fromID:  env.NormalizeID(fromID),
+			fromCWD: fromCWD,
+			toID:    targetEnvID,
+			toCWD:   targetCWD,
+		}
+		s.mu.Unlock()
 	}
 	if target.OnCommit != nil {
 		target.OnCommit()
 	}
 
 	result.State = "completed"
-	s.mu.RLock()
-	var observers []SessionObserver
-	for _, observer := range s.observers {
-		if observer.observer != nil {
-			observers = append(observers, observer.observer)
-		}
-	}
-	s.mu.RUnlock()
-	s.emitToObservers(ctx, observers, EntryAppendedEvent{Entry: entry})
+	s.emitEntryAppended(ctx, entry)
 	return result, nil
 }
 
@@ -724,6 +705,7 @@ func (s *AgentSession) publishEnvironmentRuntime(
 	pathStyle env.PathStyle,
 	executor ToolExecutor,
 	standaloneBash StandaloneBashExecutor,
+	binding env.Binding,
 	offline bool,
 	offlineReason string,
 ) error {
@@ -749,14 +731,12 @@ func (s *AgentSession) publishEnvironmentRuntime(
 	}
 
 	s.mu.Lock()
-	s.activeEnvID = env.NormalizeID(envID)
-	s.activeCWD = cwd
-	s.activePathStyle = pathStyle
-	s.activeEnvOffline = offline
-	if offline {
-		s.activeEnvOfflineReason = strings.TrimSpace(offlineReason)
-	} else {
-		s.activeEnvOfflineReason = ""
+	s.execution = ExecutionState{
+		Target:  env.Target{EnvironmentID: envID, CWD: cwd, PathStyle: pathStyle},
+		binding: binding, Interrupted: offline, Reason: strings.TrimSpace(offlineReason),
+	}
+	if !offline {
+		s.interruptionPending = false
 	}
 	s.envGeneration++
 	if !isNilInterface(executor) {
@@ -780,212 +760,61 @@ func (s *AgentSession) syncEnvironmentAfterTreeNavigation(ctx context.Context) {
 	if s == nil || s.sessionManager == nil {
 		return
 	}
+	s.mu.Lock()
+	s.lastEnvTransition = nil
+	s.agentAcknowledgedEnv = nil
+	s.agentAcknowledgedWindowID = ""
+	s.mu.Unlock()
 	targetEnvID, targetCWD, targetPathStyle := s.sessionManager.ActiveEnvironment()
 	targetEnvID = env.NormalizeID(targetEnvID)
-	s.mu.RLock()
-	curEnvID := s.activeEnvID
-	curCWD := s.activeCWD
-	curOffline := s.activeEnvOffline
-	switcher := s.envSwitcher
-	onOffline := s.onEnvOffline
-	curExec := s.toolExecutor
-	knownTools := make(map[string]struct{}, len(s.toolRegistry))
-	for name := range s.toolRegistry {
-		knownTools[name] = struct{}{}
-	}
-	s.mu.RUnlock()
-	if curEnvID == "" {
-		curEnvID = env.LocalID
-	}
-	if !curOffline && targetEnvID == curEnvID && targetCWD == curCWD {
+	cur := s.ExecutionState()
+	switcher, onOffline := s.envSwitcher, s.onEnvOffline
+	if cur.Target.SameLocation(env.Target{EnvironmentID: targetEnvID, CWD: targetCWD, PathStyle: targetPathStyle}) {
+		s.checkEnvironment()
 		return
 	}
-
-	var (
-		executor       ToolExecutor
-		standaloneBash StandaloneBashExecutor
-		onCommit       func()
-		offlineErr     error
-	)
-	if switcher != nil {
-		target, err := switcher(ctx, targetEnvID, targetCWD)
-		if err == nil {
-			if strings.TrimSpace(target.EnvironmentID) != "" {
-				targetEnvID = env.NormalizeID(target.EnvironmentID)
-			}
-			if strings.TrimSpace(target.CWD) != "" {
-				targetCWD = target.CWD
-			}
-			if target.PathStyle != "" {
-				targetPathStyle = target.PathStyle
-			}
-			executor = target.Executor
-			standaloneBash = target.StandaloneBash
-			onCommit = target.OnCommit
+	var target EnvironmentSwitchTarget
+	var err error
+	if !cur.Interrupted {
+		if switcher == nil {
+			err = fmt.Errorf("%w: no environment resolver", env.ErrOffline)
 		} else {
-			// Target branch's environment is offline or unavailable: NEVER leave
-			// the old environment's executor/standaloneBash attached. Publish a
-			// fail-closed executor that keeps the "pi-go" control tool functional
-			// while returning env.ErrOffline for all workspace tools.
-			offlineErr = err
-			executor = NewOfflineEnvironmentToolExecutor(targetEnvID, targetCWD, err, curExec, knownTools)
-			standaloneBash = NewOfflineStandaloneBashExecutor(targetEnvID, err)
+			target, err = switcher(ctx, targetEnvID, targetCWD)
 		}
 	}
-	offlineReason := ""
-	if offlineErr != nil {
-		offlineReason = offlineErr.Error()
+	s.environmentMu.Lock()
+	// The historical position is branch-local. Suspension belongs to the
+	// session, even if navigation selects a healthy local branch.
+	if !cur.binding.Valid() || !target.Binding.Valid() {
+		err = env.ErrOffline
 	}
-	if err := s.publishEnvironmentRuntime(targetEnvID, targetCWD, targetPathStyle, executor, standaloneBash, offlineErr != nil, offlineReason); err == nil {
-		if offlineErr != nil {
-			if onOffline != nil {
-				onOffline(targetEnvID, targetCWD, offlineErr)
-			}
-		} else if onCommit != nil {
-			onCommit()
+	suspended, reason := s.ActiveEnvironmentOffline()
+	if err != nil && !suspended {
+		suspended, reason = true, err.Error()
+		s.mu.Lock()
+		s.interruptionPending = true
+		s.mu.Unlock()
+	}
+	if suspended {
+		target = EnvironmentSwitchTarget{}
+	}
+	if target.PathStyle != "" {
+		targetPathStyle = target.PathStyle
+	}
+	pubErr := s.publishEnvironmentRuntime(targetEnvID, targetCWD, targetPathStyle, target.Executor, target.StandaloneBash, target.Binding, suspended, reason)
+	var entry session.Entry
+	if suspended {
+		entry = s.markInterruptedLocked(reason)
+	}
+	s.environmentMu.Unlock()
+	if entry.ID() != "" {
+		s.emitEntryAppended(ctx, entry)
+	}
+	if pubErr == nil {
+		if err != nil && onOffline != nil {
+			onOffline(targetEnvID, targetCWD, err)
+		} else if target.OnCommit != nil {
+			target.OnCommit()
 		}
 	}
-}
-
-type offlineEnvironmentToolExecutor struct {
-	envID       string
-	cwd         string
-	cause       error
-	controlExec ToolExecutor
-	knownTools  map[string]struct{}
-}
-
-// NewOfflineEnvironmentToolExecutor creates a fail-closed ToolExecutor for an
-// offline/unavailable execution environment. The "pi-go" control tool remains
-// functional via controlExec so the model or user can switch to an online
-// environment; all workspace tools fail with env.ErrOffline.
-func NewOfflineEnvironmentToolExecutor(
-	envID, cwd string,
-	cause error,
-	controlExec ToolExecutor,
-	knownTools map[string]struct{},
-) ToolExecutor {
-	toolsCopy := make(map[string]struct{}, len(knownTools))
-	for name := range knownTools {
-		toolsCopy[name] = struct{}{}
-	}
-	return &offlineEnvironmentToolExecutor{
-		envID:       env.NormalizeID(envID),
-		cwd:         cwd,
-		cause:       cause,
-		controlExec: unwrapOfflineControlExecutor(controlExec),
-		knownTools:  toolsCopy,
-	}
-}
-
-func unwrapOfflineControlExecutor(exec ToolExecutor) ToolExecutor {
-	for {
-		offline, ok := exec.(*offlineEnvironmentToolExecutor)
-		if !ok {
-			return exec
-		}
-		exec = offline.controlExec
-	}
-}
-
-func (e *offlineEnvironmentToolExecutor) Name() string { return "offline-environment" }
-
-func (e *offlineEnvironmentToolExecutor) Supports(name string) bool {
-	if e == nil || name == "" {
-		return false
-	}
-	if name == controlToolName {
-		supported, err := supportsToolCall(e.controlExec, controlToolName)
-		return err == nil && supported
-	}
-	if len(e.knownTools) > 0 {
-		_, ok := e.knownTools[name]
-		return ok
-	}
-	return true
-}
-
-func (e *offlineEnvironmentToolExecutor) PrepareArguments(name string, arguments any) (any, error) {
-	if e != nil && name == controlToolName && !isNilInterface(e.controlExec) {
-		if preparer, ok := e.controlExec.(NamedToolArgumentPreparer); ok {
-			return preparer.PrepareArguments(name, arguments)
-		}
-	}
-	return arguments, nil
-}
-
-func (e *offlineEnvironmentToolExecutor) ToolExecutionMode(name string) (ToolExecutionMode, bool) {
-	if e != nil && name == controlToolName && !isNilInterface(e.controlExec) {
-		if override, ok := e.controlExec.(ToolExecutionOverride); ok {
-			return override.ToolExecutionMode(name)
-		}
-	}
-	return ToolExecutionParallel, true
-}
-
-func (e *offlineEnvironmentToolExecutor) Execute(_ context.Context, _ string, _ []byte, _ func(ToolUpdate)) (ToolOutput, error) {
-	err := e.offlineError("tool")
-	return ToolOutput{Text: err.Error()}, err
-}
-
-func (e *offlineEnvironmentToolExecutor) ExecuteNamed(
-	ctx context.Context,
-	id, name string,
-	arguments []byte,
-	report func(ToolUpdate),
-) (ToolOutput, error) {
-	if e == nil {
-		err := fmt.Errorf("%w: environment is offline", env.ErrOffline)
-		return ToolOutput{Text: err.Error()}, err
-	}
-	if name == controlToolName {
-		supported, err := supportsToolCall(e.controlExec, controlToolName)
-		if err == nil && supported {
-			if named, ok := e.controlExec.(NamedToolExecutor); ok {
-				return named.ExecuteNamed(ctx, id, name, arguments, report)
-			}
-			return e.controlExec.Execute(ctx, id, arguments, report)
-		}
-		return ToolOutput{Text: fmt.Sprintf("Tool %s not found", name)}, fmt.Errorf("%w: %s", ErrToolNotFound, name)
-	}
-	err := e.offlineError(name)
-	return ToolOutput{Text: err.Error()}, err
-}
-
-func (e *offlineEnvironmentToolExecutor) offlineError(toolName string) error {
-	target := fmt.Sprintf("environment %q", e.envID)
-	if e.cwd != "" {
-		target += fmt.Sprintf(" (cwd %q)", e.cwd)
-	}
-	if e.cause != nil && errors.Is(e.cause, env.ErrOffline) {
-		return fmt.Errorf("cannot run %s: %s is unavailable (%w); switch environments with the pi-go tool (`env use ...`)", toolName, target, e.cause)
-	}
-	if e.cause != nil {
-		return fmt.Errorf("%w: cannot run %s: %s is unavailable (%v); switch environments with the pi-go tool (`env use ...`)", env.ErrOffline, toolName, target, e.cause)
-	}
-	return fmt.Errorf("%w: cannot run %s: %s is unavailable; switch environments with the pi-go tool (`env use ...`)", env.ErrOffline, toolName, target)
-}
-
-type offlineStandaloneBashExecutor struct {
-	envID string
-	cause error
-}
-
-// NewOfflineStandaloneBashExecutor creates a fail-closed StandaloneBashExecutor
-// that always returns env.ErrOffline for an unavailable environment.
-func NewOfflineStandaloneBashExecutor(envID string, cause error) StandaloneBashExecutor {
-	return &offlineStandaloneBashExecutor{
-		envID: env.NormalizeID(envID),
-		cause: cause,
-	}
-}
-
-func (e *offlineStandaloneBashExecutor) ExecuteBash(_ context.Context, _ string, _ func(string)) (BashResult, error) {
-	if e.cause != nil && errors.Is(e.cause, env.ErrOffline) {
-		return BashResult{}, fmt.Errorf("environment %q is unavailable: %w", e.envID, e.cause)
-	}
-	if e.cause != nil {
-		return BashResult{}, fmt.Errorf("%w: environment %q is unavailable: %v", env.ErrOffline, e.envID, e.cause)
-	}
-	return BashResult{}, fmt.Errorf("%w: environment %q is unavailable", env.ErrOffline, e.envID)
 }

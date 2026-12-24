@@ -38,11 +38,11 @@ func isRemoteNotExist(err error) bool {
 // local driver; all workspace probing goes through driver.FileIO(). For
 // non-local drivers it fails closed (returns true) on any transport/I/O/context
 // error other than explicit absence (os.ErrNotExist / env.ErrNotFound).
-func HasTrustRequiringProjectResourcesForEnv(ctx context.Context, driver env.Driver, cwd string) bool {
+func HasTrustRequiringProjectResourcesForEnv(ctx context.Context, driver env.FileSource, cwd string) bool {
 	return hasTrustRequiringProjectResources(ctx, driver, cwd, "")
 }
 
-func hasTrustRequiringProjectResources(ctx context.Context, driver env.Driver, cwd, homeOverride string) bool {
+func hasTrustRequiringProjectResources(ctx context.Context, driver env.FileSource, cwd, homeOverride string) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -272,7 +272,7 @@ func findShadowedContextFileFromFileIO(ctx context.Context, fio env.FileIO, styl
 	return env.PathKey(style, env.JoinPath(style, mainRepoRoot, env.BasePath(style, loaded[0].Path))), nil
 }
 
-func loadAllInstructionsForEnv(ctx context.Context, c Config, driver env.Driver) ([]Instruction, error) {
+func loadAllInstructionsForEnv(ctx context.Context, c Config, driver env.FileSource) ([]Instruction, error) {
 	var out []Instruction
 	coreFio := newDefaultLocalDriver().FileIO()
 	global, err := loadInstructionsInDirFromFileIO(ctx, coreFio, env.LocalPathStyle(), "local", ScopeGlobal, c.AgentDir, c.MaxFileBytes)
@@ -410,7 +410,7 @@ func readFileIO(ctx context.Context, fio env.FileIO, style env.PathStyle, path s
 	return strings.ToValidUTF8(string(data), "\uFFFD"), true, nil
 }
 
-func resolvePromptInputForEnv(ctx context.Context, c Config, driver env.Driver, input string) (string, error) {
+func resolvePromptInputForEnv(ctx context.Context, c Config, driver env.FileSource, input string) (string, error) {
 	if isRemoteDriver(driver) && filepath.IsAbs(input) && resourcePathExists(input) {
 		coreFio := newDefaultLocalDriver().FileIO()
 		value, exists, err := readFileIO(ctx, coreFio, env.LocalPathStyle(), input, c.MaxFileBytes)
@@ -438,7 +438,7 @@ func resolvePromptInputForEnv(ctx context.Context, c Config, driver env.Driver, 
 	return input, nil
 }
 
-func discoverSystemPromptForEnv(ctx context.Context, c Config, driver env.Driver, trusted bool) (string, error) {
+func discoverSystemPromptForEnv(ctx context.Context, c Config, driver env.FileSource, trusted bool) (string, error) {
 	if c.SystemPromptSource != "" {
 		return resolvePromptInputForEnv(ctx, c, driver, c.SystemPromptSource)
 	}
@@ -465,7 +465,7 @@ func discoverSystemPromptForEnv(ctx context.Context, c Config, driver env.Driver
 	return "", nil
 }
 
-func discoverAppendSystemPromptsForEnv(ctx context.Context, c Config, driver env.Driver, trusted bool) ([]string, error) {
+func discoverAppendSystemPromptsForEnv(ctx context.Context, c Config, driver env.FileSource, trusted bool) ([]string, error) {
 	if c.AppendSystemPromptSources != nil {
 		out := make([]string, 0, len(c.AppendSystemPromptSources))
 		for _, source := range c.AppendSystemPromptSources {
@@ -506,7 +506,7 @@ func discoverAppendSystemPromptsForEnv(ctx context.Context, c Config, driver env
 // local driver; when trust is nil a TrustStore is opened at agentDir.
 func LoadAppendSystemPromptForEnv(
 	ctx context.Context,
-	driver env.Driver,
+	driver env.FileSource,
 	envID, cwd, agentDir string,
 	trust *TrustStore,
 ) (string, error) {
@@ -552,7 +552,7 @@ func LoadAppendSystemPromptForEnv(
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func discoverTemplatesForEnv(ctx context.Context, c Config, driver env.Driver, trusted bool, diagnostics []Diagnostic) ([]Template, []Diagnostic) {
+func discoverTemplatesForEnv(ctx context.Context, c Config, driver env.FileSource, trusted bool, diagnostics []Diagnostic) ([]Template, []Diagnostic) {
 	if driver == nil {
 		driver = newDefaultLocalDriver()
 	}
@@ -778,7 +778,7 @@ func DiscoverCoreSkillsWithOptions(ctx context.Context, opts CoreSkillOptions) (
 	return dedupeSkills(ctx, nil, candidates, diagnostics, coreStyle)
 }
 
-func discoverSkillsForEnv(ctx context.Context, c Config, driver env.Driver, trusted bool, diagnostics []Diagnostic) ([]Skill, []Diagnostic) {
+func discoverSkillsForEnv(ctx context.Context, c Config, driver env.FileSource, trusted bool, diagnostics []Diagnostic) ([]Skill, []Diagnostic) {
 	if driver == nil {
 		driver = newDefaultLocalDriver()
 	}

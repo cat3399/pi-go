@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -147,11 +149,11 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			toolName = "pi-go"
 			args = map[string]any{"args": []string{"env", "use", "oci-live", remoteRoot}}
 		case 4:
-			if !strings.Contains(lastToolContent, "Switched active environment to oci-live") {
-				t.Errorf("expected switched confirmation on in-run env use, got: %s", lastToolContent)
+			if !strings.Contains(lastToolContent, "Queued environment switch to oci-live") || !strings.Contains(lastToolContent, "[ssh,") {
+				t.Errorf("expected switched confirmation with runtime metadata on in-run env use, got: %s", lastToolContent)
 			}
-			if !strings.Contains(lastContent, "[Execution environment]") || !strings.Contains(lastContent, "Active: oci-live") || !strings.Contains(lastContent, remoteRoot) {
-				t.Errorf("expected dynamic [Execution environment] notice for oci-live on call 4, got: %s", lastContent)
+			if strings.Contains(lastContent, "[Execution environment]") {
+				t.Errorf("unexpected duplicate [Execution environment] user notice after agent env use on call 4, got: %s", lastContent)
 			}
 			// Now active on oci-live! Use native edit tool on remote file.
 			toolName = "edit"
@@ -204,8 +206,8 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			if !strings.Contains(joined, "Continue the same task in context window") || !strings.Contains(joined, "Remote SSH edit and artifact read verified cleanly.") {
 				t.Errorf("expected new handoff context window on call 8, got: %s", joined)
 			}
-			if !strings.Contains(lastContent, "[Execution environment]") || !strings.Contains(lastContent, "Active: oci-live") || !strings.Contains(lastContent, remoteRoot) {
-				t.Errorf("expected dynamic [Execution environment] notice in post-handoff window on call 8, got: %s", lastContent)
+			if !strings.Contains(lastContent, "[Execution environment]") || !strings.Contains(lastContent, "Current: oci-live") || !strings.Contains(lastContent, remoteRoot) {
+				t.Errorf("expected dynamic [Execution environment] Current notice in post-handoff window on call 8, got: %s", lastContent)
 			}
 			text = "LIVE_SSH_AGENT_E2E_OK"
 		default:
@@ -698,6 +700,82 @@ func TestLiveSSHEnvironmentEndToEnd(t *testing.T) {
 			t.Fatalf("live-worker did not transition to offline after disconnect")
 		}
 	})
+	t.Run("SSH_Transport_Loss_Requires_Explicit_Selection", func(t *testing.T) {
+		// Break only our own TCP connection, leaving the server and other
+		// clients alone. A subsequent connectivity test opens a fresh tunnel.
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		var connections sync.Map
+		drop := func() { connections.Range(func(c, _ any) bool { _ = c.(net.Conn).Close(); return true }) }
+		defer drop()
+		go func() {
+			for {
+				client, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				connections.Store(client, true)
+				go func() {
+					defer connections.Delete(client)
+					defer client.Close()
+					remote, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(host, "22"))
+					if err != nil {
+						return
+					}
+					defer remote.Close()
+					go func() { _, _ = io.Copy(client, remote); _ = client.Close() }()
+					_, _ = io.Copy(remote, client)
+				}()
+			}
+		}()
+		cfg := sshCfg.Clone()
+		cfg.ID = "live-tunnel"
+		cfg.SSH.Host, cfg.SSH.Port = "127.0.0.1", listener.Addr().(*net.TCPAddr).Port
+		if _, err := service.SaveEnvironment(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		state, err := service.NewSession(ctx, application.NewSessionOptions{CWD: localCWD, Provider: "fixture", ModelID: "live-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dispatch := func(cmd application.Command) (application.CommandResult, error) {
+			return service.Dispatch(ctx, state.SessionID, cmd)
+		}
+		selectRemote := application.SwitchEnvironmentCommand{EnvironmentID: cfg.ID, CWD: remoteRoot}
+		if _, err := dispatch(selectRemote); err != nil {
+			t.Fatal(err)
+		}
+		drop()
+		for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if st, ok, err := service.LiveState(state.SessionID); err == nil && ok && st.ActiveEnvOffline {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("SSH transport loss did not suspend execution")
+			}
+		}
+		blocked := func() {
+			t.Helper()
+			if _, err := dispatch(application.BashCommand{Command: "pwd"}); err == nil || !strings.Contains(err.Error(), "env use") {
+				t.Fatalf("expected explicit selection error, got %v", err)
+			}
+		}
+		blocked()
+		if _, err := service.TestEnvironment(ctx, cfg.ID); err != nil {
+			t.Fatal(err)
+		}
+		blocked()
+		if _, err := dispatch(selectRemote); err != nil {
+			t.Fatal(err)
+		}
+		out, err := dispatch(application.BashCommand{Command: "pwd"})
+		if err != nil || strings.TrimSpace(out.(application.BashResult).Result.Output) != remoteRoot {
+			t.Fatalf("resumed execution = %v, %v", out, err)
+		}
+	})
 }
 
 type acpControlStub struct {
@@ -848,5 +926,42 @@ func TestLiveDockerEnvironmentEndToEnd(t *testing.T) {
 	ptyData, _ := io.ReadAll(ptySess)
 	if !strings.Contains(string(ptyData), "PTY_DOCKER_OK") {
 		t.Fatalf("Docker PTY output missing marker: %q", string(ptyData))
+	}
+
+	// The name and container ID both survive docker restart. The old
+	// session binding must still be rejected before a command can run.
+	mgr, err := env.NewManager(env.ManagerOptions{AgentDir: t.TempDir(), LocalCWD: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err = mgr.SaveConfig(env.Config{ID: "container", Driver: env.DriverDocker, Docker: &env.DockerConfig{Container: containerName}}); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := mgr.Bind("container")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := binding.Context(ctx)
+	managed, err := mgr.Acquire(selected, "container")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := managed.FileIO().Stat(selected, workDir); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "restart", "--time", "1", containerName).CombinedOutput(); err != nil {
+		t.Fatalf("restart: %v %s", err, out)
+	}
+	if _, err := managed.Exec(selected, env.ExecRequest{Command: "touch /tmp/unexpected"}, nil); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("expected stale Docker selection error, got %v", err)
+	}
+	fresh, err := mgr.Bind("container")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := managed.Exec(fresh.Context(ctx), env.ExecRequest{Command: "test ! -e /tmp/unexpected"}, nil)
+	if err != nil || !status.HasCode || status.Code != 0 {
+		t.Fatalf("unexpected Docker restart result: %v %v", status, err)
 	}
 }

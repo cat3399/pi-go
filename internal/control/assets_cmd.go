@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/artifact"
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
@@ -215,7 +216,7 @@ func executeArtifact(ctx context.Context, deps Deps, args []string) (string, err
 	if deps.Assets != nil {
 		artifactDir = deps.Assets.ArtifactDir()
 	}
-	page, err := tool.ReadCoreArtifact(artifactDir, fs.Arg(0), *offset, *limit)
+	page, err := artifact.ReadPage(artifactDir, fs.Arg(0), *offset, *limit)
 	if err != nil {
 		return "", err
 	}

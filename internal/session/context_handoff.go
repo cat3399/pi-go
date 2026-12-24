@@ -234,6 +234,11 @@ func (m *SessionManager) CommitContextHandoffWithOptions(ctx context.Context, re
 		data, err := json.Marshal(value)
 		return CustomPayload{CustomType: ContextHandoffType, Data: data}, err
 	}
+	return m.checkpointLocked(ctx, build)
+}
+
+// An interruption or handoff must survive reaping before the first assistant.
+func (m *SessionManager) checkpointLocked(ctx context.Context, build func(string) (EntryPayload, error)) (Entry, error) {
 	if !m.persist || m.flushed {
 		return m.store.appendGeneratedPayload(ctx, nil, false, build)
 	}

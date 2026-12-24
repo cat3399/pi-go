@@ -395,15 +395,16 @@ func (SwitchEnvironmentResult) applicationCommandResult()          {}
 // advances by replaying events, so reconnecting transports observe the same
 // authoritative product state as in-process callers.
 type State struct {
-	Backend             *BackendState
-	SessionID           string
-	SessionFile         *string
-	SessionName         *string
-	EnvironmentID       string
-	CWD                 string
-	ActiveEnvironmentID string
-	ActiveCWD           string
-	ActiveEnvOffline    bool `json:"activeEnvOffline,omitempty"`
+	Backend                *BackendState
+	SessionID              string
+	SessionFile            *string
+	SessionName            *string
+	EnvironmentID          string
+	CWD                    string
+	ActiveEnvironmentID    string
+	ActiveCWD              string
+	ActiveEnvOfflineReason string `json:"activeEnvOfflineReason,omitempty"`
+	ActiveEnvOffline       bool   `json:"activeEnvOffline,omitempty"`
 
 	Model         provider.Model
 	HasModel      bool

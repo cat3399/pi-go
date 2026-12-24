@@ -71,10 +71,8 @@ type SessionConfig struct {
 	// and working directory while keeping the primary workspace's static
 	// SystemPrompt and resource anchors unchanged.
 	EnvironmentSwitcher EnvironmentSwitcher
-	// EnvironmentPreflight validates that a target environment and working
-	// directory are reachable and valid before accepting a queued switch during
-	// an active turn.
-	EnvironmentPreflight EnvironmentPreflight
+	Environments        EnvironmentRegistry
+	InitialBinding      env.Binding
 	// OnEnvironmentOffline is invoked when tree navigation lands on a branch
 	// whose environment cannot be acquired and the session enters fail-closed
 	// offline mode.
@@ -426,49 +424,54 @@ type AgentSession struct {
 	selectionMu sync.RWMutex
 	// transcriptReadMu excludes reads only across message append + identity
 	// acknowledgement. No hooks/observers run under it; it owns no transcript.
-	transcriptReadMu       sync.Mutex
-	loop                   *Agent
-	sessionManager         *session.SessionManager
-	systemOptions          BuildSystemPromptOptions
-	resources              SessionResources
-	reloadRuntime          func(context.Context) error
-	reloadTools            func(context.Context) (ToolRuntime, error)
-	standaloneBash         StandaloneBashExecutor
-	terminals              *terminal.Service
-	envSwitcher            EnvironmentSwitcher
-	envPreflight           EnvironmentPreflight
-	onEnvOffline           func(envID, cwd string, err error)
-	resolveExecutionEnv    func() ExecutionEnvironmentInfo
-	activeEnvID            string
-	activeCWD              string
-	activePathStyle        env.PathStyle
-	activeEnvOffline       bool
-	activeEnvOfflineReason string
-	envGeneration          uint64
-	resolveStandaloneBash  func(context.Context) (StandaloneBashExecutor, error)
-	bashCommandPrefix      string
-	resolveBashPrefix      func() string
-	toolExecutor           ToolExecutor
-	toolRegistry           map[string]provider.ToolDefinition
-	toolOrder              []string
-	toolMetadata           map[string]ToolMetadata
-	beforeToolCall         BeforeToolCallHook
-	afterToolCall          AfterToolCallHook
-	stream                 provider.StreamOptions
-	resolveStream          func(context.Context, provider.Model) (provider.StreamOptions, error)
-	validateAccess         func(context.Context, provider.Model) error
-	validateSelect         func(context.Context, provider.Model) error
-	allModels              []provider.Model
-	scopedModels           []ScopedModel
-	modelAvailable         func(context.Context, provider.Model) (bool, error)
-	resolveAvailableModels func(context.Context) ([]provider.Model, error)
-	defaultThinking        provider.ThinkingLevel
-	resolveDefaultThinking func() (provider.ThinkingLevel, bool)
-	persistSettings        SettingsPersistence
-	appendModelControl     func(context.Context, string, string, *string) ([]session.Entry, error)
-	appendThinkingControl  func(context.Context, string) (session.Entry, error)
-	hooks                  Hooks
-	noModelMessage         string
+	transcriptReadMu sync.Mutex
+	loop             *Agent
+	sessionManager   *session.SessionManager
+	systemOptions    BuildSystemPromptOptions
+	resources        SessionResources
+	reloadRuntime    func(context.Context) error
+	reloadTools      func(context.Context) (ToolRuntime, error)
+	standaloneBash   StandaloneBashExecutor
+	terminals        *terminal.Service
+	envSwitcher      EnvironmentSwitcher
+	environmentMu    sync.Mutex // serializes selection and durable interruption, never spans remote I/O
+
+	environments           EnvironmentRegistry
+	unsubscribeEnvironment func()
+	environmentClosed      bool
+	interruptionPending    bool
+
+	onEnvOffline              func(envID, cwd string, err error)
+	resolveExecutionEnv       func() ExecutionEnvironmentInfo
+	execution                 ExecutionState
+	lastEnvTransition         *envTransitionRecord
+	agentAcknowledgedEnv      *executionContextFingerprint
+	agentAcknowledgedWindowID string
+	envGeneration             uint64
+	resolveStandaloneBash     func(context.Context) (StandaloneBashExecutor, error)
+	bashCommandPrefix         string
+	resolveBashPrefix         func() string
+	toolExecutor              ToolExecutor
+	toolRegistry              map[string]provider.ToolDefinition
+	toolOrder                 []string
+	toolMetadata              map[string]ToolMetadata
+	beforeToolCall            BeforeToolCallHook
+	afterToolCall             AfterToolCallHook
+	stream                    provider.StreamOptions
+	resolveStream             func(context.Context, provider.Model) (provider.StreamOptions, error)
+	validateAccess            func(context.Context, provider.Model) error
+	validateSelect            func(context.Context, provider.Model) error
+	allModels                 []provider.Model
+	scopedModels              []ScopedModel
+	modelAvailable            func(context.Context, provider.Model) (bool, error)
+	resolveAvailableModels    func(context.Context) ([]provider.Model, error)
+	defaultThinking           provider.ThinkingLevel
+	resolveDefaultThinking    func() (provider.ThinkingLevel, bool)
+	persistSettings           SettingsPersistence
+	appendModelControl        func(context.Context, string, string, *string) ([]session.Entry, error)
+	appendThinkingControl     func(context.Context, string) (session.Entry, error)
+	hooks                     Hooks
+	noModelMessage            string
 	// lifecycleMu owns admission, close state, and the complete top-level
 	// lifecycle.  A low Agent run is only one phase of sessionRun: retry waits
 	// and post-run continuations remain active too.
@@ -697,43 +700,28 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 	hooks.MessageHandlers = append([]MessageHook(nil), config.Hooks.MessageHandlers...)
 	hooks.ToolResultHandlers = append([]AfterToolCallHook(nil), config.Hooks.ToolResultHandlers...)
 	config.Hooks = hooks
-	activeEnvID, activeCWD, activePathStyle := config.SessionManager.ActiveEnvironment()
-	activeEnvID = env.NormalizeID(activeEnvID)
-	activeEnvOfflineReason := ""
-	if config.InitialActiveEnvOffline {
-		activeEnvOfflineReason = strings.TrimSpace(config.InitialActiveEnvOfflineReason)
-		var cause error = env.ErrOffline
-		if activeEnvOfflineReason != "" {
-			cause = fmt.Errorf("%w: %s", env.ErrOffline, activeEnvOfflineReason)
-		}
-		if !isNilInterface(config.Tool) {
-			if _, alreadyOffline := config.Tool.(*offlineEnvironmentToolExecutor); !alreadyOffline {
-				knownTools := make(map[string]struct{}, len(toolRegistry))
-				for name := range toolRegistry {
-					knownTools[name] = struct{}{}
-				}
-				config.Tool = NewOfflineEnvironmentToolExecutor(activeEnvID, activeCWD, cause, config.Tool, knownTools)
-			}
-		}
-		if _, alreadyOffline := config.StandaloneBash.(*offlineStandaloneBashExecutor); !alreadyOffline {
-			config.StandaloneBash = NewOfflineStandaloneBashExecutor(activeEnvID, cause)
+	execution := config.SessionManager.Execution()
+	active := execution.Target
+	reason := execution.Interruption
+	if reason == "" && config.InitialActiveEnvOffline {
+		reason = strings.TrimSpace(config.InitialActiveEnvOfflineReason)
+		if reason == "" {
+			reason = env.ErrOffline.Error()
 		}
 	}
 	s := &AgentSession{
 		sessionManager: config.SessionManager, systemOptions: systemOptions,
 		resources: config.Resources, reloadRuntime: config.ReloadRuntime, reloadTools: config.ReloadTools,
 		standaloneBash: config.StandaloneBash, resolveStandaloneBash: config.ResolveStandaloneBash,
-		terminals:              config.Terminals,
-		envSwitcher:            config.EnvironmentSwitcher,
-		envPreflight:           config.EnvironmentPreflight,
-		onEnvOffline:           config.OnEnvironmentOffline,
-		resolveExecutionEnv:    config.ResolveExecutionEnvironment,
-		activeEnvID:            activeEnvID,
-		activeCWD:              activeCWD,
-		activePathStyle:        activePathStyle,
-		activeEnvOffline:       config.InitialActiveEnvOffline,
-		activeEnvOfflineReason: activeEnvOfflineReason,
-		bashCommandPrefix:      config.BashCommandPrefix, resolveBashPrefix: config.ResolveBashCommandPrefix,
+		terminals:   config.Terminals,
+		envSwitcher: config.EnvironmentSwitcher,
+
+		onEnvOffline:        config.OnEnvironmentOffline,
+		resolveExecutionEnv: config.ResolveExecutionEnvironment,
+		execution:           ExecutionState{Target: active, Interrupted: reason != "", Reason: reason, binding: config.InitialBinding},
+		environments:        config.Environments,
+		interruptionPending: reason != "" && execution.Interruption == "",
+		bashCommandPrefix:   config.BashCommandPrefix, resolveBashPrefix: config.ResolveBashCommandPrefix,
 		toolExecutor: config.Tool, toolRegistry: toolRegistry, toolOrder: toolOrder,
 		toolMetadata:   cloneToolMetadataForRegistry(config.ToolMetadata, toolRegistry),
 		beforeToolCall: composeBeforeToolHooks(config.BeforeToolCall, config.Hooks.ToolCall),
@@ -805,6 +793,14 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 				return nil, fmt.Errorf("%w: initial thinking level change: %w", ErrTranscriptCommit, err)
 			}
 		}
+	}
+	if s.environments != nil {
+		s.unsubscribeEnvironment = s.environments.Subscribe(func(event env.Event) {
+			if id, _ := s.ActiveEnvironment(); id == event.EnvID {
+				s.checkEnvironment()
+			}
+		})
+		s.checkEnvironment()
 	}
 	if s.hooks.SessionStart != nil {
 		startEvent := SessionStartHookEvent{Reason: SessionStartup}
@@ -1372,13 +1368,11 @@ func (s *AgentSession) prepareTurn(ctx context.Context, turn TurnContext) (TurnS
 		if err := s.contextCompactionCause(); err != nil {
 			return TurnSnapshot{}, err
 		}
-		if err := s.prepareContextReminder(ctx, &snapshot, turn.Messages); err != nil {
-			return TurnSnapshot{}, err
-		}
-		if err := s.recoverOfflineEnvironmentIfReconnected(ctx, &snapshot); err != nil {
-			return TurnSnapshot{}, err
-		}
+		s.checkEnvironment()
 		if err := s.prepareExecutionEnvironmentNotice(ctx, &snapshot, turn.Messages); err != nil {
+			return TurnSnapshot{}, err
+		}
+		if err := s.prepareContextReminder(ctx, &snapshot, turn.Messages); err != nil {
 			return TurnSnapshot{}, err
 		}
 	}
@@ -1599,6 +1593,11 @@ func (s *AgentSession) AppendCustomEntry(ctx context.Context, customType string,
 	if err != nil {
 		return session.Entry{}, fmt.Errorf("%w: custom entry: %w", ErrTranscriptCommit, err)
 	}
+	s.emitEntryAppended(ctx, entry)
+	return entry, nil
+}
+
+func (s *AgentSession) emitEntryAppended(ctx context.Context, entry session.Entry) {
 	s.mu.RLock()
 	observers := make([]SessionObserver, 0, len(s.observers))
 	for _, observer := range s.observers {
@@ -1608,7 +1607,6 @@ func (s *AgentSession) AppendCustomEntry(ctx context.Context, customType string,
 	}
 	s.mu.RUnlock()
 	s.emitToObservers(ctx, observers, EntryAppendedEvent{Entry: entry})
-	return entry, nil
 }
 
 // SetSessionName persists the sanitized session_info entry before publishing
@@ -1764,16 +1762,8 @@ func (s *AgentSession) publishToolRuntime(
 	if replaceStandalone {
 		s.standaloneBash = standaloneBash
 	}
-	if hasEnvAvailability {
-		nextReason := ""
-		if activeEnvOffline {
-			nextReason = strings.TrimSpace(activeEnvOfflineReason)
-		}
-		if s.activeEnvOffline != activeEnvOffline || s.activeEnvOfflineReason != nextReason {
-			s.activeEnvOffline = activeEnvOffline
-			s.activeEnvOfflineReason = nextReason
-			s.notifyReadChange("controls")
-		}
+	if hasEnvAvailability && activeEnvOffline && !s.execution.Interrupted {
+		s.suspendExecutionLocked(activeEnvOfflineReason)
 	}
 	s.mu.Unlock()
 	return nil
@@ -2541,6 +2531,11 @@ func (s *AgentSession) ReloadMessagesFromSession() error {
 }
 
 func (s *AgentSession) afterCompaction(ctx context.Context, result session.CompactResult, reason CompactionReason, willRetry bool) {
+	s.mu.Lock()
+	s.lastEnvTransition = nil
+	s.agentAcknowledgedEnv = nil
+	s.agentAcknowledgedWindowID = ""
+	s.mu.Unlock()
 	if hook := s.hooks.SessionCompact; hook != nil {
 		firstKept, tokensBefore := result.Input.FirstKeptEntryID, result.Input.TokensBefore
 		if result.Output.FromExtension {
@@ -3477,6 +3472,12 @@ func (s *AgentSession) Shutdown(ctx context.Context, options SessionShutdownOpti
 	}
 	if options.BeforeInvalidate != nil {
 		options.BeforeInvalidate()
+	}
+	if s.unsubscribeEnvironment != nil {
+		s.unsubscribeEnvironment()
+	}
+	if err := s.stopExecution(); err != nil {
+		return err
 	}
 	if managerErr := s.sessionManager.Close(); managerErr != nil {
 		return managerErr

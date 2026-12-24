@@ -546,8 +546,9 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const settingsCwd = isRemoteEnvironment(activeEnvId)
     ? (controller.snapshot?.defaultCwd || "")
     : (controller.workingDirectory || controller.snapshot?.defaultCwd || "");
+  const executionInterrupted = controller.runtimeState ? controller.runtimeState.activeEnvOffline : controller.sessionView?.activeEnvOffline;
   const showEnvironmentSwitcher = !controller.backend
-    && (controller.environments.length > 1 || isRemoteEnvironment(activeEnvId));
+    && (executionInterrupted || controller.environments.length > 1 || isRemoteEnvironment(activeEnvId));
   const showTerminalAction = Boolean(controller.activeSessionId && !readOnly && !controller.backend);
 
   const settings = (
@@ -716,6 +717,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
             terminalOpen={sidePanel?.kind === "terminal"}
             onToggleTerminal={toggleTerminal}
             showEnvironment={showEnvironmentSwitcher}
+            interrupted={executionInterrupted}
             environments={controller.environments}
             activeEnvironmentId={activeEnvId}
             sessionEnvironmentId={controller.sessionEnvironmentId}

@@ -528,6 +528,8 @@ test("RemoteApplicationClient routes environment management and env-scoped works
   await client.browseDirectories("/workspace");
   await client.browseDirectories("/workspace", "local");
   await client.browseDirectories("/workspace", "ssh-dev");
+  await client.models("/workspace", "local");
+  await client.models("/workspace", "ssh-dev");
   await client.projectTrust("/workspace", "local");
   await client.projectTrust("/workspace", "ssh-dev");
   await client.trustProject("/workspace", "local");
@@ -581,6 +583,8 @@ test("RemoteApplicationClient routes environment management and env-scoped works
   await client.setSkillModelInvocation("/workspace", "/workspace/.pi-go/skills/review/SKILL.md", true, "ssh-dev");
 
   const findReq = (predicate) => requests.find(predicate);
+  assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/models?cwd=%2Fworkspace"));
+  assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/models?cwd=%2Fworkspace&env=ssh-dev"));
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/system/cwd/browse?path=%2Fworkspace"));
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/system/cwd/browse?path=%2Fworkspace&env=ssh-dev"));
   assert.ok(findReq((r) => r.method === "GET" && r.path === "/api/v1/system/project-trust?cwd=%2Fworkspace"));

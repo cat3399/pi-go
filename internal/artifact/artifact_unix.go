@@ -1,10 +1,11 @@
 //go:build !windows
 
-package tool
+package artifact
 
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 func platformCreatePrivateTempDirectory(parent, prefix string) (string, error) {
@@ -25,8 +26,14 @@ func platformCreatePrivateDirectory(path string) error {
 	return os.Chmod(path, 0o700)
 }
 
-func platformCreatePrivateTempFile(root, prefix, suffix string) (*os.File, error) {
-	file, err := os.CreateTemp(root, prefix+"*"+suffix)
+func platformCreatePrivateFile(root, prefix, suffix string, random bool) (*os.File, error) {
+	var file *os.File
+	var err error
+	if random {
+		file, err = os.CreateTemp(root, prefix+"*"+suffix)
+	} else {
+		file, err = os.OpenFile(filepath.Join(root, prefix+suffix), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	}
 	if err != nil {
 		return nil, err
 	}

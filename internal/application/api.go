@@ -84,6 +84,7 @@ type API interface {
 	SessionImageAt(context.Context, string, string, string, int) (SessionImage, error)
 	OpenBashOutput(context.Context, string, string) (BashOutput, error)
 	RunningIDs() []string
+	ListWorkspaceModels(ctx context.Context, envID, cwd string) (ModelsSnapshot, error)
 	ListModels(context.Context, string) (ModelsSnapshot, error)
 	GetUISettings(context.Context, string) (UISettings, error)
 	SetTheme(context.Context, string, string) (UISettings, error)

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult, error) {
@@ -24,7 +26,7 @@ func (s *FilesystemSuite) read(ctx context.Context, input ReadInput) (ToolResult
 	if err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -391,4 +393,16 @@ func (s streamedReadText) truncation() FilesystemTruncation {
 		TotalLines: s.selectedLines, TotalBytes: s.selectedBytes, OutputLines: s.outputLines,
 		OutputBytes: s.outputBytes, FirstLineLarge: s.firstLineLarge,
 	}
+}
+
+func openRegularReadFile(path string) (*os.File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	f, err := fileio.OpenRegular(path, info)
+	if errors.Is(err, fileio.ErrNotRegular) {
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedFilesystemFeature, err)
+	}
+	return f, err
 }

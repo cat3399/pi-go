@@ -1108,3 +1108,42 @@ func TestHistoryViewEnvironmentContextAndDialogueTransitions(t *testing.T) {
 		t.Fatalf("single env dialogue records altered: %#v", singleView.Records)
 	}
 }
+
+func TestInterruptionFollowsSessionAcrossNavigationAndOrdinaryFork(t *testing.T) {
+	ctx := context.Background()
+	m, err := InMemorySessionManager(t.TempDir(), NewSessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	root, err := m.AppendThinkingLevelChange(ctx, "off")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.AppendEnvironmentChange("build", "/srv", env.PathStylePOSIX); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.InterruptEnvironment(ctx, "build", "worker lost"); err != nil {
+		t.Fatal(err)
+	}
+	if err = m.Branch(root.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Execution(); got.Target.EnvironmentID != env.LocalID || got.Interruption != "worker lost" {
+		t.Fatalf("navigated: %+v", got)
+	}
+	fork, err := m.CloneBranchedSession(ctx, root.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fork.Close()
+	if fork.Execution().Interruption != "worker lost" {
+		t.Fatal("branch clone bypassed interruption")
+	}
+	if _, err = fork.AppendEnvironmentChange(env.LocalID, m.Cwd(), env.LocalPathStyle()); err != nil {
+		t.Fatal(err)
+	}
+	if fork.Execution().Interruption != "" || m.Execution().Interruption == "" {
+		t.Fatal("explicit recovery should only affect the new session")
+	}
+}

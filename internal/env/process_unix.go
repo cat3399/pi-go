@@ -1,6 +1,6 @@
 //go:build aix || darwin || dragonfly || freebsd || linux || netbsd || openbsd || solaris
 
-package tool
+package env
 
 import (
 	"errors"
@@ -15,9 +15,9 @@ type unixProcessTree struct {
 }
 
 func startLocalProcess(command *exec.Cmd) (localProcessTree, error) {
-	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureExecProcessGroup(command)
 	if err := command.Start(); err != nil {
-		return nil, newRunnerFailure(RunnerFailureSpawn, err)
+		return nil, err
 	}
 	return &unixProcessTree{process: command.Process}, nil
 }

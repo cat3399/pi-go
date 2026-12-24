@@ -10,10 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
-
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
+	"go.yaml.in/yaml/v3"
 )
 
 func frontmatter(raw string) (map[string]string, string, error) {
@@ -445,7 +444,7 @@ func ExpandSkillCommand(text string, skills []Skill) string {
 // ExpandSkillCommandWithEnv expands explicit /skill:<name> commands, reading
 // remote project skills through driver.FileIO() while Core global skills
 // continue to be read from Core disk.
-func ExpandSkillCommandWithEnv(ctx context.Context, text string, skills []Skill, driver env.Driver) string {
+func ExpandSkillCommandWithEnv(ctx context.Context, text string, skills []Skill, driver env.FileSource) string {
 	if !strings.HasPrefix(text, "/skill:") {
 		return text
 	}
@@ -521,7 +520,7 @@ func ExpandPromptInput(text string, snapshot Snapshot) string {
 
 // ExpandPromptInputWithEnv is the environment-aware counterpart to
 // ExpandPromptInput.
-func ExpandPromptInputWithEnv(ctx context.Context, text string, snapshot Snapshot, driver env.Driver) string {
+func ExpandPromptInputWithEnv(ctx context.Context, text string, snapshot Snapshot, driver env.FileSource) string {
 	return ExpandTemplate(ExpandSkillCommandWithEnv(ctx, text, snapshot.Skills, driver), snapshot.Templates)
 }
 

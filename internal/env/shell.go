@@ -1,4 +1,4 @@
-package tool
+package env
 
 import (
 	"errors"
@@ -28,7 +28,7 @@ func environmentValue(environment []string, name string, foldCase bool) (string,
 	var value string
 	var found bool
 	for _, entry := range environment {
-		key, candidate, ok := splitEnvironmentEntry(entry)
+		key, candidate, ok := SplitEnvEntry(entry)
 		if !ok {
 			continue
 		}
@@ -42,22 +42,6 @@ func environmentValue(environment []string, name string, foldCase bool) (string,
 		}
 	}
 	return value, found
-}
-
-func splitEnvironmentEntry(entry string) (string, string, bool) {
-	if entry == "" {
-		return "", "", false
-	}
-	start := 0
-	if entry[0] == '=' {
-		start = 1
-	}
-	index := strings.IndexByte(entry[start:], '=')
-	if index < 0 {
-		return "", "", false
-	}
-	index += start
-	return entry[:index], entry[index+1:], true
 }
 
 func executableAt(path string) bool {

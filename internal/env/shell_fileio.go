@@ -52,7 +52,7 @@ func envEntriesToMap(entries []string) map[string]string {
 	}
 	out := make(map[string]string, len(entries))
 	for _, entry := range entries {
-		if k, v, ok := splitEnvEntry(entry); ok {
+		if k, v, ok := SplitEnvEntry(entry); ok {
 			out[k] = v
 		}
 	}
@@ -206,7 +206,7 @@ func buildPGIDWrappedCommand(token, workDir string, envOverlay []string, command
 		sb.WriteString(" || exit $?\n")
 	}
 	for _, entry := range envOverlay {
-		k, v, ok := splitEnvEntry(entry)
+		k, v, ok := SplitEnvEntry(entry)
 		if !ok || !isValidPOSIXEnvKey(k) {
 			continue
 		}

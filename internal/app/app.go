@@ -304,7 +304,7 @@ func applyExplicitSessionEnvironment(
 	if sameEnv && !sameCWD && targetEnvID != env.LocalID && deps.pathStyle != "" {
 		sameCWD = env.CleanPath(deps.pathStyle, targetCWD) == env.CleanPath(deps.pathStyle, curCWD)
 	}
-	if sameEnv && sameCWD {
+	if offline, _ := current.ActiveEnvironmentOffline(); sameEnv && sameCWD && !offline {
 		return nil
 	}
 	result, err := current.SwitchEnvironmentWithSource(ctx, targetEnvID, targetCWD, "user")

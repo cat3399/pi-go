@@ -387,6 +387,10 @@ func readHandoffFile(ctx context.Context, deps Deps, path string) (string, error
 	if deps.Envs == nil {
 		return "", fmt.Errorf("environment manager is not available to read handoff file")
 	}
+	ctx, admitErr := admitWorkspace(ctx, deps)
+	if admitErr != nil {
+		return "", admitErr
+	}
 	activeEnvID, activeCWD := deps.Session.ActiveEnvironment()
 	drv, err := deps.Envs.Acquire(ctx, activeEnvID)
 	if err != nil {

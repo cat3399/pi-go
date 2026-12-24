@@ -822,9 +822,7 @@ func (s *Service) LiveState(id string) (State, bool, error) {
 		return State{}, false, nil
 	}
 	state, err := managed.runner().State()
-	if err == nil && s != nil && s.envs != nil {
-		state.ActiveEnvOffline = isActiveEnvOffline(s.envs, state.ActiveEnvironmentID, state.ActiveEnvOffline)
-	}
+
 	return state, true, err
 }
 

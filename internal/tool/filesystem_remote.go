@@ -123,7 +123,7 @@ func spoolRemoteImageSource(
 }
 
 func (s *FilesystemSuite) findRemote(ctx context.Context, driver env.Driver, input FindInput, rootInput string) (ToolResult, error) {
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -315,7 +315,7 @@ func (s *FilesystemSuite) findRemote(ctx context.Context, driver env.Driver, inp
 }
 
 func (s *FilesystemSuite) grepRemote(ctx context.Context, driver env.Driver, input GrepInput, rootInput string) (ToolResult, error) {
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}

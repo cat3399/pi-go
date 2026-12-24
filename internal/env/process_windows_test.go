@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package env
 
 import (
 	"errors"

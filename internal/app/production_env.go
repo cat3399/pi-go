@@ -27,6 +27,14 @@ type compositeToolExecutor struct {
 
 func (c *compositeToolExecutor) Name() string { return "production" }
 
+func (c *compositeToolExecutor) IsControlTool(name string) bool {
+	if c == nil {
+		return false
+	}
+	control, ok := c.extra.(agent.ControlToolSet)
+	return ok && control.IsControlTool(name)
+}
+
 func (c *compositeToolExecutor) Supports(name string) bool {
 	if c == nil {
 		return false
@@ -234,66 +242,6 @@ func (h *handoffEnvManager) closeIfUnused() error {
 		return mgr.Close()
 	}
 	return nil
-}
-
-// offlineResourceDriver is a stateless remote metadata stub returned to
-// resource.Service (and supplied as a remote-kind hint to model.Runtime) when a
-// session's non-local primary environment is offline. Its FileIO() is nil so
-// resource discovery degrades cleanly to Core-only assets while preserving
-// non-local semantics and fail-closed trust checks.
-type offlineResourceDriver struct {
-	id        string
-	kind      env.DriverKind
-	pathStyle env.PathStyle
-	cause     error
-}
-
-func newOfflineResourceDriver(envID string, kind env.DriverKind, style env.PathStyle, cause error) *offlineResourceDriver {
-	if kind == "" || kind == env.DriverLocal {
-		kind = env.DriverWorker
-	}
-	if style == "" {
-		style = env.PathStylePOSIX
-	}
-	if cause == nil {
-		cause = env.ErrOffline
-	}
-	return &offlineResourceDriver{
-		id:        env.NormalizeID(envID),
-		kind:      kind,
-		pathStyle: style,
-		cause:     cause,
-	}
-}
-
-func (d *offlineResourceDriver) ID() string               { return d.id }
-func (d *offlineResourceDriver) Kind() env.DriverKind     { return d.kind }
-func (d *offlineResourceDriver) PathStyle() env.PathStyle { return d.pathStyle }
-func (d *offlineResourceDriver) SnapshotInfo() env.Info {
-	return env.Info{
-		ID:        d.id,
-		Driver:    d.kind,
-		PathStyle: d.pathStyle,
-		Status:    env.StatusOffline,
-		LastError: d.cause.Error(),
-	}
-}
-func (d *offlineResourceDriver) Exec(context.Context, env.ExecRequest, env.OutputSink) (env.ExitStatus, error) {
-	return env.ExitStatus{}, d.offlineError()
-}
-func (d *offlineResourceDriver) OpenPTY(context.Context, env.PTYOptions) (env.PTYSession, error) {
-	return nil, d.offlineError()
-}
-func (d *offlineResourceDriver) FileIO() env.FileIO { return nil }
-func (d *offlineResourceDriver) Ping(context.Context) (env.Info, error) {
-	return d.SnapshotInfo(), d.offlineError()
-}
-func (d *offlineResourceDriver) Close() error { return nil }
-func (d *offlineResourceDriver) offlineError() error {
-	if errors.Is(d.cause, env.ErrOffline) {
-		return d.cause
-	}
-	return fmt.Errorf("%w: %v", env.ErrOffline, d.cause)
 }
 
 func isCallerCancelled(ctx context.Context, err error) bool {

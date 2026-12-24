@@ -1,14 +1,14 @@
 package tool
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/artifact"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/product"
 )
 
 // StandaloneBashResult is the user-initiated shell result used by
@@ -49,6 +49,7 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 		}
 		return StandaloneBashResult{}, err
 	}
+	b = b.forTarget(ctx, driver)
 	resolved, err := b.resolveExecutionForDriver(driver, BashExecutionContext{})
 	if err != nil {
 		return StandaloneBashResult{}, err
@@ -72,7 +73,11 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 		runErr error
 	)
 	if b.runner != nil {
-		runReq := newRunRequest(input.Command(), resolved.workingDir, resolved.mergedEnv)
+		cmd := input.Command()
+		if b.standalonePrefix != "" {
+			cmd = b.standalonePrefix + "\n" + cmd
+		}
+		runReq := newRunRequest(cmd, resolved.workingDir, resolved.mergedEnv)
 		if er, ok := b.runner.(*EnvRunner); ok {
 			status, runErr = er.runWithoutPrefix(runContext, runReq, state.append)
 		} else {
@@ -83,10 +88,10 @@ func (b *Bash) ExecuteStandalone(ctx context.Context, command string, onChunk fu
 			Command:        input.Command(),
 			WorkingDir:     resolved.workingDir,
 			ShellPath:      resolved.shellPath,
-			CommandPrefix:  "",
+			CommandPrefix:  b.standalonePrefix,
 			InheritHostEnv: false,
 			BaseEnv:        resolved.baseEnv,
-			UnsetEnv:       strippedSessionEnvKeys(),
+			UnsetEnv:       product.SessionEnvKeys(),
 			EnvOverlay:     resolved.envOverlay,
 		}
 		status, runErr = execOnEnvDriver(runContext, driver, execReq, state.append)
@@ -132,7 +137,7 @@ type standaloneBashOutputState struct {
 	rawBytes          uint64
 	cancel            context.CancelCauseFunc
 	onChunk           func(string)
-	decoder           standaloneTextDecoder
+	decoder           artifact.Decoder
 	firstErr          error
 }
 
@@ -146,7 +151,7 @@ func (s *standaloneBashOutputState) append(data []byte) error {
 		return s.firstErr
 	}
 	s.rawBytes = saturatingAdd(s.rawBytes, uint64(len(data)))
-	return s.appendDecoded(s.decoder.decode(data, false))
+	return s.appendDecoded(s.decoder.Decode(data, false))
 }
 
 func (s *standaloneBashOutputState) appendDecoded(decoded string) error {
@@ -156,8 +161,8 @@ func (s *standaloneBashOutputState) appendDecoded(decoded string) error {
 		s.cancel(err)
 		return err
 	}
-	if s.rawBytes > uint64(s.artifactThreshold) && !s.accumulator.artifactComplete && s.accumulator.artifactPath == "" {
-		if err := s.accumulator.ensureArtifact(); err != nil {
+	if s.rawBytes > uint64(s.artifactThreshold) {
+		if err := s.accumulator.Persist(); err != nil {
 			s.firstErr = err
 			s.cancel(err)
 			return err
@@ -173,7 +178,7 @@ func (s *standaloneBashOutputState) settle() (outputSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.accepting = false
-	if trailing := s.decoder.decode(nil, true); trailing != "" && s.firstErr == nil {
+	if trailing := s.decoder.Decode(nil, true); trailing != "" && s.firstErr == nil {
 		_ = s.appendDecoded(trailing)
 	}
 	if err := s.accumulator.finish(); err != nil && s.firstErr == nil {
@@ -183,46 +188,6 @@ func (s *standaloneBashOutputState) settle() (outputSnapshot, error) {
 		s.firstErr = err
 	}
 	return s.accumulator.snapshot(), s.firstErr
-}
-
-// standaloneTextDecoder mirrors TextDecoder.decode(..., {stream:true}) closely
-// enough to keep UTF-8 split across process chunks intact.
-type standaloneTextDecoder struct {
-	pending       []byte
-	atStreamStart bool
-	started       bool
-}
-
-func (d *standaloneTextDecoder) decode(data []byte, final bool) string {
-	combined := make([]byte, 0, len(d.pending)+len(data))
-	combined = append(combined, d.pending...)
-	combined = append(combined, data...)
-	d.pending = nil
-	var decoded strings.Builder
-	for len(combined) > 0 {
-		if !utf8.FullRune(combined) {
-			if final {
-				decoded.WriteRune(utf8.RuneError)
-			} else {
-				d.pending = bytes.Clone(combined)
-			}
-			break
-		}
-		value, width := utf8.DecodeRune(combined)
-		combined = combined[width:]
-		if !d.started {
-			d.started = true
-			d.atStreamStart = true
-		}
-		if d.atStreamStart {
-			d.atStreamStart = false
-			if value == '\ufeff' {
-				continue
-			}
-		}
-		decoded.WriteRune(value)
-	}
-	return decoded.String()
 }
 
 func sanitizeStandaloneOutput(value string) string {

@@ -56,7 +56,7 @@ func (s *FilesystemSuite) Find(ctx context.Context, input FindInput) (ToolResult
 	if isRemoteEnv(driver) {
 		return s.findRemote(ctx, driver, input, rootInput)
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -141,7 +141,7 @@ func (s *FilesystemSuite) Ls(ctx context.Context, input LsInput) (ToolResult, er
 	if err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -241,7 +241,7 @@ func (s *FilesystemSuite) Grep(ctx context.Context, input GrepInput) (ToolResult
 	if isRemoteEnv(driver) {
 		return s.grepRemote(ctx, driver, input, rootInput)
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}

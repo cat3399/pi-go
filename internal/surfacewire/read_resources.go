@@ -283,6 +283,7 @@ func ReadSessionResource(ctx context.Context, api application.API, id, kind stri
 		}
 		return resourceResponse(map[string]any{
 			"sessionId": id, "environmentId": envID, "activeEnvironmentId": activeEnvID, "activeCwd": activeCWD,
+			"activeEnvOffline": value.Interruption != "", "activeEnvOfflineReason": value.Interruption,
 			"version": sessionVersion(value.Version), "info": SessionInfoFromApplication(value.Info),
 			"filePath": value.FilePath, "leafId": value.LeafID, "latestUsage": usage,
 		}, known)

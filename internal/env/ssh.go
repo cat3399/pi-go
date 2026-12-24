@@ -44,6 +44,7 @@ type sshDialCall struct {
 var errDialAllWaitersCanceled = errors.New("ssh dial canceled by callers")
 
 type SSHDriver struct {
+	connectionEpoch
 	mu              sync.Mutex
 	cfg             Config
 	info            Info
@@ -416,6 +417,10 @@ func (d *SSHDriver) acquireClient(ctx context.Context) (*ssh.Client, func(), err
 
 	for {
 		d.mu.Lock()
+		if err := checkBinding(ctx); err != nil {
+			d.mu.Unlock()
+			return nil, nil, err
+		}
 		if d.closed {
 			d.mu.Unlock()
 			return nil, nil, ErrOffline
@@ -503,6 +508,10 @@ func (d *SSHDriver) acquireClient(ctx context.Context) (*ssh.Client, func(), err
 				d.mu.Unlock()
 				return nil, nil, ErrOffline
 			}
+			if err := checkBinding(ctx); err != nil {
+				d.mu.Unlock()
+				return nil, nil, err
+			}
 			if d.client != nil {
 				cli := d.client
 				d.activeOps++
@@ -557,6 +566,7 @@ func (d *SSHDriver) runSharedDial(call *sshDialCall, dialCtx context.Context) {
 			} else {
 				call.err = err
 				if d.client == nil {
+					d.invalidate()
 					d.info.Status = StatusError
 					d.info.LastError = err.Error()
 					infoCopy = d.info
@@ -618,6 +628,15 @@ func (d *SSHDriver) runSharedDial(call *sshDialCall, dialCtx context.Context) {
 	cb := d.onStatusChange
 	d.mu.Unlock()
 
+	// Observe transport death even with no active command. Intentional
+	// eviction detaches the client first, so it does not revoke bindings.
+	go func() {
+		err := cli.Wait()
+		if err == nil {
+			err = io.EOF
+		}
+		d.detachClient(cli, fmt.Errorf("ssh disconnected: %w", err))
+	}()
 	if interval > 0 {
 		go d.runKeepalive(cli, stopCh, interval)
 	}
@@ -663,6 +682,7 @@ func (d *SSHDriver) detachClient(broken *ssh.Client, reason error) bool {
 	var cb func(Info)
 	if !d.closed {
 		if reason != nil {
+			d.invalidate()
 			d.info.Status = StatusError
 			d.info.LastError = reason.Error()
 		} else {
@@ -684,12 +704,20 @@ func (d *SSHDriver) detachClient(broken *ssh.Client, reason error) bool {
 
 func (d *SSHDriver) invalidateClientIfIdle(broken *ssh.Client, reason error) bool {
 	d.mu.Lock()
-	if d.client != broken || d.activeOps > 0 {
+	// The transport observer may have already detached it. Reacquiring
+	// will check the binding epoch before any new connection is used.
+	if d.client != broken {
+		retry := !d.closed
+		d.mu.Unlock()
+		return retry
+	}
+	if d.activeOps > 0 {
 		d.mu.Unlock()
 		return false
 	}
 	client, sftpCli, sftpSess, stopCh := d.detachLocked()
 	if reason != nil {
+		d.invalidate()
 		d.info.Status = StatusError
 		d.info.LastError = reason.Error()
 	} else {
@@ -732,6 +760,7 @@ func (d *SSHDriver) runKeepalive(cli *ssh.Client, stopCh <-chan struct{}, interv
 				// to StatusError, stalled ops unblock, and subsequent Acquire/Ping
 				// can reconnect cleanly.
 				client, sftpCli, sftpSess, sc := d.detachLocked()
+				d.invalidate()
 				d.info.Status = StatusError
 				d.info.LastError = fmt.Sprintf("ssh keepalive: %v", err)
 				infoCopy := d.info
@@ -765,7 +794,7 @@ func (d *SSHDriver) openSession(ctx context.Context) (*ssh.Client, *ssh.Session,
 		return nil, nil, nil, fmt.Errorf("ssh new session: %w", err)
 	}
 	// Pooled connection may be stale; invalidate only when no other ops are active.
-	if !d.invalidateClientIfIdle(cli, nil) {
+	if !d.invalidateClientIfIdle(cli, err) {
 		return nil, nil, nil, fmt.Errorf("ssh new session: %w", err)
 	}
 
@@ -1041,9 +1070,11 @@ func (d *SSHDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSink) 
 	status := interpretSSHWait(waitErr)
 	if waitErr != nil && !status.HasCode {
 		var exitMissing *ssh.ExitMissingError
-		if !errors.As(waitErr, &exitMissing) {
-			return status, waitErr
+		if errors.As(waitErr, &exitMissing) || errors.Is(waitErr, io.EOF) {
+			d.detachClient(cli, waitErr)
+			return status, fmt.Errorf("%w: SSH connection lost, command result unknown: %v", ErrOffline, waitErr)
 		}
+		return status, waitErr
 	}
 	return status, nil
 }
@@ -1096,14 +1127,8 @@ func buildSSHExecRemoteCmd(cfgEnv map[string]string, cfgShell, cfgPrefix, cfgDef
 		fullCmd = "exec " + strings.Join(quoted, " ")
 		shellPath = "sh"
 	} else {
-		prefix := req.CommandPrefix
-		if prefix == "" {
-			prefix = cfgPrefix
-		}
-		shellPath = req.ShellPath
-		if shellPath == "" {
-			shellPath = cfgShell
-		}
+		var prefix string
+		shellPath, prefix = req.shellOptions(cfgShell, cfgPrefix)
 		if shellPath == "" {
 			shellPath = "sh"
 		}
@@ -1130,7 +1155,7 @@ func buildSSHPTYStartCmd(workDir, shellPath string, unsetEnv []string, overlay [
 		sb.WriteString(unsetPrefix)
 	}
 	for _, entry := range overlay {
-		if k, v, ok := splitEnvEntry(entry); ok && isValidPOSIXEnvKey(k) {
+		if k, v, ok := SplitEnvEntry(entry); ok && isValidPOSIXEnvKey(k) {
 			sb.WriteString("export ")
 			sb.WriteString(k)
 			sb.WriteString("=")
@@ -1201,7 +1226,7 @@ func (d *SSHDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession, e
 	}
 
 	for _, entry := range overlay {
-		if k, v, ok := splitEnvEntry(entry); ok {
+		if k, v, ok := SplitEnvEntry(entry); ok {
 			_ = sess.Setenv(k, v) // Best-effort; servers may restrict AcceptEnv.
 		}
 	}
@@ -1471,7 +1496,7 @@ func (d *SSHDriver) acquireSFTP(ctx context.Context) (*sftpClient, func(), error
 		if isSSHOpenChannelError(err) {
 			return nil, nil, fmt.Errorf("ssh sftp session: %w", err)
 		}
-		if !d.invalidateClientIfIdle(cli, nil) {
+		if !d.invalidateClientIfIdle(cli, err) {
 			return nil, nil, fmt.Errorf("ssh sftp session: %w", err)
 		}
 		cli, release, err = d.acquireClient(ctx)

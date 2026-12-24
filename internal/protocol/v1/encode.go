@@ -206,6 +206,10 @@ func stateWire(value application.State) map[string]any {
 		"autoRetryEnabled": value.AutoRetryEnabled, "messageCount": value.MessageCount,
 		"pendingMessageCount": value.PendingMessageCount, "queuedMessages": queueWire(value.QueuedMessages),
 	}
+	if value.ActiveEnvOffline {
+		state["activeEnvOffline"] = true
+		state["activeEnvOfflineReason"] = value.ActiveEnvOfflineReason
+	}
 	if value.SessionFile != nil {
 		state["sessionFile"] = *value.SessionFile
 	}

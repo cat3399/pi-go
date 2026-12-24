@@ -1,6 +1,6 @@
 //go:build windows && (amd64 || arm64)
 
-package tool
+package env
 
 // jobObjectBasicLimit mirrors JOBOBJECT_BASIC_LIMIT_INFORMATION on 64-bit
 // Windows. Its natural field alignment already supplies the required padding.

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
+
 	"strconv"
 	"strings"
 	"time"
@@ -353,28 +353,4 @@ func createAddedFilePatch(gitPath, content string) string {
 		fmt.Sprintf("@@ -0,0 +1,%d @@", len(lines)),
 		body + noNewlineMarker,
 	}, "\n")
-}
-
-func runGitRaw(ctx context.Context, cwd string, maxBytes int, arguments ...string) ([]byte, error) {
-	operationContext, cancel := context.WithTimeout(normalizeContext(ctx), gitChangesTimeout)
-	defer cancel()
-	command := exec.CommandContext(operationContext, "git", append([]string{"-C", cwd}, arguments...)...)
-	command.Env = append(os.Environ(), "LC_ALL=C")
-	output, err := command.Output()
-	if errors.Is(operationContext.Err(), context.DeadlineExceeded) {
-		return nil, errors.New("git operation timed out")
-	}
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			if message := strings.TrimSpace(string(exit.Stderr)); message != "" {
-				return nil, errors.New(message)
-			}
-		}
-		return nil, err
-	}
-	if len(output) > maxBytes {
-		return nil, fmt.Errorf("git output exceeded %d bytes", maxBytes)
-	}
-	return output, nil
 }

@@ -337,11 +337,8 @@ func (a *remoteSessionTUIAPI) SetTheme(_ context.Context, cwd, theme string) (ap
 	return application.UISettings{Theme: theme}, nil
 }
 
-func (a *remoteSessionTUIAPI) ListModels(_ context.Context, cwd string) (application.ModelsSnapshot, error) {
-	a.listModelsCWDs = append(a.listModelsCWDs, cwd)
-	if err := assertHostDirExists(cwd); err != nil {
-		return application.ModelsSnapshot{}, err
-	}
+func (a *remoteSessionTUIAPI) ListWorkspaceModels(_ context.Context, id, cwd string) (application.ModelsSnapshot, error) {
+	a.listModelsCWDs = append(a.listModelsCWDs, id+":"+cwd)
 	return application.ModelsSnapshot{
 		Models: []application.AvailableModel{{Provider: "openai", ID: "gpt-5", Name: "GPT-5"}},
 	}, nil
@@ -441,14 +438,14 @@ func TestRemoteSessionTUIStartupSettingsModelLoginAndFileCompletion(t *testing.T
 	}
 	_ = model.closeSelector()
 
-	// 3. /model uses host DefaultCWD().
+	// 3. /model uses the primary project, even if it has no local directory.
 	modelCmd := selectorCommandAt(t, model.openModelSelector(""), 1)
 	modelLoaded, ok := modelCmd().(selectorLoadedMsg)
 	if !ok || modelLoaded.err != nil || len(modelLoaded.models.Models) != 1 {
 		t.Fatalf("model selector load = %#v", modelLoaded)
 	}
-	if len(api.listModelsCWDs) != 1 || api.listModelsCWDs[0] != hostDir {
-		t.Fatalf("ListModels cwds = %#v, want [%q]", api.listModelsCWDs, hostDir)
+	if len(api.listModelsCWDs) != 1 || api.listModelsCWDs[0] != "prod-ssh:"+remoteCWD {
+		t.Fatalf("ListModels cwds = %#v, want [%q]", api.listModelsCWDs, "prod-ssh:"+remoteCWD)
 	}
 	_ = model.closeSelector()
 
@@ -507,12 +504,12 @@ func TestStateLineShowsOfflineAndErrorActiveEnvironmentAndSlashEnvShowsRemoved(t
 	model.width, model.height = 120, 24
 	model.composer.SetWidth(120)
 
-	// 1. ActiveEnvOffline=true marks active SSH env as :offline even when GetEnvironment reports StatusReady.
+	// 1. ActiveEnvOffline=true marks active SSH env as :suspended when GetEnvironment reports StatusReady.
 	model.state.ActiveEnvironmentID = "prod-ssh"
 	model.state.ActiveCWD = "/srv/app"
 	model.state.ActiveEnvOffline = true
-	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:prod-ssh:offline]") {
-		t.Fatalf("status line with ActiveEnvOffline=true missing [env:prod-ssh:offline]: %q", line)
+	if line := StripTerminalSequences(model.renderStateLine(120)); !strings.Contains(line, "[env:prod-ssh:suspended]") {
+		t.Fatalf("status line with ActiveEnvOffline=true missing [env:prod-ssh:suspended]: %q", line)
 	}
 
 	// 2. GetEnvironment returning StatusOffline shows :offline even if state.ActiveEnvOffline is false.

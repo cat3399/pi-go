@@ -1109,6 +1109,10 @@ func TestSSHDriverAutoReconnectAndManagerAcquireReapTestConfig(t *testing.T) {
 	}
 	sshDrv := drv.(*SSHDriver)
 
+	binding, err := mgr.Bind("ssh-mgr")
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Force-close underlying pooled ssh.Client to simulate remote network drop.
 	sshDrv.mu.Lock()
 	rawClient := sshDrv.client
@@ -1118,7 +1122,11 @@ func TestSSHDriverAutoReconnectAndManagerAcquireReapTestConfig(t *testing.T) {
 	}
 	_ = rawClient.Close()
 
-	// Next Exec MUST transparently reconnect on the dead pooled connection!
+	// A stale session must never borrow a reconnected transport.
+	if _, err := sshDrv.Exec(binding.Context(context.Background()), ExecRequest{Command: "echo blocked"}, nil); !errors.Is(err, ErrOffline) {
+		t.Fatalf("stale selection was accepted: %v", err)
+	}
+	// A separate connectivity probe can reconnect without resuming the session.
 	var out bytes.Buffer
 	st, err := sshDrv.Exec(context.Background(), ExecRequest{Command: "echo healed"}, func(b []byte) error {
 		out.Write(b)
@@ -1128,9 +1136,19 @@ func TestSSHDriverAutoReconnectAndManagerAcquireReapTestConfig(t *testing.T) {
 		t.Fatalf("auto-reconnect Exec failed: st=%+v err=%v out=%q", st, err, out.String())
 	}
 
+	if binding.Valid() {
+		t.Fatal("transport reconnect revived the previous selection")
+	}
+	fresh, err := mgr.Bind("ssh-mgr")
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Manager.ReapIdle evicts idle SSH driver when activeOps == 0.
 	if evicted := mgr.ReapIdle(0); evicted != 1 {
 		t.Fatalf("Manager.ReapIdle(0) = %d, want 1", evicted)
+	}
+	if !fresh.Valid() {
+		t.Fatal("orderly eviction incorrectly revoked selection")
 	}
 	// Manager.Test reconnects and probes live status.
 	info, err := mgr.Test(context.Background(), "ssh-mgr")

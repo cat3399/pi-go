@@ -56,7 +56,7 @@ func (a *selectorTestAPI) StartProviderOAuth(_ context.Context, providerID strin
 	return nil, a.oauthErr
 }
 
-func (a *selectorTestAPI) ListModels(context.Context, string) (application.ModelsSnapshot, error) {
+func (a *selectorTestAPI) ListWorkspaceModels(context.Context, string, string) (application.ModelsSnapshot, error) {
 	return a.models, a.modelErr
 }
 

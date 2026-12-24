@@ -99,29 +99,13 @@ func (s *Service) sessionResourceDirectoriesForEnv(envID string) ([]string, erro
 	}
 	extra := make([]dirEntry, 0)
 	appendActiveEnv := func(manager *session.SessionManager, activeEnvID, activeCWD string) {
-		activeEnvID = env.NormalizeID(activeEnvID)
 		if activeCWD == "" {
 			return
 		}
-		if manager != nil {
-			location := manager.Location()
-			locEnvID := env.NormalizeID(location.EnvironmentID)
-			if activeEnvID == locEnvID && activeCWD == location.Cwd {
-				return
-			}
-			// When OpenSessionManager overrides a stale disk header CWD without
-			// an explicit EnvironmentChange entry, ActiveEnvironment falls back
-			// to header.WorkingDir(). Do not re-authorize the stale header CWD.
-			header := manager.Header()
-			if location.Cwd != "" &&
-				activeEnvID == env.NormalizeID(header.EnvironmentID()) &&
-				activeCWD == header.WorkingDir() &&
-				activeCWD != location.Cwd &&
-				!sessionHasEnvironmentChange(manager) {
-				return
-			}
+		loc := manager.Location()
+		if activeEnvID != loc.EnvironmentID || activeCWD != loc.Cwd {
+			extra = append(extra, dirEntry{envID: activeEnvID, cwd: activeCWD})
 		}
-		extra = append(extra, dirEntry{envID: activeEnvID, cwd: activeCWD})
 	}
 	for _, managed := range s.activeSessions() {
 		if managed.session != nil && managed.session.Runtime() != nil {
@@ -158,22 +142,6 @@ func (s *Service) sessionResourceDirectoriesForEnv(envID string) ([]string, erro
 		}
 	}
 	return result, nil
-}
-
-func sessionHasEnvironmentChange(manager *session.SessionManager) bool {
-	if manager == nil {
-		return false
-	}
-	path, err := manager.BranchPath("")
-	if err != nil {
-		return false
-	}
-	for i := len(path) - 1; i >= 0; i-- {
-		if _, ok := path[i].EnvironmentChange(); ok {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Service) allowResourceRoot(root string) {

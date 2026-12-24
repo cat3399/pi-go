@@ -21,6 +21,13 @@ func (s *AgentSession) Terminal(ctx context.Context, req terminal.Request) (term
 			return terminal.Result{}, ErrBusy
 		}
 	}
+	if req.Action == terminal.Open || req.Action == terminal.Run || req.Action == terminal.Write {
+		var err error
+		ctx, err = s.AdmitExecution(ctx)
+		if err != nil {
+			return terminal.Result{}, err
+		}
+	}
 	return s.terminals.View(ctx, req)
 }
 

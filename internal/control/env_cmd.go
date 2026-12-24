@@ -1,7 +1,6 @@
 package control
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -10,8 +9,10 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/cat3399/pi-go/internal/artifact"
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/llm"
+	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/tool"
 )
 
@@ -52,25 +53,20 @@ the session's active environment. Core host environment variables are never
 forwarded to non-local environments.
 `
 
-var strippedSessionEnvKeys = []string{
-	"PI_ENVIRONMENT_ID",
-	"PI_EXECUTABLE",
-	"PI_MODEL",
-	"PI_PROVIDER",
-	"PI_REASONING_LEVEL",
-	"PI_SESSION_AGENT_DIR",
-	"PI_SESSION_ENDPOINT",
-	"PI_SESSION_FILE",
-	"PI_SESSION_ID",
-	"PI_SESSION_TOKEN",
-}
-
 func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, report func(string), allowSpillWithReport bool) (string, error) {
 	if len(args) == 0 || isHelpArg(args[0]) {
 		return formatEnvHelp(deps.DisableEnvSwitch), nil
 	}
 	sub := args[0]
 	rest := args[1:]
+	switch sub {
+	case "exec", "read", "write", "edit", "ls", "grep", "find", "cp":
+		var err error
+		ctx, err = admitWorkspace(ctx, deps)
+		if err != nil {
+			return "", err
+		}
+	}
 	switch sub {
 	case "list":
 		return executeEnvList(deps, rest)
@@ -99,6 +95,13 @@ func executeEnv(ctx context.Context, deps Deps, args []string, stdin string, rep
 	default:
 		return "", fmt.Errorf("unknown env command %q (run `pi-go env --help`)", sub)
 	}
+}
+
+func admitWorkspace(ctx context.Context, deps Deps) (context.Context, error) {
+	if deps.Session == nil {
+		return ctx, nil
+	}
+	return deps.Session.AdmitExecution(ctx)
 }
 
 func requireEnvs(deps Deps) (EnvironmentAccess, error) {
@@ -297,7 +300,10 @@ func executeEnvUse(ctx context.Context, deps Deps, args []string) (string, error
 	if deps.Session == nil {
 		return "", fmt.Errorf("env use requires an active session")
 	}
-	id := fs.Arg(0)
+	id := strings.TrimSpace(fs.Arg(0))
+	if err := env.ValidateID(id); err != nil {
+		return "", err
+	}
 	cwd := *cwdFlag
 	if fs.NArg() == 2 {
 		if cwd != "" {
@@ -317,20 +323,45 @@ func executeEnvUse(ctx context.Context, deps Deps, args []string) (string, error
 	if *jsonOut {
 		return formatJSON(result)
 	}
+	meta := ""
+	if deps.Envs != nil {
+		if info, ok := deps.Envs.GetInfo(result.EnvironmentID); ok {
+			meta = formatEnvUseMeta(info)
+		}
+	}
+	metaSuffix := ""
+	if meta != "" {
+		metaSuffix = " [" + meta + "]"
+	}
 	switch result.State {
 	case "accepted":
+		cwdLabel := ""
 		if result.CWD != "" {
-			return fmt.Sprintf("Switched active environment to %s (cwd: %s). Subsequent tool calls now run in %s (any sibling tool calls in the same batch ran in the previous environment).", result.EnvironmentID, result.CWD, result.EnvironmentID), nil
+			cwdLabel = fmt.Sprintf(" (cwd: %s)", result.CWD)
 		}
-		return fmt.Sprintf("Switched active environment to %s. Subsequent tool calls now run in %s (any sibling tool calls in the same batch ran in the previous environment).", result.EnvironmentID, result.EnvironmentID), nil
+		return fmt.Sprintf("Queued environment switch to %s%s%s. It takes effect after this tool batch. Sibling calls still use the previous environment.", result.EnvironmentID, cwdLabel, metaSuffix), nil
 	case "completed":
-		return fmt.Sprintf("Active environment switched to %s (cwd: %s).", result.EnvironmentID, result.CWD), nil
+		return fmt.Sprintf("Active environment switched to %s (cwd: %s)%s.", result.EnvironmentID, result.CWD, metaSuffix), nil
 	default:
 		if result.Error != "" {
 			return fmt.Sprintf("Environment switch to %s: %s (%s)", result.EnvironmentID, result.State, result.Error), nil
 		}
 		return fmt.Sprintf("Environment switch to %s: %s", result.EnvironmentID, result.State), nil
 	}
+}
+
+func formatEnvUseMeta(info env.Info) string {
+	var parts []string
+	if info.Driver != "" {
+		parts = append(parts, string(info.Driver))
+	}
+	if osArch := formatOSArch(info.OS, info.Arch); osArch != "-" {
+		parts = append(parts, osArch)
+	}
+	if info.PathStyle != "" {
+		parts = append(parts, string(info.PathStyle))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(string), allowSpillWithReport bool) (string, error) {
@@ -393,7 +424,6 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 	if err != nil {
 		return "", err
 	}
-	info := drv.SnapshotInfo()
 	baseDir := defaultWorkingDirForEnv(deps, drv)
 	resolvedCWD := baseDir
 	if cwd != "" {
@@ -405,15 +435,13 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 
 	execReq := env.ExecRequest{
 		WorkingDir: resolvedCWD,
-		UnsetEnv:   append([]string(nil), strippedSessionEnvKeys...),
+		UnsetEnv:   product.SessionEnvKeys(),
 	}
 	// Multi-argument invocations run shell-free via ExecRequest.Args (preventing
 	// Windows cmd.exe quoting/injection bugs); reserve ExecRequest.Command for a
 	// single shell-command string.
 	if len(cmdArgs) == 1 {
 		execReq.Command = cmdArgs[0]
-		execReq.ShellPath = info.Config.ShellPath
-		execReq.CommandPrefix = info.Config.CommandPrefix
 	} else {
 		execReq.Args = append([]string(nil), cmdArgs...)
 	}
@@ -431,13 +459,15 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 	if deps.Assets != nil {
 		artifactDir = strings.TrimSpace(deps.Assets.ArtifactDir())
 	}
-	enableSpill := artifactDir != "" && !deps.SkipExecSpill && (report == nil || allowSpillWithReport)
+	if deps.SkipExecSpill || report != nil && !allowSpillWithReport {
+		artifactDir = ""
+	}
 	var mu sync.Mutex
 	capture := newEnvExecOutputBuffer(
 		tool.DefaultMaxOutputLines,
 		tool.DefaultMaxOutputBytes,
 		maxEnvExecSpillBytes,
-		enableSpill,
+		artifactDir,
 	)
 	sink := func(chunk []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -458,7 +488,7 @@ func executeEnvExec(ctx context.Context, deps Deps, args []string, report func(s
 	status, execErr := drv.Exec(ctx, execReq, sink)
 	mu.Lock()
 	trailing := capture.finish()
-	output := capture.finalize(artifactDir)
+	output := capture.finalize()
 	mu.Unlock()
 	if report != nil && trailing != "" {
 		report(trailing)
@@ -852,188 +882,53 @@ func truncateUTF8TailBytes(s string, maxBytes int) string {
 
 const maxEnvExecSpillBytes = 32 * 1024 * 1024 // 32 MiB hard disk spill cap
 
+// env exec has its own display footer and disk budget, sharing the actual
+// stream capture, UTF-8 boundary handling and private storage with Bash.
 type envExecOutputBuffer struct {
-	maxLines        int
-	maxBytes        int
-	maxRollingBytes int
-	maxSpillBytes   int
-	enableSpill     bool
-
-	pendingUTF8        []byte
-	tail               []byte
-	tailAtLineBoundary bool
-
-	spillBuf    bytes.Buffer
-	spillCapped bool
-
-	totalBytes     uint64
-	completedLines uint64
-	hasOpenLine    bool
+	*artifact.Stream
+	maxLines, maxBytes, maxSpillBytes int
 }
 
-func newEnvExecOutputBuffer(maxLines, maxBytes, maxSpillBytes int, enableSpill bool) *envExecOutputBuffer {
-	if maxLines <= 0 {
-		maxLines = tool.DefaultMaxOutputLines
-	}
-	if maxBytes <= 0 {
-		maxBytes = tool.DefaultMaxOutputBytes
-	}
-	if maxSpillBytes <= 0 {
-		maxSpillBytes = maxEnvExecSpillBytes
-	}
-	return &envExecOutputBuffer{
-		maxLines:           maxLines,
-		maxBytes:           maxBytes,
-		maxRollingBytes:    maxBytes * 2,
-		maxSpillBytes:      maxSpillBytes,
-		enableSpill:        enableSpill,
-		tailAtLineBoundary: true,
-	}
-}
-
-func (b *envExecOutputBuffer) append(chunk []byte) string {
-	if len(chunk) == 0 {
-		return ""
-	}
-	if b.enableSpill {
-		if b.spillBuf.Len() < b.maxSpillBytes {
-			remaining := b.maxSpillBytes - b.spillBuf.Len()
-			if len(chunk) <= remaining {
-				_, _ = b.spillBuf.Write(chunk)
-			} else {
-				_, _ = b.spillBuf.Write(chunk[:remaining])
-				b.spillCapped = true
-			}
-		} else {
-			b.spillCapped = true
+func newEnvExecOutputBuffer(maxLines, maxBytes, maxSpillBytes int, root string) *envExecOutputBuffer {
+	var store artifact.Factory
+	if root != "" {
+		if disk, err := artifact.NewStore(root, "pi-control-"); err == nil {
+			store = disk
 		}
 	}
-	decoded := b.decodeUTF8(chunk, false)
-	b.appendDecoded(decoded)
-	return decoded
+	return &envExecOutputBuffer{Stream: artifact.NewStream(maxLines, maxBytes, store, uint64(maxSpillBytes)), maxLines: maxLines, maxBytes: maxBytes, maxSpillBytes: maxSpillBytes}
 }
 
-func (b *envExecOutputBuffer) finish() string {
-	decoded := b.decodeUTF8(nil, true)
-	b.appendDecoded(decoded)
-	return decoded
-}
-
-func (b *envExecOutputBuffer) decodeUTF8(chunk []byte, final bool) string {
-	if len(b.pendingUTF8) == 0 && len(chunk) == 0 {
-		return ""
+// Control output remains readable if the optional archive cannot be created.
+func (b *envExecOutputBuffer) append(chunk []byte) string { text, _ := b.Append(chunk); return text }
+func (b *envExecOutputBuffer) finish() string             { text, _ := b.Finish(); return text }
+func (b *envExecOutputBuffer) finalize() string {
+	err := b.Close()
+	content, singleLinePartial := b.Tail()
+	if !b.Truncated() {
+		return content
 	}
-	combined := chunk
-	if len(b.pendingUTF8) > 0 {
-		combined = make([]byte, 0, len(b.pendingUTF8)+len(chunk))
-		combined = append(combined, b.pendingUTF8...)
-		combined = append(combined, chunk...)
-		b.pendingUTF8 = nil
-	}
-	var out strings.Builder
-	out.Grow(len(combined))
-	for len(combined) > 0 {
-		if !utf8.FullRune(combined) {
-			if final {
-				for len(combined) > 0 {
-					r, w := utf8.DecodeRune(combined)
-					out.WriteRune(r)
-					combined = combined[w:]
-				}
-			} else {
-				b.pendingUTF8 = append([]byte(nil), combined...)
-			}
-			break
-		}
-		r, w := utf8.DecodeRune(combined)
-		out.WriteRune(r)
-		combined = combined[w:]
-	}
-	return out.String()
-}
-
-func (b *envExecOutputBuffer) appendDecoded(text string) {
-	if text == "" {
-		return
-	}
-	b.totalBytes += uint64(len(text))
-	b.tail = append(b.tail, text...)
-	if len(b.tail) > b.maxRollingBytes*2 {
-		b.trimTail()
-	}
-	for i := 0; i < len(text); i++ {
-		if text[i] == '\n' {
-			b.completedLines++
-			b.hasOpenLine = false
-		} else {
-			b.hasOpenLine = true
-		}
-	}
-}
-
-func (b *envExecOutputBuffer) trimTail() {
-	if len(b.tail) <= b.maxRollingBytes {
-		return
-	}
-	start := len(b.tail) - b.maxRollingBytes
-	for start < len(b.tail) && !utf8.RuneStart(b.tail[start]) {
-		start++
-	}
-	if start > 0 {
-		b.tailAtLineBoundary = b.tail[start-1] == '\n'
-	}
-	b.tail = append([]byte(nil), b.tail[start:]...)
-}
-
-func (b *envExecOutputBuffer) totalLines() uint64 {
-	if b.hasOpenLine {
-		return b.completedLines + 1
-	}
-	return b.completedLines
-}
-
-func (b *envExecOutputBuffer) tailText() (text string, singleLinePartial bool) {
-	if b.tailAtLineBoundary {
-		return string(b.tail), false
-	}
-	if firstNL := bytes.IndexByte(b.tail, '\n'); firstNL >= 0 && firstNL+1 < len(b.tail) {
-		return string(b.tail[firstNL+1:]), false
-	}
-	raw := b.tail
-	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
-		raw = raw[:len(raw)-1]
-	}
-	return string(raw), true
-}
-
-func (b *envExecOutputBuffer) finalize(artifactDir string) string {
-	totalLines := b.totalLines()
-	if totalLines <= uint64(b.maxLines) && b.totalBytes <= uint64(b.maxBytes) {
-		return string(b.tail)
-	}
-
+	totalLines := b.TotalLines()
 	var artifactRef string
-	if b.enableSpill && artifactDir != "" {
-		if fullPath, err := tool.WriteCoreArtifact(artifactDir, "pi-control-", b.spillBuf.Bytes()); err == nil {
-			artifactRef = filepath.Base(fullPath)
-		}
+	if err == nil && b.Path() != "" {
+		artifactRef = filepath.Base(b.Path())
 	}
 
 	formatFooter := func(startLine, endLine uint64, partialBytes int, lastLinePartial bool) string {
 		var suffix string
 		switch {
-		case artifactRef != "" && b.spillCapped:
+		case artifactRef != "" && b.Capped():
 			capLabel := formatSpillCap(b.maxSpillBytes)
-			suffix = fmt.Sprintf("Output exceeded %s spill cap (first %s archived). %s", capLabel, capLabel, formatCoreArtifactHint(artifactRef))
+			suffix = fmt.Sprintf("Output exceeded %s spill cap (first %s archived). %s", capLabel, capLabel, artifact.Hint(artifactRef, b.Capped()))
 		case artifactRef != "":
-			suffix = formatCoreArtifactHint(artifactRef)
+			suffix = artifact.Hint(artifactRef, b.Capped())
 		default:
 			suffix = "Output truncated."
 		}
 		if lastLinePartial {
-			return fmt.Sprintf("[Showing last %d bytes of line %d (%d bytes total). %s]", partialBytes, totalLines, b.totalBytes, suffix)
+			return fmt.Sprintf("[Showing last %d bytes of line %d (%d bytes total). %s]", partialBytes, totalLines, b.Bytes(), suffix)
 		}
-		return fmt.Sprintf("[Showing lines %d-%d of %d (%d bytes total). %s]", startLine, endLine, totalLines, b.totalBytes, suffix)
+		return fmt.Sprintf("[Showing lines %d-%d of %d (%d bytes total). %s]", startLine, endLine, totalLines, b.Bytes(), suffix)
 	}
 
 	estFooterA := formatFooter(totalLines, totalLines, b.maxBytes, false)
@@ -1051,7 +946,6 @@ func (b *envExecOutputBuffer) finalize(artifactDir string) string {
 		availLines = 1
 	}
 
-	content, singleLinePartial := b.tailText()
 	var (
 		shown           string
 		shownLines      int

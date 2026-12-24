@@ -116,7 +116,7 @@ func (s *Service) ExpandInputWithContext(ctx context.Context, text string) (stri
 	snapshot := s.snapshot.clone()
 	config := s.config
 	s.mu.RUnlock()
-	var driver env.Driver
+	var driver env.FileSource
 	if needsRemoteSkillDriver(text, snapshot.Skills) {
 		if resolved, err := config.resolveDriver(ctx); err == nil {
 			driver = resolved
@@ -236,7 +236,7 @@ func (s *Service) reloadWithConfig(ctx context.Context, config Config) error {
 	})
 }
 
-func load(ctx context.Context, c Config, driver env.Driver, decision trustDecision) (Snapshot, error) {
+func load(ctx context.Context, c Config, driver env.FileSource, decision trustDecision) (Snapshot, error) {
 	trusted := decision.Known && decision.Trusted
 	out := Snapshot{Trusted: trusted}
 	var err error

@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package env
 
 import (
 	"errors"
@@ -89,7 +89,7 @@ type jobObjectExtendedLimit struct {
 func startLocalProcess(command *exec.Cmd) (localProcessTree, error) {
 	job, err := createWindowsJob()
 	if err != nil {
-		return nil, newRunnerFailure(RunnerFailureSetup, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	tree := &windowsProcessTree{job: job}
 	command.SysProcAttr = &syscall.SysProcAttr{
@@ -98,12 +98,12 @@ func startLocalProcess(command *exec.Cmd) (localProcessTree, error) {
 	}
 	if err := command.Start(); err != nil {
 		_ = tree.release()
-		return nil, newRunnerFailure(RunnerFailureSpawn, err)
+		return nil, err
 	}
 	tree.process = command.Process
 	if err := tree.assignAndResume(); err != nil {
 		cleanupErr := tree.abortSuspended(command)
-		return nil, errors.Join(newRunnerFailure(RunnerFailureSetup, err), cleanupErr)
+		return nil, errors.Join(fmt.Errorf("%w: %v", ErrInvalidConfig, err), cleanupErr)
 	}
 	return tree, nil
 }

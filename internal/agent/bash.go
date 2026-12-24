@@ -140,14 +140,17 @@ func (s *AgentSession) ExecuteBash(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, accessErr := s.AdmitExecution(ctx)
+	if accessErr != nil {
+		return BashResult{}, accessErr
+	}
 	executor := options.Executor
 	if isNilInterface(executor) {
 		s.mu.RLock()
 		executor = s.standaloneBash
 		resolve := s.resolveStandaloneBash
-		offline := s.activeEnvOffline
 		s.mu.RUnlock()
-		if resolve != nil && !offline {
+		if resolve != nil {
 			var err error
 			executor, err = resolve(ctx)
 			if err != nil {

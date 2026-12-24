@@ -1,6 +1,6 @@
 //go:build windows
 
-package tool
+package artifact
 
 import (
 	"crypto/rand"
@@ -47,13 +47,16 @@ func platformCreatePrivateDirectory(path string) error {
 	return err
 }
 
-func platformCreatePrivateTempFile(root, prefix, suffix string) (*os.File, error) {
+func platformCreatePrivateFile(root, prefix, suffix string, random bool) (*os.File, error) {
 	security, err := privateArtifactSecurityAttributes(false)
 	if err != nil {
 		return nil, err
 	}
 	for attempt := 0; attempt < 100; attempt++ {
-		path, err := randomArtifactPath(root, prefix, suffix)
+		path := filepath.Join(root, prefix+suffix)
+		if random {
+			path, err = randomArtifactPath(root, prefix, suffix)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -74,7 +77,7 @@ func platformCreatePrivateTempFile(root, prefix, suffix string) (*os.File, error
 		if err == nil {
 			return os.NewFile(uintptr(handle), path), nil
 		}
-		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		if !random || (!errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS)) {
 			return nil, err
 		}
 	}

@@ -39,6 +39,7 @@ type SessionSnapshot struct {
 	SessionID           string
 	FilePath            string
 	Info                SessionInfo
+	Interruption        string
 	ActiveEnvironmentID string
 	ActiveCWD           string
 	LeafID              *string
@@ -208,25 +209,23 @@ func (s *Service) SnapshotSession(id, leafID string) (SessionSnapshot, error) {
 		}
 		pathIDs = discoveredSessionPathIDs(discovered)
 	}
-	activeEnvID, activeCWD, _ := manager.ActiveEnvironment()
+	activeEnvID, activeCWD := snapshot.Execution.Target.EnvironmentID, snapshot.Execution.Target.CWD
 	activeEnvID = env.NormalizeID(activeEnvID)
 	if activeCWD == "" {
 		activeCWD = snapshot.Info.Cwd
 	}
-	if liveState != nil {
+	if liveState != nil && leafID == "" {
 		if liveState.ActiveEnvironmentID != "" {
 			activeEnvID = env.NormalizeID(liveState.ActiveEnvironmentID)
 		}
 		if liveState.ActiveCWD != "" {
 			activeCWD = liveState.ActiveCWD
 		}
-		if s.envs != nil {
-			liveState.ActiveEnvOffline = isActiveEnvOffline(s.envs, activeEnvID, liveState.ActiveEnvOffline)
-		}
+
 	}
 	return SessionSnapshot{
 		Revision: revision, Version: snapshot.Version, SessionID: id, FilePath: snapshot.Info.Path,
-		Info: discoveredSessionInfo(snapshot.Info, pathIDs), ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD, LeafID: snapshot.LeafID,
+		Info: discoveredSessionInfo(snapshot.Info, pathIDs), Interruption: snapshot.Execution.Interruption, ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD, LeafID: snapshot.LeafID,
 		Tree: snapshot.Tree, Entries: snapshot.Entries, Context: snapshot.Context, LiveState: liveState,
 	}, nil
 }
@@ -240,7 +239,7 @@ func (s *ApplicationSession) snapshotHistory(options session.SnapshotOptions) (s
 		history, err := current.SessionManager().ReadSnapshot(options)
 		var state State
 		if err == nil {
-			state, err = snapshotSession(current, s.envManager(), s.promptRunning())
+			state, err = snapshotSession(current, s.promptRunning())
 		}
 		if !s.sameBinding(current, binding) {
 			continue

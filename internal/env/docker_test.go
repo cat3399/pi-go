@@ -20,6 +20,10 @@ func writeFakeDockerCLI(t *testing.T, containerHome string) string {
 	binPath := filepath.Join(t.TempDir(), "fake-docker")
 	script := `#!/bin/sh
 set -eu
+if [ "$1" = inspect ]; then
+  echo "$4 ${PI_TEST_DOCKER_START:-initial} true"
+  exit 0
+fi
 if [ "${1:-}" != "exec" ]; then
   echo "unsupported subcommand: ${1:-}" >&2
   exit 2
@@ -784,5 +788,47 @@ func TestPOSIXUnsetPrefixAndDockerUnsetEnv(t *testing.T) {
 	ptyMu.Unlock()
 	if !strings.Contains(ptyOut, "PTY:unset|unset|keep-cfg|fresh") {
 		t.Fatalf("Docker OpenPTY UnsetEnv output = %q", ptyOut)
+	}
+}
+
+func TestDockerSelectionDetectsRestartBeforeCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX Docker fixture")
+	}
+	root := t.TempDir()
+	mgr, err := NewManager(ManagerOptions{AgentDir: t.TempDir(), LocalCWD: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	_, err = mgr.SaveConfig(Config{ID: "docker-job", Driver: DriverDocker, DefaultCWD: root, Docker: &DockerConfig{Container: "test-container", Binary: writeFakeDockerCLI(t, root)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := mgr.Bind("docker-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := binding.Context(context.Background())
+	d, err := mgr.Acquire(ctx, "docker-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.FileIO().Stat(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_TEST_DOCKER_START", "second-start")
+	if _, err := d.Exec(ctx, ExecRequest{Command: "touch should-not-exist"}, nil); !errors.Is(err, ErrOffline) || binding.Valid() {
+		t.Fatalf("stale docker selection: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "should-not-exist")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("command ran on the new container")
+	}
+	fresh, err := mgr.Bind("docker-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.FileIO().Stat(fresh.Context(context.Background()), root); err != nil {
+		t.Fatal(err)
 	}
 }

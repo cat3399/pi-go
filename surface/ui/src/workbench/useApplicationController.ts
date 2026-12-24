@@ -51,6 +51,7 @@ interface WorkbenchSession {
   environmentId: string;
   activeEnvironmentId: string;
   activeCwd: string;
+  activeEnvOffline?: boolean;
   filePath: string;
   info: SessionInfo;
   leafId: string | null;
@@ -183,11 +184,12 @@ export function useApplicationController(client: ApplicationClient): Application
   const models = useMemo(() => backend
     ? backendModels(backend, selectedBackend?.name ?? backend, backendOptions ?? [], selectedBackend?.settings.defaultModel)
     : nativeModels, [backend, selectedBackend, backendOptions, nativeModels]);
-  const newSessionModel = useMemo(() => {
-    if (backend) return modelOverride?.provider === backend ? modelOverride : models?.defaultModel ?? null;
-    return modelOverride && models?.modelList.some((m) => m.provider === modelOverride.provider && m.id === modelOverride.modelId)
-      ? modelOverride : defaultModel(models);
-  }, [models, modelOverride, backend]);
+  const selectedOverride = modelOverride && models?.modelList.some((m) =>
+    m.provider === modelOverride.provider && m.id === modelOverride.modelId
+  ) ? modelOverride : null;
+  const newSessionModel = backend
+    ? (modelOverride?.provider === backend ? modelOverride : models?.defaultModel ?? null)
+    : selectedOverride ?? defaultModel(models);
   const [thinkingOverride, setThinkingOverride] = useState("");
   const draftThinking = backend
     ? { level: thinkingOverride, requested: thinkingOverride || undefined }
@@ -208,7 +210,7 @@ export function useApplicationController(client: ApplicationClient): Application
   const generationRef = useRef(0);
   const sessionStatsOpenRef = useRef(false);
   const modelsRequestRef = useRef(0);
-  const modelsCwdRef = useRef("");
+  const modelWorkspace = useRef({ cwd: "", env: LOCAL_ENVIRONMENT_ID as string });
   const configurationRevisionRef = useRef(data.configurationVersion);
   const storeErrorRef = useRef("");
   const appliedSessionRef = useRef<{
@@ -269,23 +271,17 @@ export function useApplicationController(client: ApplicationClient): Application
     return () => { current = false; };
   }, [client, data, snapshot?.environments, status]);
 
-  const modelsCwdFor = useCallback((cwd: string, environmentId?: string) => {
-    if (isRemoteEnvironment(environmentId)) {
-      return data.snapshot?.defaultCwd || "";
-    }
-    return cwd || data.snapshot?.defaultCwd || "";
-  }, [data]);
-
   const loadModels = useCallback(async (cwd: string, generation = generationRef.current, environmentId?: string) => {
-    const resolvedCwd = modelsCwdFor(cwd, environmentId);
-    if (!resolvedCwd) return null;
+    const env = normalizeEnvironmentId(environmentId);
+    const resolvedCwd = cwd || (isRemoteEnvironment(env) ? "" : data.snapshot?.defaultCwd || "");
     const request = ++modelsRequestRef.current;
-    modelsCwdRef.current = resolvedCwd;
-    const value = await data.cached("models", resolvedCwd, () => client.models(resolvedCwd));
+    modelWorkspace.current = { cwd: resolvedCwd, env };
+    const scope = isRemoteEnvironment(env) ? `models:${env}` : "models";
+    const value = await data.cached(scope, resolvedCwd, () => client.models(resolvedCwd, env));
     if (generation !== generationRef.current || request !== modelsRequestRef.current) return null;
     setModels(value);
     return value;
-  }, [client, data, modelsCwdFor]);
+  }, [client, data]);
 
   const loadSlashCommands = useCallback(async (
     sessionId: string,
@@ -399,6 +395,7 @@ export function useApplicationController(client: ApplicationClient): Application
           environmentId,
           activeEnvironmentId,
           activeCwd,
+          activeEnvOffline: state ? state.activeEnvOffline : metadata.activeEnvOffline,
           filePath: metadata.filePath,
           info: metadata.info,
           leafId,
@@ -478,8 +475,8 @@ export function useApplicationController(client: ApplicationClient): Application
       configurationRevisionRef.current = data.configurationVersion;
       const id = activeSessionRef.current;
       const sessionMeta = id ? data.session(id)?.metadata : undefined;
-      const cwd = id ? sessionMeta?.info.cwd : modelsCwdRef.current;
-      const envId = id ? (sessionMeta?.environmentId ?? sessionMeta?.info.environmentId) : LOCAL_ENVIRONMENT_ID;
+      const cwd = id ? sessionMeta?.info.cwd : modelWorkspace.current.cwd;
+      const envId = id ? (sessionMeta?.environmentId ?? sessionMeta?.info.environmentId) : modelWorkspace.current.env;
       const work: Promise<unknown>[] = [];
       if (cwd && (!id || !sessionMeta?.info.backend)) work.push(loadModels(cwd, generationRef.current, envId));
       if (id) work.push(loadSessionCapabilities(id));
@@ -879,11 +876,11 @@ export function useApplicationController(client: ApplicationClient): Application
         const created = await client.createSession({
           cwd: targetCwd,
           ...(isRemoteEnvironment(targetEnvId) ? { environmentId: targetEnvId } : {}),
-          ...(newSessionModel ? {
+          ...(newSessionModel && (backend || selectedOverride) ? {
             provider: newSessionModel.provider,
             modelId: newSessionModel.modelId,
           } : {}),
-          thinkingLevel: draftThinking.requested,
+          thinkingLevel: backend || thinkingOverride ? draftThinking.requested : undefined,
           ...(backend ? { backend } : { toolNames: getToolNamesForPreset(toolPreset) }),
         });
         sessionID = created.sessionId;
@@ -986,6 +983,8 @@ export function useApplicationController(client: ApplicationClient): Application
     selection,
     client,
     newSessionModel,
+    selectedOverride,
+    thinkingOverride,
     backend,
     runtimeState?.backendCapabilities?.steer,
     newSessionCwd,
@@ -1203,11 +1202,13 @@ export function useApplicationController(client: ApplicationClient): Application
       if (result?.error) {
         throw new Error(result.error);
       }
+      if (result?.state === "accepted") return;
       const nextEnvId = normalizeEnvironmentId(result?.environmentId || targetEnvId);
       const nextCwd = result?.cwd || targetCwd;
       setRuntimeState((current) => ({
         ...current,
         activeEnvironmentId: nextEnvId,
+        activeEnvOffline: false,
         ...(nextCwd ? { activeCwd: nextCwd } : {}),
       }));
       data.invalidateSession(sessionID, true);

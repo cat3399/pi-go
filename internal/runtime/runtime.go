@@ -5,10 +5,7 @@
 package agentruntime
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -644,15 +641,17 @@ func (r *Runtime) ImportFromJSONL(ctx context.Context, inputPath, cwdOverride st
 	}
 	currentManager := current.SessionManager()
 	sessionDir := currentManager.SessionDir()
-	if importedEnvID, importedCWD, hasHeader := peekImportedSessionHeader(resolvedPath); hasHeader {
-		if err := env.ValidateID(importedEnvID); err != nil {
-			return ReplacementResult{}, err
-		}
-		effectiveCWD := importedCWD
-		if strings.TrimSpace(cwdOverride) != "" {
-			effectiveCWD = strings.TrimSpace(cwdOverride)
-		}
-		pathStyle := inferPathStyle(importedEnvID, effectiveCWD)
+	source, err := os.Open(resolvedPath)
+	if err != nil {
+		return ReplacementResult{}, err
+	}
+	defer source.Close()
+	target, content, err := session.PrepareImport(source, cwdOverride)
+	if err != nil {
+		return ReplacementResult{}, err
+	}
+	if target.CWD != "" {
+		importedEnvID, effectiveCWD, pathStyle := target.EnvironmentID, target.CWD, target.PathStyle
 		currentEnvID := env.NormalizeID(currentManager.EnvironmentID())
 		currentCWD := currentManager.Cwd()
 		sameWorkspace := importedEnvID == currentEnvID && sameWorkspacePath(importedEnvID, pathStyle, effectiveCWD, currentCWD)
@@ -681,11 +680,13 @@ func (r *Runtime) ImportFromJSONL(ctx context.Context, inputPath, cwdOverride st
 	}
 	previous := managerFile(current.SessionManager())
 	if filepath.Clean(destinationPath) != filepath.Clean(resolvedPath) {
-		if err := copyFile(resolvedPath, destinationPath); err != nil {
+		if err := copySessionImport(content, destinationPath); err != nil {
 			return ReplacementResult{}, err
 		}
+	} else if strings.TrimSpace(cwdOverride) != "" {
+		return ReplacementResult{}, session.ErrSourceEqualsTarget
 	}
-	nextManager, err := session.OpenSessionManager(destinationPath, sessionDir, cwdOverride)
+	nextManager, err := session.OpenSessionManager(destinationPath, sessionDir, "")
 	if err != nil {
 		return ReplacementResult{}, err
 	}
@@ -828,7 +829,7 @@ func AssertSessionWorkspaceExists(ctx context.Context, manager *session.SessionM
 			SessionFile: sessionFile, SessionCWD: sessionCWD, FallbackCWD: fallbackCWD, EnvironmentID: envID,
 		}}
 	}
-	if envs == nil {
+	if envs == nil || manager.Execution().Interruption != "" {
 		return nil
 	}
 	if ctx == nil {
@@ -839,9 +840,8 @@ func AssertSessionWorkspaceExists(ctx context.Context, manager *session.SessionM
 		if isCallerCancelled(ctx, err) {
 			return err
 		}
-		// Non-local target is offline or unreachable: allow fail-closed opening
-		// so the runtime can mount offlineEnvironmentToolExecutor instead of
-		// blocking history viewing and environment switching.
+		// A disconnected workspace can still be opened for history reads and
+		// explicit selection. The session guards execution independently.
 		return nil
 	}
 	if driver != nil {
@@ -934,33 +934,6 @@ func resolveBucketSessionDir(
 	return "", nil
 }
 
-func peekImportedSessionHeader(path string) (envID string, cwd string, ok bool) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", "", false
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 && json.Valid(trimmed) {
-			var header struct {
-				Type          string `json:"type"`
-				CWD           string `json:"cwd"`
-				EnvironmentID string `json:"environmentId"`
-			}
-			if json.Unmarshal(trimmed, &header) == nil && header.Type == "session" {
-				return env.NormalizeID(header.EnvironmentID), header.CWD, true
-			}
-			return "", "", false
-		}
-		if readErr != nil {
-			return "", "", false
-		}
-	}
-}
-
 func primarySessionPathStyle(manager *session.SessionManager, envID string) env.PathStyle {
 	if manager != nil {
 		activeEnvID, _, activeStyle := manager.ActiveEnvironment()
@@ -1042,23 +1015,16 @@ func resolveInputPath(input string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
-func copyFile(source, destination string) (resultErr error) {
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, input.Close()) }()
-	info, err := input.Stat()
-	if err != nil {
-		return err
-	}
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode().Perm())
+func copySessionImport(input io.Reader, destination string) (resultErr error) {
+	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, output.Close()) }()
-	_, err = io.Copy(output, input)
-	return err
+	if _, err = io.Copy(output, input); err != nil {
+		return err
+	}
+	return output.Sync()
 }
 
 func managerFile(manager *session.SessionManager) *string {

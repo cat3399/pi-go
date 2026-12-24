@@ -2,7 +2,6 @@ package surfacewire
 
 import (
 	"context"
-	"strings"
 
 	"github.com/cat3399/pi-go/internal/application"
 	"github.com/cat3399/pi-go/internal/provider"
@@ -28,13 +27,11 @@ type ModelsView struct {
 }
 
 func Models(ctx context.Context, api application.API, cwd string) (ModelsView, error) {
-	if strings.TrimSpace(cwd) == "" {
-		cwd = api.DefaultCWD()
-	}
-	if resolved, err := application.ValidateCWD(cwd); err == nil {
-		cwd = resolved
-	}
-	snapshot, err := api.ListModels(ctx, cwd)
+	return WorkspaceModels(ctx, api, "local", cwd)
+}
+
+func WorkspaceModels(ctx context.Context, api application.API, envID, cwd string) (ModelsView, error) {
+	snapshot, err := api.ListWorkspaceModels(ctx, envID, cwd)
 	if err != nil {
 		return ModelsView{}, err
 	}

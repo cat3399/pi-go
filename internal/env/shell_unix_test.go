@@ -1,6 +1,6 @@
 //go:build !windows
 
-package tool
+package env
 
 import (
 	"os"
@@ -44,7 +44,7 @@ func TestExplicitShellPathExistsWithoutPrematureExecutableCheck(t *testing.T) {
 	if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	config, err := resolveShell(path, newRunRequest("x", t.TempDir(), nil))
+	config, err := resolveShell(path, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

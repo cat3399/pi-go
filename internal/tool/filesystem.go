@@ -52,6 +52,9 @@ func NewFilesystemSuite(options FilesystemOptions) (*FilesystemSuite, error) {
 		autoResizeImages = *options.AutoResizeImages
 	}
 
+	if options.EnvResolver == nil && options.Env == nil && env.NormalizeID(options.EnvID) != env.LocalID {
+		return nil, fmt.Errorf("%w: missing driver for %q", env.ErrOffline, options.EnvID)
+	}
 	initialDriver := options.Env
 	deferred := initialDriver == nil && options.EnvResolver != nil
 	knownRemote := isRemoteEnv(initialDriver) ||
@@ -111,27 +114,13 @@ func (s *FilesystemSuite) resolveDriver(ctx context.Context) (env.Driver, error)
 	if s == nil {
 		return nil, errors.New("filesystem suite is nil")
 	}
-	if s.envResolver != nil {
-		driver, err := s.envResolver(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if driver == nil {
-			return nil, fmt.Errorf("%w: resolved environment driver is nil", env.ErrInvalidConfig)
-		}
-		return driver, nil
-	}
-	if s.env != nil {
-		return s.env, nil
-	}
-	return env.NewLocalDriver(env.Config{
-		ID:         env.LocalID,
-		Driver:     env.DriverLocal,
-		DefaultCWD: s.workingDir,
-	}), nil
+	return resolveToolDriver(ctx, s.env, s.envResolver, s.envID)
 }
 
-func (s *FilesystemSuite) workingDirForDriver(driver env.Driver) (string, error) {
+func (s *FilesystemSuite) workingDirForDriver(ctx context.Context, driver env.Driver) (string, error) {
+	if target, ok := env.TargetFrom(ctx); ok && s.envResolver != nil && target.EnvironmentID == driver.ID() && target.CWD != "" {
+		return env.CleanPath(driver.PathStyle(), target.CWD), nil
+	}
 	if isRemoteEnv(driver) {
 		return env.CleanPath(driver.PathStyle(), s.rawWorkingDir), nil
 	}
@@ -313,7 +302,7 @@ func (s *FilesystemSuite) Write(ctx context.Context, input WriteInput) (ToolResu
 	if err != nil {
 		return ToolResult{Text: operationErrorText(err)}, err
 	}
-	baseDir, err := s.workingDirForDriver(driver)
+	baseDir, err := s.workingDirForDriver(ctx, driver)
 	if err != nil {
 		return ToolResult{}, err
 	}

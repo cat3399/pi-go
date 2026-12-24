@@ -78,41 +78,103 @@ func (m *SessionManager) EnvironmentID() string {
 	return m.envIDLocked()
 }
 
-// ActiveEnvironment walks the current root-to-active-leaf branch path for the
-// latest valid EnvironmentChange entry, falling back to the session header's
-// primary (EnvironmentID, WorkingDir).
-func (m *SessionManager) ActiveEnvironment() (envID string, cwd string, pathStyle env.PathStyle) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.activeEnvironmentLocked()
+// Execution is the selected branch's target and the session-wide execution
+// suspension. Following another branch cannot acknowledge a disconnect.
+type Execution struct {
+	Target       env.Target
+	Changed      bool
+	Interruption string
 }
 
-func (m *SessionManager) activeEnvironmentLocked() (string, string, env.PathStyle) {
+const EnvironmentInterruptedType = "pi-go.environment-interrupted.v1"
+
+type environmentInterruption struct {
+	SessionID     string `json:"sessionId"`
+	EnvironmentID string `json:"environmentId"`
+	Reason        string `json:"reason"`
+}
+
+func (m *SessionManager) Execution() Execution {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.store == nil {
-		id := env.NormalizeID(m.envID)
-		style := m.pathStyle
-		if style == "" && id == env.LocalID {
-			style = env.LocalPathStyle()
-		}
-		return id, m.cwd, style
+		return Execution{Target: env.Target{EnvironmentID: env.NormalizeID(m.envID), CWD: m.cwd, PathStyle: m.pathStyle}}
 	}
-	path := m.store.BranchPath()
-	for i := len(path) - 1; i >= 0; i-- {
-		if change, ok := path[i].EnvironmentChange(); ok {
-			style := env.PathStyle(change.PathStyle)
-			if style == "" && change.EnvironmentID == env.LocalID {
-				style = env.LocalPathStyle()
+	m.store.mu.RLock()
+	defer m.store.mu.RUnlock()
+	return m.executionLocked(m.store, m.store.leaf)
+}
+
+func (m *SessionManager) ActiveEnvironment() (string, string, env.PathStyle) {
+	t := m.Execution().Target
+	return t.EnvironmentID, t.CWD, t.PathStyle
+}
+
+// Both locks are held by the caller. Inspect indexes only, never copy message
+// bodies just to find the most recent environment record.
+func (m *SessionManager) executionLocked(s *Session, leaf int) Execution {
+	e := Execution{Target: env.Target{EnvironmentID: s.header.EnvironmentID(), CWD: m.cwd, PathStyle: m.pathStyle}}
+	if e.Target.CWD == "" {
+		e.Target.CWD = s.header.WorkingDir()
+	}
+	for left := len(s.entries); left > 0 && leaf >= 0; left-- {
+		entry := s.entries[leaf]
+		if change, ok := entry.EnvironmentChange(); ok {
+			e.Target = env.Target{EnvironmentID: change.EnvironmentID, CWD: change.CWD, PathStyle: env.PathStyle(change.PathStyle)}
+			e.Changed = true
+			break
+		}
+		if !entry.hasParent {
+			break
+		}
+		parent, ok := s.byID[entry.parentID]
+		if !ok {
+			break
+		}
+		leaf = parent
+	}
+	if e.Target.PathStyle == "" {
+		e.Target.PathStyle = inferSessionPathStyle(e.Target.EnvironmentID, e.Target.CWD)
+	}
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		p, ok := s.entries[i].payload.(CustomPayload)
+		if !ok {
+			continue
+		}
+		if p.CustomType == EnvironmentChangeType {
+			if _, valid := s.entries[i].EnvironmentChange(); valid {
+				break
 			}
-			return change.EnvironmentID, change.CWD, style
+		}
+		if p.CustomType == EnvironmentInterruptedType {
+			var v environmentInterruption
+			if json.Unmarshal(p.Data, &v) != nil || v.SessionID == s.header.ID() {
+				e.Interruption = v.Reason
+				if e.Interruption == "" {
+					e.Interruption = "execution environment disconnected"
+				}
+				break
+			}
 		}
 	}
-	header := m.store.Header()
-	id := header.EnvironmentID()
-	style := m.pathStyle
-	if style == "" && id == env.LocalID {
-		style = env.LocalPathStyle()
+	return e
+}
+
+func (m *SessionManager) InterruptEnvironment(ctx context.Context, id, reason string) (Entry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer m.notifyReadChangeLocked()
+	if m.store == nil {
+		return Entry{}, ErrClosed
 	}
-	return id, header.WorkingDir(), style
+	return m.checkpointLocked(ctx, interruptionPayload(m.store.Header().ID(), id, reason))
+}
+
+func interruptionPayload(sessionID, id, reason string) func(string) (EntryPayload, error) {
+	return func(string) (EntryPayload, error) {
+		data, err := json.Marshal(environmentInterruption{SessionID: sessionID, EnvironmentID: id, Reason: reason})
+		return CustomPayload{CustomType: EnvironmentInterruptedType, Data: data}, err
+	}
 }
 
 // AppendEnvironmentChange validates and appends an EnvironmentChangeType custom
@@ -136,6 +198,9 @@ func (m *SessionManager) AppendEnvironmentChangeContext(ctx context.Context, env
 func (m *SessionManager) AppendEnvironmentChangeWithSource(ctx context.Context, envID, cwd string, pathStyle env.PathStyle, source string) (Entry, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := env.ValidateID(strings.TrimSpace(envID)); err != nil {
+		return Entry{}, fmt.Errorf("%w: %w", ErrInvalidEntry, err)
 	}
 	normalizedID, _, err := normalizeHeaderEnvID(envID)
 	if err != nil {

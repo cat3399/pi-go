@@ -369,6 +369,14 @@ func (b *GUIBridge) Models(cwd string) (surfacewire.ModelsView, error) {
 	return surfacewire.Models(b.context(), api, cwd)
 }
 
+func (b *GUIBridge) WorkspaceModels(envID, cwd string) (surfacewire.ModelsView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return surfacewire.ModelsView{}, err
+	}
+	return surfacewire.WorkspaceModels(b.context(), api, envID, cwd)
+}
+
 func (b *GUIBridge) SyncBuiltinModels() (coreapplication.ModelSyncResult, error) {
 	api, err := b.localAPI()
 	if err != nil {

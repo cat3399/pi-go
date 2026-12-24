@@ -337,9 +337,8 @@ func (m *Model) selectorLoadCommand(ctx context.Context) tea.Cmd {
 	}
 	switch m.selector.kind {
 	case selectorModels:
-		cwd := m.localSettingsCWD()
 		return loadModelSelectorCmd(
-			ctx, m.api, cwd, m.sessionID, m.sessionGeneration, m.selectorGeneration, m.selector.kind,
+			ctx, m.api, m.state.EnvironmentID, m.state.CWD, m.sessionID, m.sessionGeneration, m.selectorGeneration, m.selector.kind,
 		)
 	case selectorSessions:
 		return loadSessionSelectorCmd(

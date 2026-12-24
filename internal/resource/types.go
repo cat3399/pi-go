@@ -126,12 +126,12 @@ type Config struct {
 	// operation (Reload, ExpandInputWithContext, etc.), taking precedence over
 	// static Env. When both EnvResolver and Env are nil, an in-process local
 	// driver is used.
-	EnvResolver func(ctx context.Context) (env.Driver, error)
+	EnvResolver func(ctx context.Context) (env.FileSource, error)
 	// Env is the optional execution environment driver. When nil (and
 	// EnvResolver is nil), an in-process local driver is used. When non-local,
 	// project assets are loaded via Env.FileIO() while Core global assets still
 	// load from Core disk.
-	Env env.Driver
+	Env env.FileSource
 	// EnvironmentID optionally overrides the environment identity recorded on
 	// discovered project resources and trust checks. Empty defaults to
 	// resolved Env.ID() or env.LocalID.
@@ -174,7 +174,7 @@ func (c Config) effectivePathStyle() env.PathStyle {
 	return effectiveConfigPathStyle(c, c.Env)
 }
 
-func (c Config) resolveDriver(ctx context.Context) (env.Driver, error) {
+func (c Config) resolveDriver(ctx context.Context) (env.FileSource, error) {
 	if c.EnvResolver != nil {
 		if ctx == nil {
 			ctx = context.Background()
@@ -190,21 +190,24 @@ func (c Config) resolveDriver(ctx context.Context) (env.Driver, error) {
 	if c.Env != nil {
 		return c.Env, nil
 	}
+	if c.isRemoteEnv() {
+		return nil, env.ErrOffline
+	}
 	return newDefaultLocalDriver(), nil
 }
 
-func newDefaultLocalDriver() env.Driver {
+func newDefaultLocalDriver() env.FileSource {
 	return env.NewLocalDriver(env.Config{
 		ID:     env.LocalID,
 		Driver: env.DriverLocal,
 	})
 }
 
-func isRemoteDriver(drv env.Driver) bool {
+func isRemoteDriver(drv env.FileSource) bool {
 	return drv != nil && drv.Kind() != env.DriverLocal
 }
 
-func effectiveConfigEnvID(c Config, drv env.Driver) string {
+func effectiveConfigEnvID(c Config, drv env.FileSource) string {
 	if strings.TrimSpace(c.EnvironmentID) != "" {
 		return env.NormalizeID(c.EnvironmentID)
 	}
@@ -214,7 +217,7 @@ func effectiveConfigEnvID(c Config, drv env.Driver) string {
 	return env.LocalID
 }
 
-func effectiveConfigPathStyle(c Config, drv env.Driver) env.PathStyle {
+func effectiveConfigPathStyle(c Config, drv env.FileSource) env.PathStyle {
 	if c.PathStyle != "" {
 		return c.PathStyle
 	}

@@ -38,6 +38,7 @@ type sessionReadObserver struct {
 // Activity and Controls are independent product resources, not a global
 // transaction with Agent state or external settings.
 type SessionReadSnapshot struct {
+	Execution       ExecutionState
 	Agent           ReadSnapshot
 	History         session.ReadSnapshot
 	Activity        SessionActivity
@@ -57,6 +58,7 @@ func (s *AgentSession) ReadSnapshot() (SessionReadSnapshot, error) {
 	s.transcriptReadMu.Lock()
 	defer s.transcriptReadMu.Unlock()
 	result.Agent = s.loop.ReadSnapshot()
+	result.Execution = s.ExecutionState()
 	var err error
 	result.History, err = s.sessionManager.ReadSnapshot(session.SnapshotOptions{})
 	return result, err

@@ -20,12 +20,14 @@ const defaultDockerKillTimeout = 3 * time.Second
 // DockerDriver executes commands, PTYs, and FileIO inside a running container
 // via the local docker (or podman) CLI with zero in-container installation.
 type DockerDriver struct {
-	mu             sync.Mutex
-	cfg            Config
-	info           Info
-	probed         bool
-	closed         bool
-	onStatusChange func(Info)
+	connectionEpoch
+	mu                sync.Mutex
+	cfg               Config
+	info              Info
+	probed            bool
+	containerIdentity string
+	closed            bool
+	onStatusChange    func(Info)
 }
 
 // NewDockerDriver creates a lazy DockerDriver (zero process I/O at construction).
@@ -110,6 +112,58 @@ func (d *DockerDriver) binaryAndDockerConfig() (string, DockerConfig, Config) {
 	return bin, dc, cfg
 }
 
+// Docker has no pooled socket to observe. Remember both the ID (name
+// reuse) and the start time (restart) for a managed session. Pass the
+// inspected ID to exec so a recycled name cannot redirect a command.
+func (d *DockerDriver) operationConfig(ctx context.Context, probe bool) (string, DockerConfig, Config, error) {
+	bin, dc, cfg := d.binaryAndDockerConfig()
+	if err := checkBinding(ctx); err != nil {
+		return "", dc, cfg, err
+	}
+	binding, selected := ctx.Value(bindingKey{}).(Binding)
+	d.mu.Lock()
+	observe := d.epoch != nil && ((selected && binding.id == cfg.ID) || (probe && d.containerIdentity != ""))
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return "", dc, cfg, ErrOffline
+	}
+	if !observe {
+		return bin, dc, cfg, nil
+	}
+	cmd := exec.CommandContext(ctx, bin, "inspect", "--format", "{{.Id}} {{.State.StartedAt}} {{.State.Running}}", dc.Container)
+	cmd.Env = d.cliEnv(dc)
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", dc, cfg, interruptedErr(ctx)
+	}
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) != 3 || fields[2] != "true" {
+		failure := fmt.Errorf("%w: docker container %q is not available", ErrOffline, dc.Container)
+		d.recordError(failure)
+		return "", dc, cfg, failure
+	}
+	dc.Container = fields[0]
+	identity := fields[0] + " " + fields[1]
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return "", dc, cfg, ErrOffline
+	}
+	changed := d.containerIdentity != "" && d.containerIdentity != identity
+	if changed {
+		d.invalidate()
+		d.probed = false
+	}
+	d.containerIdentity = identity
+	info, notify := d.info, d.onStatusChange
+	d.mu.Unlock()
+	if changed && notify != nil {
+		notify(info)
+	}
+	return bin, dc, cfg, checkBinding(ctx)
+}
+
 func (d *DockerDriver) cliEnv(dc DockerConfig) []string {
 	envSlice := os.Environ()
 	if host := strings.TrimSpace(dc.Host); host != "" {
@@ -154,6 +208,7 @@ func (d *DockerDriver) recordError(err error) Info {
 	d.mu.Lock()
 	d.probed = false
 	if !d.closed {
+		d.invalidate()
 		d.info.Status = StatusError
 		if err != nil {
 			d.info.LastError = err.Error()
@@ -200,7 +255,10 @@ func (d *DockerDriver) Ping(ctx context.Context) (Info, error) {
 	if err := ctx.Err(); err != nil {
 		return d.SnapshotInfo(), interruptedErr(ctx)
 	}
-	bin, dc, _ := d.binaryAndDockerConfig()
+	bin, dc, _, configErr := d.operationConfig(ctx, true)
+	if configErr != nil {
+		return d.SnapshotInfo(), configErr
+	}
 	args := []string{"exec"}
 	if u := strings.TrimSpace(dc.User); u != "" {
 		args = append(args, "-u", u)
@@ -213,6 +271,9 @@ func (d *DockerDriver) Ping(ctx context.Context) (Info, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return d.SnapshotInfo(), interruptedErr(ctx)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			err = fmt.Errorf("%w: %s", err, msg)
@@ -258,7 +319,10 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	if err := ctx.Err(); err != nil {
 		return ExitStatus{}, interruptedErr(ctx)
 	}
-	bin, dc, cfg := d.binaryAndDockerConfig()
+	bin, dc, cfg, configErr := d.operationConfig(ctx, false)
+	if configErr != nil {
+		return ExitStatus{}, configErr
+	}
 
 	token := generatePGIDToken()
 	args, err := buildDockerExecArgs(dc, cfg, req, token)
@@ -268,7 +332,6 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 
 	cmd := exec.Command(bin, args...)
 	cmd.Env = d.cliEnv(dc)
-	configureExecProcessGroup(cmd)
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
@@ -283,7 +346,8 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
-	if err := cmd.Start(); err != nil {
+	tree, err := startLocalProcess(cmd)
+	if err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		_ = stderrR.Close()
@@ -395,14 +459,14 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 		interrupted = interruptedErr(ctx)
 		target, _ := tracker.wait(defaultMarkerWaitTimeout, waitDone)
 		d.killContainerProcess(bin, dc, target)
-		_ = killProcessTree(cmd.Process)
+		_ = tree.terminate()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		wr = <-waitCh
 	case <-cancelCh:
 		target, _ := tracker.wait(defaultMarkerWaitTimeout, waitDone)
 		d.killContainerProcess(bin, dc, target)
-		_ = killProcessTree(cmd.Process)
+		_ = tree.terminate()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		wr = <-waitCh
@@ -411,7 +475,10 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 	_ = stdoutR.Close()
 	_ = stderrR.Close()
 	wg.Wait()
-
+	if interrupted != nil || sinkErr.Load() != nil {
+		_ = tree.settleTermination()
+	}
+	cleanupErr := tree.release()
 	if se := sinkErr.Load(); se != nil {
 		return wr.status, *se
 	}
@@ -435,7 +502,7 @@ func (d *DockerDriver) Exec(ctx context.Context, req ExecRequest, sink OutputSin
 			d.recordError(fmt.Errorf("docker exec exit %d: %s", wr.status.Code, diagMsg))
 		}
 	}
-	return wr.status, wr.err
+	return wr.status, errors.Join(wr.err, cleanupErr)
 }
 
 func (d *DockerDriver) killContainerProcess(bin string, dc DockerConfig, target remoteProcessTarget) {
@@ -462,7 +529,10 @@ func (d *DockerDriver) OpenPTY(ctx context.Context, opts PTYOptions) (PTYSession
 	if err := ctx.Err(); err != nil {
 		return nil, interruptedErr(ctx)
 	}
-	bin, dc, cfg := d.binaryAndDockerConfig()
+	bin, dc, cfg, configErr := d.operationConfig(ctx, false)
+	if configErr != nil {
+		return nil, configErr
+	}
 
 	args := buildDockerPTYArgs(dc, cfg, opts)
 
@@ -507,16 +577,9 @@ func buildDockerExecArgs(dc DockerConfig, cfg Config, req ExecRequest, token str
 		args = append(args, "sh", "-c", launcher, "_")
 		args = append(args, req.Args...)
 	} else {
-		shellPath := req.ShellPath
-		if shellPath == "" {
-			shellPath = cfg.ShellPath
-		}
+		shellPath, prefix := req.shellOptions(cfg.ShellPath, cfg.CommandPrefix)
 		if shellPath == "" {
 			shellPath = "sh"
-		}
-		prefix := req.CommandPrefix
-		if prefix == "" {
-			prefix = cfg.CommandPrefix
 		}
 		fullCmd := prependCommandPrefix(prefix, req.Command)
 		script := buildPGIDWrappedCommand(token, "", nil, fullCmd)
@@ -580,7 +643,10 @@ func (d *DockerDriver) runShellFileOp(ctx context.Context, script string, stdin 
 	if err := ctx.Err(); err != nil {
 		return ExitStatus{}, interruptedErr(ctx)
 	}
-	bin, dc, _ := d.binaryAndDockerConfig()
+	bin, dc, _, configErr := d.operationConfig(ctx, false)
+	if configErr != nil {
+		return ExitStatus{}, configErr
+	}
 	args := []string{"exec"}
 	if stdin != nil {
 		args = append(args, "-i")
@@ -610,7 +676,10 @@ func (d *DockerDriver) streamShellFileOp(ctx context.Context, script string) (io
 	if err := ctx.Err(); err != nil {
 		return nil, interruptedErr(ctx)
 	}
-	bin, dc, _ := d.binaryAndDockerConfig()
+	bin, dc, _, configErr := d.operationConfig(ctx, false)
+	if configErr != nil {
+		return nil, configErr
+	}
 	args := []string{"exec"}
 	if u := strings.TrimSpace(dc.User); u != "" {
 		args = append(args, "-u", u)

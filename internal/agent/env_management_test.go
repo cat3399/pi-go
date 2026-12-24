@@ -23,8 +23,9 @@ type taggedNamedTool struct {
 	fn    func(ctx context.Context, id, name string, args []byte) (agent.ToolOutput, error)
 }
 
-func (t *taggedNamedTool) Name() string         { return "tagged-" + t.tag }
-func (t *taggedNamedTool) Supports(string) bool { return true }
+func (t *taggedNamedTool) IsControlTool(name string) bool { return name == "pi-go" }
+func (t *taggedNamedTool) Name() string                   { return "tagged-" + t.tag }
+func (t *taggedNamedTool) Supports(string) bool           { return true }
 func (t *taggedNamedTool) Execute(ctx context.Context, id string, args []byte, _ func(agent.ToolUpdate)) (agent.ToolOutput, error) {
 	return t.ExecuteNamed(ctx, id, t.Name(), args, nil)
 }
@@ -743,7 +744,7 @@ func TestAgentSessionSwitchEnvironmentOnCommitDeferredAndPreflightFailInTool(t *
 	workDef, _ := provider.NewToolDefinition("work", "work", false, []byte(`{"type":"object"}`))
 	piDef, _ := provider.NewToolDefinition("pi-go", "pi-go", false, []byte(`{"type":"object"}`))
 
-	// Part B (P2-13g): Mid-turn SwitchEnvironment runs EnvironmentPreflight; when preflight fails,
+	// Part B (P2-13g): Mid-turn SwitchEnvironment validates the target; when preflight fails,
 	// it returns the error cleanly inside the pi tool call WITHOUT aborting AgentLoop!
 	piBadCall, _ := llm.NewToolCallBlock("call-pi-bad", "pi-go", []byte(`{}`))
 	turn1, err := newAssistantToolUseMessage([]llm.AssistantBlock{piBadCall}, mustUsage(t, 100, 20), agentTestEpoch)
@@ -780,17 +781,11 @@ func TestAgentSessionSwitchEnvironmentOnCommitDeferredAndPreflightFailInTool(t *
 		Model:          model,
 		Tool:           toolExec,
 		Tools:          []provider.ToolDefinition{piDef, workDef},
-		EnvironmentPreflight: func(_ context.Context, envID, cwd string) (string, error) {
-			preflightCalls.Add(1)
-			if envID == "offline-target" {
-				return "", env.ErrOffline
-			}
-			if cwd == "" {
-				return "/resolved/default", nil
-			}
-			return cwd, nil
-		},
 		EnvironmentSwitcher: func(_ context.Context, envID, cwd string) (agent.EnvironmentSwitchTarget, error) {
+			if envID == "offline-target" {
+				preflightCalls.Add(1)
+				return agent.EnvironmentSwitchTarget{}, env.ErrOffline
+			}
 			if cancelInsideSwitcher.Load() {
 				// Simulate cancellation right before AppendEnvironmentChangeContext commits.
 				cancelSwitch()
@@ -892,13 +887,10 @@ func TestAgentSessionMidTurnSwitchPropagatesPreflightResolvedCWD(t *testing.T) {
 		Model:          model,
 		Tool:           toolExec,
 		Tools:          []provider.ToolDefinition{piDef, workDef},
-		EnvironmentPreflight: func(_ context.Context, envID, cwd string) (string, error) {
-			if envID == "oci" && cwd == "" {
-				return "/root/workspace", nil
-			}
-			return cwd, nil
-		},
 		EnvironmentSwitcher: func(_ context.Context, envID, cwd string) (agent.EnvironmentSwitchTarget, error) {
+			if envID == "oci" && cwd == "" {
+				cwd = "/root/workspace"
+			}
 			switcherCWD = cwd
 			return agent.EnvironmentSwitchTarget{
 				EnvironmentID: envID,
@@ -929,7 +921,7 @@ func TestAgentSessionMidTurnSwitchPropagatesPreflightResolvedCWD(t *testing.T) {
 	}
 }
 
-func TestMidSessionDisconnectEmitsOfflineNoticeAndRecoversOnReconnect(t *testing.T) {
+func TestMidSessionDisconnectRemainsSuspendedOnReconnect(t *testing.T) {
 	ctx := context.Background()
 	manager := newSessionManager(t)
 	if _, err := manager.AppendEnvironmentChangeContext(ctx, "worker-1", "/work", env.PathStylePOSIX); err != nil {
@@ -1008,7 +1000,7 @@ func TestMidSessionDisconnectEmitsOfflineNoticeAndRecoversOnReconnect(t *testing
 		t.Fatal(err)
 	}
 
-	// Worker reconnects -> Turn 4 emits fresh online notice.
+	// The worker has reconnected, but the session has not acknowledged it.
 	statusMu.Lock()
 	curStatus = env.StatusOnline
 	curOffline = false
@@ -1018,7 +1010,7 @@ func TestMidSessionDisconnectEmitsOfflineNoticeAndRecoversOnReconnect(t *testing
 		t.Fatal(err)
 	}
 
-	// StatusError also triggers offline notice even when Offline:false.
+	// A second failure does not create a second suspension.
 	statusMu.Lock()
 	curStatus = env.StatusError
 	curOffline = false
@@ -1032,12 +1024,12 @@ func TestMidSessionDisconnectEmitsOfflineNoticeAndRecoversOnReconnect(t *testing
 	if len(reqs) != 5 {
 		t.Fatalf("requests = %d, want 5", len(reqs))
 	}
-	wantOnline := "[Execution environment]\nActive: worker-1 (worker, linux/amd64, posix)\nWorking directory: /work"
-	wantOfflineWS := "[Execution environment]\nActive: worker-1 (offline: worker websocket closed)\nWorking directory: /work\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments."
-	wantOfflineErr := "[Execution environment]\nActive: worker-1 (offline: keepalive timeout)\nWorking directory: /work\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments."
+	wantOnline := "[Execution environment]\nCurrent: worker-1 (worker, linux/amd64, posix)\nWorking directory: /work"
+	wantOfflineWS := "[Execution environment]\nworker-1 is currently offline (worker websocket closed)\nWorking directory: /work\nWorkspace tools are currently unavailable; use the pi-go tool ([\"env\", \"list\"] / [\"env\", \"use\", ...]) to switch environments."
 
-	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(contextRequestText(t, reqs[0]), wantOnline) {
-		t.Fatalf("req[0] missing online notice:\n%s", contextRequestText(t, reqs[0]))
+	req0Text := contextRequestText(t, reqs[0])
+	if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(req0Text, wantOnline) || strings.Index(req0Text, wantOnline) > strings.Index(req0Text, "[User]: turn 1 online") {
+		t.Fatalf("req[0] missing pre-user online notice:\n%s", req0Text)
 	}
 	if executionEnvNoticeCount(t, reqs[1]) != 2 || !strings.Contains(contextRequestText(t, reqs[1]), wantOfflineWS) {
 		t.Fatalf("req[1] missing mid-session offline notice:\n%s", contextRequestText(t, reqs[1]))
@@ -1045,12 +1037,15 @@ func TestMidSessionDisconnectEmitsOfflineNoticeAndRecoversOnReconnect(t *testing
 	if executionEnvNoticeCount(t, reqs[2]) != 2 {
 		t.Fatalf("req[2] duplicated offline notice (count=%d):\n%s", executionEnvNoticeCount(t, reqs[2]), contextRequestText(t, reqs[2]))
 	}
-	if executionEnvNoticeCount(t, reqs[3]) != 3 || strings.Count(contextRequestText(t, reqs[3]), wantOnline) != 2 {
-		t.Fatalf("req[3] missing reconnected online notice:\n%s", contextRequestText(t, reqs[3]))
+	for _, i := range []int{3, 4} {
+		if executionEnvNoticeCount(t, reqs[i]) != 2 || strings.Contains(contextRequestText(t, reqs[i]), "back online") {
+			t.Fatalf("unexpected recovery on turn %d", i+1)
+		}
 	}
-	if executionEnvNoticeCount(t, reqs[4]) != 4 || !strings.Contains(contextRequestText(t, reqs[4]), wantOfflineErr) {
-		t.Fatalf("req[4] missing StatusError offline notice:\n%s", contextRequestText(t, reqs[4]))
+	if _, err := s.AdmitExecution(ctx); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("reconnect silently authorized execution: %v", err)
 	}
+
 }
 
 func TestReloadToolRuntimeAtomicallyUpdatesEnvAvailability(t *testing.T) {
@@ -1066,10 +1061,6 @@ func TestReloadToolRuntimeAtomicallyUpdatesEnvAvailability(t *testing.T) {
 
 	liveExec := &taggedNamedTool{tag: "live"}
 	liveBash := &fakeStandaloneBash{}
-	offlineCause := errors.New("worker disconnected")
-	offlineExec := agent.NewOfflineEnvironmentToolExecutor("worker-1", "/work", offlineCause, liveExec, map[string]struct{}{"work": {}, "pi-go": {}})
-	offlineBash := agent.NewOfflineStandaloneBashExecutor("worker-1", offlineCause)
-
 	var nextRuntime atomic.Pointer[agent.ToolRuntime]
 	s, err := agent.NewSession(agent.SessionConfig{
 		Provider:       scripted,
@@ -1092,9 +1083,9 @@ func TestReloadToolRuntimeAtomicallyUpdatesEnvAvailability(t *testing.T) {
 
 	// 1. Reload installs offline runtime with HasEnvAvailability: true -> atomically marks session offline.
 	nextRuntime.Store(&agent.ToolRuntime{
-		Executor:               offlineExec,
+		Executor:               liveExec,
 		Tools:                  []provider.ToolDefinition{workDef, piDef},
-		StandaloneBash:         offlineBash,
+		StandaloneBash:         liveBash,
 		HasEnvAvailability:     true,
 		ActiveEnvOffline:       true,
 		ActiveEnvOfflineReason: "  worker disconnected  ",
@@ -1120,9 +1111,9 @@ func TestReloadToolRuntimeAtomicallyUpdatesEnvAvailability(t *testing.T) {
 
 	// 2. Reload with HasEnvAvailability: false leaves offline state untouched.
 	nextRuntime.Store(&agent.ToolRuntime{
-		Executor:           offlineExec,
+		Executor:           liveExec,
 		Tools:              []provider.ToolDefinition{workDef, piDef},
-		StandaloneBash:     offlineBash,
+		StandaloneBash:     liveBash,
 		HasEnvAvailability: false,
 	})
 	if err := s.Reload(ctx, agent.ReloadOptions{}); err != nil {
@@ -1132,37 +1123,21 @@ func TestReloadToolRuntimeAtomicallyUpdatesEnvAvailability(t *testing.T) {
 		t.Fatalf("ActiveEnvironmentOffline changed despite HasEnvAvailability=false: (%v, %q)", offline, reason)
 	}
 
-	// 3. Reload installs live runtime with HasEnvAvailability: true, ActiveEnvOffline: false -> atomically clears offline!
-	nextRuntime.Store(&agent.ToolRuntime{
-		Executor:               liveExec,
-		Tools:                  []provider.ToolDefinition{workDef, piDef},
-		StandaloneBash:         liveBash,
-		HasEnvAvailability:     true,
-		ActiveEnvOffline:       false,
-		ActiveEnvOfflineReason: "stale reason must be cleared",
-	})
+	// Reload may refresh the registry, but cannot confirm a disconnected target.
+	nextRuntime.Store(&agent.ToolRuntime{Executor: liveExec, Tools: []provider.ToolDefinition{workDef, piDef}, StandaloneBash: liveBash, HasEnvAvailability: true})
 	if err := s.Reload(ctx, agent.ReloadOptions{}); err != nil {
-		t.Fatalf("Reload to online: %v", err)
+		t.Fatal(err)
 	}
-	if offline, reason := s.ActiveEnvironmentOffline(); offline || reason != "" {
-		t.Fatalf("ActiveEnvironmentOffline after online Reload = (%v, %q), want (false, \"\")", offline, reason)
+	if offline, reason := s.ActiveEnvironmentOffline(); !offline || reason != "worker disconnected" {
+		t.Fatalf("lost suspension: %v %q", offline, reason)
 	}
-	select {
-	case ver := <-readCh:
-		if ver.Controls <= afterOfflineVer.Controls {
-			t.Fatalf("Controls version did not advance on online recovery: prev=%d got=%d", afterOfflineVer.Controls, ver.Controls)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("expected read change notification when availability transitioned to online")
-	}
-	res, err := s.ExecuteBash(ctx, "echo recovered", nil, agent.ExecuteBashOptions{})
-	if err != nil || res.Output != "ran:echo recovered" {
-		t.Fatalf("ExecuteBash after online Reload = (%+v, %v)", res, err)
+	if _, err := s.ExecuteBash(ctx, "echo nope", nil, agent.ExecuteBashOptions{}); !errors.Is(err, env.ErrOffline) {
+		t.Fatalf("reload bypass: %v", err)
 	}
 }
 
-func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) {
-	t.Run("recovers live tools and emits online notice on StatusOnline", func(t *testing.T) {
+func TestStartupOfflineRequiresExplicitSelection(t *testing.T) {
+	t.Run("only an explicit selection restores execution", func(t *testing.T) {
 		ctx := context.Background()
 		manager := newSessionManager(t)
 		if _, err := manager.AppendEnvironmentChangeContext(ctx, "worker-1", "/work", env.PathStylePOSIX); err != nil {
@@ -1222,6 +1197,9 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 					OfflineReason: reason,
 				}
 			},
+			EnvironmentSwitcher: func(context.Context, string, string) (agent.EnvironmentSwitchTarget, error) {
+				return agent.EnvironmentSwitchTarget{EnvironmentID: "worker-1", CWD: "/work", Executor: recoveredExec, StandaloneBash: recoveredBash}, nil
+			},
 			ReloadTools: func(context.Context) (agent.ToolRuntime, error) {
 				reloadCalls.Add(1)
 				return agent.ToolRuntime{
@@ -1249,22 +1227,28 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 			t.Fatal("expected ActiveEnvironmentOffline == true after offline run")
 		}
 
-		// Worker comes back online -> Run 2 MUST auto-recover in prepareTurn BEFORE notice and tool execution!
+		// Becoming online is insufficient. Explicitly reselect the same target.
 		statusMu.Lock()
 		liveStatus = env.StatusOnline
 		liveOffline = false
 		liveReason = ""
 		statusMu.Unlock()
 
+		if _, err := s.ExecuteBash(ctx, "pwd", nil, agent.ExecuteBashOptions{}); !errors.Is(err, env.ErrOffline) {
+			t.Fatalf("auto-resumed: %v", err)
+		}
+		if _, err := s.SwitchEnvironment(ctx, "worker-1", "/work"); err != nil {
+			t.Fatal(err)
+		}
 		res, err := s.Run(ctx, "turn 2 after reconnect")
 		if err != nil || !res.Succeeded() {
 			t.Fatalf("Run 2 after reconnect = (%#v, %v)", res, err)
 		}
-		if reloadCalls.Load() != 1 {
-			t.Fatalf("reloadTools calls = %d, want 1", reloadCalls.Load())
+		if reloadCalls.Load() != 0 {
+			t.Fatalf("reloadTools calls = %d, want 0", reloadCalls.Load())
 		}
 		if offline, reason := s.ActiveEnvironmentOffline(); offline || reason != "" {
-			t.Fatalf("ActiveEnvironmentOffline after auto-recovery = (%v, %q), want (false, \"\")", offline, reason)
+			t.Fatalf("ActiveEnvironmentOffline after explicit recovery = (%v, %q), want (false, \"\")", offline, reason)
 		}
 		callsMu.Lock()
 		gotCalls := append([]string(nil), calls...)
@@ -1274,35 +1258,35 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 		}
 		bashRes, err := s.ExecuteBash(ctx, "uname -a", nil, agent.ExecuteBashOptions{})
 		if err != nil || bashRes.Output != "ran:uname -a" {
-			t.Fatalf("ExecuteBash after auto-recovery = (%+v, %v)", bashRes, err)
+			t.Fatalf("ExecuteBash after explicit recovery = (%+v, %v)", bashRes, err)
 		}
 
 		// Run 3 while already online: must not reload again or duplicate notice.
 		if _, err := s.Run(ctx, "turn 3 steady online"); err != nil {
 			t.Fatal(err)
 		}
-		if reloadCalls.Load() != 1 {
-			t.Fatalf("reloadTools calls after steady online turn = %d, want 1", reloadCalls.Load())
+		if reloadCalls.Load() != 0 {
+			t.Fatalf("reloadTools calls after steady online turn = %d, want 0", reloadCalls.Load())
 		}
 
 		reqs := scripted.Requests()
 		if len(reqs) != 4 {
 			t.Fatalf("requests = %d, want 4", len(reqs))
 		}
-		wantOffline := "Active: worker-1 (offline: worker not connected)"
-		wantOnline := "[Execution environment]\nActive: worker-1 (worker, linux/amd64, posix)\nWorking directory: /work"
+		wantBackOnline := "worker-1 is back online"
+		wantOffline := "worker-1 is currently offline (worker not connected)"
 		if executionEnvNoticeCount(t, reqs[0]) != 1 || !strings.Contains(contextRequestText(t, reqs[0]), wantOffline) {
 			t.Fatalf("req[0] missing offline notice:\n%s", contextRequestText(t, reqs[0]))
 		}
-		if executionEnvNoticeCount(t, reqs[1]) != 2 || !strings.Contains(contextRequestText(t, reqs[1]), wantOnline) {
-			t.Fatalf("req[1] missing auto-recovered online notice:\n%s", contextRequestText(t, reqs[1]))
+		if executionEnvNoticeCount(t, reqs[1]) != 2 || !strings.Contains(contextRequestText(t, reqs[1]), wantBackOnline) {
+			t.Fatalf("req[1] missing explicitly restored back-online notice:\n%s", contextRequestText(t, reqs[1]))
 		}
 		if executionEnvNoticeCount(t, reqs[2]) != 2 || executionEnvNoticeCount(t, reqs[3]) != 2 {
 			t.Fatalf("subsequent online turns duplicated notices: req2=%d req3=%d", executionEnvNoticeCount(t, reqs[2]), executionEnvNoticeCount(t, reqs[3]))
 		}
 	})
 
-	t.Run("stays fail-closed when StatusReady reload still fails", func(t *testing.T) {
+	t.Run("ready does not resume execution", func(t *testing.T) {
 		ctx := context.Background()
 		manager := newSessionManager(t)
 		if _, err := manager.AppendEnvironmentChangeContext(ctx, "oci", "/srv/app", env.PathStylePOSIX); err != nil {
@@ -1346,17 +1330,7 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 				}
 			},
 			ReloadTools: func(context.Context) (agent.ToolRuntime, error) {
-				if attempt.Add(1) == 1 {
-					cause := errors.New("ssh dial refused")
-					return agent.ToolRuntime{
-						Executor:               agent.NewOfflineEnvironmentToolExecutor("oci", "/srv/app", cause, controlExec, map[string]struct{}{"work": {}}),
-						Tools:                  []provider.ToolDefinition{workDef},
-						StandaloneBash:         agent.NewOfflineStandaloneBashExecutor("oci", cause),
-						HasEnvAvailability:     true,
-						ActiveEnvOffline:       true,
-						ActiveEnvOfflineReason: "ssh dial refused",
-					}, nil
-				}
+				attempt.Add(1)
 				return agent.ToolRuntime{}, env.ErrOffline
 			},
 		})
@@ -1365,12 +1339,12 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 		}
 		defer s.Close(ctx)
 
-		// Run 1: reloadTools returned offline runtime -> MUST stay offline and emit offline notice (NOT online!).
+		// A ready transport does not authorize a tool reload or resume execution.
 		if _, err := s.Run(ctx, "try 1"); err != nil {
 			t.Fatal(err)
 		}
-		if offline, reason := s.ActiveEnvironmentOffline(); !offline || reason != "ssh dial refused" {
-			t.Fatalf("ActiveEnvironmentOffline after failed recovery = (%v, %q), want (true, %q)", offline, reason, "ssh dial refused")
+		if offline, reason := s.ActiveEnvironmentOffline(); !offline || reason != "initial ssh unreachable" {
+			t.Fatalf("ActiveEnvironmentOffline after failed recovery = (%v, %q), want (true, %q)", offline, reason, "initial ssh unreachable")
 		}
 		// Run 2: reloadTools returns error -> turn still proceeds fail-closed, work tool never hits controlExec.
 		if _, err := s.Run(ctx, "try 2"); err != nil {
@@ -1386,8 +1360,8 @@ func TestStartupOfflineAutoRecoversInPrepareTurnWhenEnvBackOnline(t *testing.T) 
 			t.Fatalf("workspace tool ran despite failed recovery: %v", gotCalls)
 		}
 		reqs := scripted.Requests()
-		if !strings.Contains(contextRequestText(t, reqs[0]), "Active: oci (offline: ssh dial refused)") {
-			t.Fatalf("req[0] should emit offline notice when recovery stayed offline:\n%s", contextRequestText(t, reqs[0]))
+		if !strings.Contains(contextRequestText(t, reqs[0]), "Execution is suspended for oci") {
+			t.Fatalf("req[0] should explain that selection is still required:\n%s", contextRequestText(t, reqs[0]))
 		}
 	})
 }

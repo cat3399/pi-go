@@ -31,6 +31,7 @@ func EncodeLiveSnapshot(value application.LiveSnapshot, active bool) (map[string
 	state := application.State{
 		SessionID: value.SessionID, EnvironmentID: envID, CWD: history.Info.Cwd,
 		ActiveEnvironmentID: activeEnvID, ActiveCWD: activeCWD,
+		ActiveEnvOffline: value.State.Execution.Interrupted, ActiveEnvOfflineReason: value.State.Execution.Reason,
 		Model: read.Model, HasModel: read.HasModel,
 		ThinkingLevel: read.ThinkingLevel, SystemPrompt: read.SystemPrompt, Phase: activity.Phase,
 		IsStreaming: activity.IsStreaming, IsPromptRunning: value.PromptRunning, IsBashRunning: value.State.BashRunning,
