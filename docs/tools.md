@@ -7,7 +7,7 @@
 `read` 支持文本和图片，文本可用 `offset` / `limit` 分段读取；`write` 写入完整文件；
 `edit` 对匹配的文本进行替换；`bash` 在当前活跃执行环境的工作目录中执行命令，并报告截断信息与完整输出归档；
 `pi-go` 在控制面进程内直接执行会话控制、多环境调度与控制面资源读取。
-工作区工具（`read`/`write`/`edit`/`bash`/`terminal` 及可选 `grep`/`find`/`ls`）统一通过当前活跃执行环境驱动执行；当活跃环境离线或不可达时，工作区工具以 fail-closed 方式返回 `env.ErrOffline`，而 `pi-go` 工具保持可用，支持切换至在线环境恢复。
+工作区工具使用会话当前选择的执行环境。异常断开后返回 `env.ErrOffline`，详见[切换与恢复](environments.md#单会话跨多环境)。
 准确参数以当前工具 schema 为准，实现见[工具定义](../internal/tool/registry.go)与[控制工具](../internal/control/tool.go)。
 
 查阅产品文档时，原生会话通过 `pi-go` 工具的 `docs` 子命令按需浏览与读取（`local` 也可直接用绝对路径读取本地资料）。
@@ -34,11 +34,7 @@
 - `docs`：内置文档只读浏览（`list`/`read`）；
 - `artifact`：控制面归档的截断输出分页读取（`read <ref> [--offset N] [--limit N] [--json]`）。
 
-`pi-go` 控制工具、远端 `bash` 与远端 `terminal` 的超长输出均受 2,000 行 / 50 KiB 限制，完整内容统一归档到控制面 `<agentDir>/artifacts/`（如 `pi-bash-*.log`、`pi-control-*.log`、`term_*.log`），并在截断尾部返回统一的归档提示（不暴露宿主机绝对路径）：
-
-```text
-Full output archived on Core as <ref> (read via pi-go tool args ["artifact", "read", "<ref>", "--offset", "1", "--limit", "100"]).
-```
+`pi-go`、远端 `bash` 和远端 `terminal` 默认最多展示 2,000 行或 50 KiB。截断时按提示用 `artifact read` 读取 Core 归档。`env exec` 最多归档前 32 MiB，超过时标明仅保存部分输出。
 
 详见[执行环境与多机协作](environments.md)和[上下文管理与历史读取](context-management.md)。
 
