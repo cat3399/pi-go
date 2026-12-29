@@ -949,7 +949,7 @@ func (f *fakeRemoteFileIO) ReadDir(ctx context.Context, path string) ([]env.DirE
 func (f *fakeRemoteFileIO) OpenRead(context.Context, string) (io.ReadCloser, env.FileInfo, error) {
 	return nil, env.FileInfo{}, env.ErrUnsupported
 }
-func (f *fakeRemoteFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+func (f *fakeRemoteFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode, env.WriteMode) error {
 	return env.ErrUnsupported
 }
 func (f *fakeRemoteFileIO) MkdirAll(context.Context, string, fs.FileMode) error {

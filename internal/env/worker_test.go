@@ -222,8 +222,11 @@ func TestWorkerEndToEndWebSocket(t *testing.T) {
 	}
 	bigPayload := bytes.Repeat([]byte("worker-stream-block-0123456789\n"), 5000) // ~155 KiB (>4 chunks)
 	wFile := filepath.Join(wSub, "large.bin")
-	if err := fio.WriteAtomic(ctx, wFile, bytes.NewReader(bigPayload), 0o640); err != nil {
+	if err := fio.WriteAtomic(ctx, wFile, bytes.NewReader(bigPayload), 0o640, WriteReplace); err != nil {
 		t.Fatalf("Worker WriteAtomic: %v", err)
+	}
+	if err := fio.WriteAtomic(ctx, wFile, strings.NewReader("must not replace"), 0o600, WriteCreate); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("create over existing target: %v", err)
 	}
 	rc, fi, err := fio.OpenRead(ctx, wFile)
 	if err != nil {

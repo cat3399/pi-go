@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -430,13 +431,23 @@ func (s *Service) SaveUploads(ctx context.Context, envID, directory string, file
 			result.Skipped = append(result.Skipped, file.Name)
 			continue
 		}
+		mode := env.WriteCreate
 		if _, exists := conflicts[file.Name]; exists {
+			mode = env.WriteReplace
 			if _, blocked := nonReplaceable[file.Name]; blocked {
 				result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: "Cannot replace a directory or symbolic link"})
 				continue
 			}
 		}
-		if err := fio.WriteAtomic(ctx, destination, bytes.NewReader(file.Data), 0o644); err != nil {
+		if err := fio.WriteAtomic(ctx, destination, bytes.NewReader(file.Data), 0o644, mode); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				result.Inspection.Conflicts = append(result.Inspection.Conflicts, file.Name)
+				if strategy == UploadConflictSkip {
+					result.Skipped = append(result.Skipped, file.Name)
+					continue
+				}
+				return result, ErrUploadConflict
+			}
 			result.Errors = append(result.Errors, UploadFileError{Name: file.Name, Error: err.Error()})
 			continue
 		}
@@ -452,19 +463,28 @@ func inspectUploadTargetsInEnv(ctx context.Context, fio env.FileIO, style env.Pa
 		return UploadTargetInspection{}, err
 	}
 	byName := make(map[string]env.DirEntry, len(entries))
+	folded := make(map[string]string, len(entries))
 	for _, entry := range entries {
-		key := entry.Name
-		if style == env.PathStyleWindows {
-			key = strings.ToLower(key)
-		}
-		byName[key] = entry
+		byName[entry.Name] = entry
+		folded[strings.ToLower(entry.Name)] = entry.Name
 	}
+	seen := make(map[string]bool, len(fileNames))
 	for _, name := range fileNames {
-		lookup := name
-		if style == env.PathStyleWindows {
-			lookup = strings.ToLower(lookup)
+		key := env.PathKey(style, name)
+		entry, exists := byName[name]
+		if actual, candidate := folded[strings.ToLower(name)]; !exists && candidate {
+			// POSIX path syntax alone does not imply a case-sensitive volume.
+			if _, err := fio.Lstat(ctx, env.JoinPath(style, directory, name)); err == nil {
+				entry, exists = byName[actual], true
+				key = env.PathKey(style, actual)
+			} else if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, env.ErrNotFound) {
+				return result, err
+			}
 		}
-		entry, exists := byName[lookup]
+		if seen[key] {
+			return result, fmt.Errorf("%w: duplicate upload destination %q", ErrInvalidFileName, name)
+		}
+		seen[key] = true
 		if !exists {
 			continue
 		}

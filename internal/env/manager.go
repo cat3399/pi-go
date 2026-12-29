@@ -362,40 +362,43 @@ func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info,
 	if existed && (mode == createWorker || mode == registerWorker) {
 		return Info{}, nil, nil, ErrWorkerIDTaken
 	}
-	if existed && mode == upsertConfig {
-		preserveSecrets(&next, existing)
-	}
 	if next.Driver == DriverWorker && next.Worker == nil {
 		next.Worker = &WorkerConfig{}
 	}
 
-	// Build replacement driver BEFORE writing environments.json so an invalid
-	// driver build never leaves disk and live state out of sync.
-	var (
-		updateWorkerInPlace *WorkerDriver
-		newDrv              Driver
-	)
-	if wd, ok := existingDrv.(*WorkerDriver); ok && sameEndpoint(existing, next) {
-		updateWorkerInPlace = wd
-	} else {
-		var err error
-		newDrv, err = m.buildDriver(next, m.emitStatusChanged)
-		if err != nil {
-			return Info{}, nil, nil, err
+	// Prepare against the credential selected under the file lock. The old
+	// driver continues serving until the new configuration is durable.
+	var updateWorkerInPlace *WorkerDriver
+	var newDrv Driver
+	prepare := func(c Config) error {
+		if wd, ok := existingDrv.(*WorkerDriver); ok && sameEndpoint(existing, c) {
+			updateWorkerInPlace = wd
+			return nil
 		}
+		var err error
+		newDrv, err = m.buildDriver(c, m.emitStatusChanged)
+		return err
 	}
-
-	// Persist environments.json via locked read-modify-write WITHOUT holding m.mu
-	// so List/GetInfo/Acquire never stall behind disk or file-lock waits.
 	var persistErr error
-	if next.ID == LocalID && isDefaultLocalConfig(next) {
-		persistErr = DeleteConfigOnDisk(m.agentDir, LocalID)
-	} else {
+	switch {
+	case m.agentDir == "":
+		if mode == upsertConfig {
+			if next.Worker != nil {
+				next.Worker.TokenHash = ""
+			}
+			preserveSecrets(&next, existing)
+		}
+		persistErr = prepare(next)
+	case next.ID == LocalID && isDefaultLocalConfig(next):
+		if persistErr = prepare(next); persistErr == nil {
+			persistErr = DeleteConfigOnDisk(m.agentDir, LocalID)
+		}
+	default:
 		var previousHash string
 		if existing.Worker != nil {
 			previousHash = existing.Worker.TokenHash
 		}
-		persistErr = writeConfigOnDisk(m.agentDir, &next, mode, previousHash)
+		persistErr = writeConfigOnDisk(m.agentDir, &next, mode, previousHash, prepare)
 	}
 	if persistErr != nil {
 		if newDrv != nil {
@@ -421,10 +424,6 @@ func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info,
 	} else {
 		if hasExistingDrv {
 			oldToClose = existingDrv
-		}
-		if mode == updateWorkerToken {
-			// Other processes may have edited settings since this manager started.
-			newDrv.(*WorkerDriver).updateConfig(next)
 		}
 		m.installDriverLocked(next.ID, newDrv, !sameEndpoint(existing, next))
 		info = newDrv.SnapshotInfo()
@@ -929,7 +928,7 @@ func (f invalidConfigFileIO) ReadDir(context.Context, string) ([]DirEntry, error
 func (f invalidConfigFileIO) OpenRead(context.Context, string) (io.ReadCloser, FileInfo, error) {
 	return nil, FileInfo{}, f.err
 }
-func (f invalidConfigFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+func (f invalidConfigFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode, WriteMode) error {
 	return f.err
 }
 func (f invalidConfigFileIO) MkdirAll(context.Context, string, fs.FileMode) error { return f.err }

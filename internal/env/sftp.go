@@ -668,7 +668,7 @@ func (r *sftpFileReader) Close() error {
 	return r.closeErr
 }
 
-func (c *sftpClient) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode) error {
+func (c *sftpClient) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode, mode WriteMode) error {
 	if p == "" {
 		return fmt.Errorf("%w: empty path", ErrInvalidConfig)
 	}
@@ -746,7 +746,7 @@ func (c *sftpClient) WriteAtomic(ctx context.Context, p string, r io.Reader, per
 	}
 	handleOpen = false
 
-	if err := c.renameAtomic(ctx, tmpPath, cleanTarget); err != nil {
+	if err := c.renameAtomic(ctx, tmpPath, cleanTarget, mode); err != nil {
 		return err
 	}
 	cleanupTmp = false
@@ -768,8 +768,8 @@ func (c *sftpClient) setPerm(ctx context.Context, p string, perm fs.FileMode) er
 	return nil
 }
 
-func (c *sftpClient) renameAtomic(ctx context.Context, oldPath, newPath string) error {
-	if _, ok := c.extensions[sftpExtPosixRename]; ok {
+func (c *sftpClient) renameAtomic(ctx context.Context, oldPath, newPath string, mode WriteMode) error {
+	if _, ok := c.extensions[sftpExtPosixRename]; ok && mode == WriteReplace {
 		pkt, err := c.roundTrip(ctx, sshFXPExtended, func(e *sftpEncoder) {
 			e.str(sftpExtPosixRename)
 			e.str(oldPath)
@@ -796,6 +796,12 @@ func (c *sftpClient) renameAtomic(ctx context.Context, oldPath, newPath string) 
 		stErr := decodeSFTPStatus(pkt.data)
 		if stErr == nil {
 			return nil
+		}
+		if mode == WriteCreate {
+			if _, err := c.Lstat(ctx, newPath); err == nil {
+				return fs.ErrExist
+			}
+			return stErr
 		}
 		var statusErr *sftpStatusError
 		if errors.As(stErr, &statusErr) && statusErr.Code == sshFXFailure {

@@ -857,7 +857,7 @@ func TestLiveDockerEnvironmentEndToEnd(t *testing.T) {
 	if err := drv.FileIO().MkdirAll(ctx, workDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	if err := drv.FileIO().WriteAtomic(ctx, "/tmp/pi-root-file.txt", strings.NewReader("in-tmp\n"), 0o644); err != nil {
+	if err := drv.FileIO().WriteAtomic(ctx, "/tmp/pi-root-file.txt", strings.NewReader("in-tmp\n"), 0o644, env.WriteReplace); err != nil {
 		t.Fatalf("WriteAtomic in /tmp: %v", err)
 	}
 	// Trigger MkdirAll directly on /tmp (simulating CopyFile/writeRemote parent mkdir).

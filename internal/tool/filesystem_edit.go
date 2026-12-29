@@ -119,7 +119,7 @@ func (s *FilesystemSuite) Edit(ctx context.Context, input EditInput) (ToolResult
 		if perm == 0 {
 			perm = 0o644
 		}
-		if err := fio.WriteAtomic(ctx, readPath, strings.NewReader(after), perm); err != nil {
+		if err := fio.WriteAtomic(ctx, readPath, strings.NewReader(after), perm, env.WriteReplace); err != nil {
 			if failure := contextFailure(ctx); failure != nil {
 				return failure
 			}

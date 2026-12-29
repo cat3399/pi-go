@@ -202,10 +202,13 @@ func TestLocalDriverFileIOAndAllowedRoots(t *testing.T) {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	filePath := filepath.Join(nestedDir, "hello.txt")
-	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader("v1"), 0o640); err != nil {
+	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader("v1"), 0o640, WriteReplace); err != nil {
 		t.Fatalf("WriteAtomic v1: %v", err)
 	}
-	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader("version-two"), 0o640); err != nil {
+	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader("must not replace"), 0o600, WriteCreate); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("create over existing target: %v", err)
+	}
+	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader("version-two"), 0o640, WriteReplace); err != nil {
 		t.Fatalf("WriteAtomic v2 overwrite: %v", err)
 	}
 
@@ -291,7 +294,7 @@ func TestLocalDriverFileIOAndAllowedRoots(t *testing.T) {
 	if _, _, err := fio.OpenRead(ctx, secretFile); !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("OpenRead(outside) = %v, want ErrAccessDenied", err)
 	}
-	if err := fio.WriteAtomic(ctx, filepath.Join(outsideDir, "x.txt"), strings.NewReader("nope"), 0o644); !errors.Is(err, ErrAccessDenied) {
+	if err := fio.WriteAtomic(ctx, filepath.Join(outsideDir, "x.txt"), strings.NewReader("nope"), 0o644, WriteReplace); !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("WriteAtomic(outside) = %v, want ErrAccessDenied", err)
 	}
 	if _, err := drv.Exec(ctx, ExecRequest{Command: "pwd", WorkingDir: outsideDir}, nil); !errors.Is(err, ErrAccessDenied) {
@@ -527,7 +530,7 @@ func TestLocalDriverAllowedRootsNonExistentUnderSymlinkedAncestor(t *testing.T) 
 		t.Fatalf("MkdirAll(%q) under symlinked ancestor failed: %v", futureRootViaLink, err)
 	}
 	targetFile := filepath.Join(futureRootViaLink, "ok.txt")
-	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("allowed-ok"), 0o600); err != nil {
+	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("allowed-ok"), 0o600, WriteReplace); err != nil {
 		t.Fatalf("WriteAtomic(%q): %v", targetFile, err)
 	}
 	// Reading via either the symlinked path or resolved real path succeeds.
@@ -544,7 +547,7 @@ func TestLocalDriverAllowedRootsNonExistentUnderSymlinkedAncestor(t *testing.T) 
 	}
 	// Paths outside futureRoot remain strictly denied via both symlink and real paths.
 	for _, escaped := range []string{filepath.Join(symBase, "escape.txt"), filepath.Join(realBase, "escape.txt")} {
-		if err := fio.WriteAtomic(ctx, escaped, strings.NewReader("nope"), 0o600); !errors.Is(err, ErrAccessDenied) {
+		if err := fio.WriteAtomic(ctx, escaped, strings.NewReader("nope"), 0o600, WriteReplace); !errors.Is(err, ErrAccessDenied) {
 			t.Fatalf("WriteAtomic(%q) = %v, want ErrAccessDenied", escaped, err)
 		}
 	}

@@ -884,3 +884,58 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 	})
 }
+
+func TestOrdinaryEditPreservesCurrentDiskCredential(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *Manager {
+		m, err := NewManager(ManagerOptions{AgentDir: dir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		return m
+	}
+	a := open()
+	old, info, err := a.RegisterWorker("desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.SaveConfig(Config{ID: "ssh-box", Driver: DriverSSH, SSH: &SSHConfig{Host: "example.test", Password: "first"}}); err != nil {
+		t.Fatal(err)
+	}
+	b := open()
+	if err := a.RevokeWorker(old); err != nil {
+		t.Fatal(err)
+	}
+	cfg := info.Config
+	cfg.Description = "later edit"
+	saved, err := b.SaveConfig(cfg)
+	if err != nil || saved.Config.HasToken() {
+		t.Fatalf("stale credential restored: %v %v", saved.Config.HasToken(), err)
+	}
+	if id, _ := open().matchWorkerToken(old); id != "" {
+		t.Fatal("revoked token restored on disk")
+	}
+	newToken, _, err := a.RotateWorkerToken(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worker.TokenHash = HashToken(old)
+	if _, err = b.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*Manager{b, open()} {
+		if id, _ := m.matchWorkerToken(newToken); id != "desk" {
+			t.Fatal("ordinary edit replaced the rotated credential")
+		}
+	}
+	if _, err = a.SaveConfig(Config{ID: "ssh-box", Driver: DriverSSH, SSH: &SSHConfig{Host: "example.test", Password: "second"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.SaveConfig(Config{ID: "ssh-box", Driver: DriverSSH, SSH: &SSHConfig{Host: "example.test"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b.configs["ssh-box"].SSH.Password != "second" || open().configs["ssh-box"].SSH.Password != "second" {
+		t.Fatal("stale ssh credential restored")
+	}
+}

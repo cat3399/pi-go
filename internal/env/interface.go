@@ -62,6 +62,15 @@ type DirEntry struct {
 	IsRegular bool        `json:"isRegular"`
 }
 
+// WriteCreate publishes a new file or returns fs.ErrExist without replacing
+// a competing writer. WriteReplace explicitly permits replacement.
+type WriteMode uint8
+
+const (
+	WriteCreate WriteMode = iota
+	WriteReplace
+)
+
 type FileIO interface {
 	Stat(ctx context.Context, path string) (FileInfo, error)
 	Lstat(ctx context.Context, path string) (FileInfo, error)
@@ -69,7 +78,7 @@ type FileIO interface {
 	Realpath(ctx context.Context, path string) (string, error)
 	ReadDir(ctx context.Context, path string) ([]DirEntry, error)
 	OpenRead(ctx context.Context, path string) (io.ReadCloser, FileInfo, error)
-	WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode) error
+	WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode, mode WriteMode) error
 	MkdirAll(ctx context.Context, path string, perm fs.FileMode) error
 	Remove(ctx context.Context, path string) error
 	RemoveAll(ctx context.Context, path string) error
@@ -143,7 +152,7 @@ func CopyFile(ctx context.Context, src Driver, srcPath string, dst Driver, dstPa
 		perm = 0o644
 	}
 	cr := &ctxCountingReader{ctx: ctx, r: rc}
-	if err := dst.FileIO().WriteAtomic(ctx, dstPath, cr, perm); err != nil {
+	if err := dst.FileIO().WriteAtomic(ctx, dstPath, cr, perm, WriteReplace); err != nil {
 		return cr.n, err
 	}
 	return cr.n, nil

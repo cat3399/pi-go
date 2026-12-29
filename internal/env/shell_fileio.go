@@ -739,7 +739,7 @@ func (f *posixShellFileIO) OpenRead(ctx context.Context, target string) (io.Read
 	return rc, info, nil
 }
 
-func (f *posixShellFileIO) WriteAtomic(ctx context.Context, target string, r io.Reader, perm fs.FileMode) error {
+func (f *posixShellFileIO) WriteAtomic(ctx context.Context, target string, r io.Reader, perm fs.FileMode, mode WriteMode) error {
 	if target == "" {
 		return fmt.Errorf("%w: empty path", ErrInvalidConfig)
 	}
@@ -747,15 +747,22 @@ func (f *posixShellFileIO) WriteAtomic(ctx context.Context, target string, r io.
 		perm = 0o644
 	}
 	octalPerm := fmt.Sprintf("%04o", perm.Perm())
+	publish := `mv -f "$tmp" "$target" || exit 1
+trap - EXIT`
+	if mode == WriteCreate {
+		publish = `if [ -e "$target" ] || [ -L "$target" ]; then exit 17; fi
+ln "$tmp" "$target" || {
+  if [ -e "$target" ] || [ -L "$target" ]; then exit 17; fi
+  exit 1
+}`
+	}
 	script := fmt.Sprintf(`target=%s
 dir=$(dirname "$target")
 tmp=$(mktemp "$dir/.pi-env-tmp.XXXXXX") || exit 1
-cleanup() { rm -f "$tmp"; }
-trap cleanup EXIT
+trap 'rm -f "$tmp"' EXIT
 cat > "$tmp" || exit 1
 chmod %s "$tmp" || exit 1
-mv -f "$tmp" "$target" || exit 1
-trap - EXIT`, posixQuote(posixSafePath(target)), octalPerm)
+%s`, posixQuote(posixSafePath(target)), octalPerm, publish)
 
 	if r == nil {
 		r = bytes.NewReader(nil)
@@ -763,6 +770,9 @@ trap - EXIT`, posixQuote(posixSafePath(target)), octalPerm)
 	_, stderr, status, err := f.runCapture(ctx, script, r)
 	if err != nil {
 		return err
+	}
+	if status.HasCode && status.Code == 17 {
+		return fs.ErrExist
 	}
 	if status.HasCode && status.Code != 0 {
 		return mapShellError("write", target, status.Code, string(stderr))

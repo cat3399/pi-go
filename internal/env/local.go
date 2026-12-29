@@ -1002,7 +1002,7 @@ func (f *localFileIO) OpenRead(ctx context.Context, path string) (io.ReadCloser,
 	return file, fileInfoFromOS(abs, info, ""), nil
 }
 
-func (f *localFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode) error {
+func (f *localFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode, mode WriteMode) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1061,6 +1061,10 @@ func (f *localFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader,
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if mode == WriteCreate {
+		// A hard link publishes the fully written inode iff the name is free.
+		return os.Link(tmpPath, abs)
 	}
 	if err := os.Rename(tmpPath, abs); err != nil {
 		return err

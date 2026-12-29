@@ -287,7 +287,7 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 		if perm == 0 {
 			perm = 0o644
 		}
-		if err := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(updated), perm); err != nil {
+		if err := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(updated), perm, env.WriteReplace); err != nil {
 			return err
 		}
 		defer s.publishConfiguration(resolved, false, true)
@@ -304,7 +304,7 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 			}
 			verifyErr = errors.New("updated skill was not discoverable")
 		}
-		rollbackErr := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(data), perm)
+		rollbackErr := fio.WriteAtomic(ctx, remoteRequested, bytes.NewReader(data), perm, env.WriteReplace)
 		return errors.Join(fmt.Errorf("verify updated skill: %w", verifyErr), rollbackErr)
 	}
 

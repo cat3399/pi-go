@@ -208,3 +208,30 @@ test("overwriting a different window's pending send retains its submitted text i
   assert.ok(two.getSnapshot().recoveries.some((copy) => copy.content.text === "waiting for acknowledgement"));
   one.finishSend(pending.id, false);
 });
+
+for (const path of ["refresh", "flush"]) {
+  test(`${path} never advances a conflicting draft revision without a backup`, async () => {
+    const storage = new MemoryStorage();
+    const env = setup(storage);
+    const key = "session:conflict";
+    env.values.set(key, { revision: "start", text: "original" });
+    const doc = env.store.open(key);
+    await doc.refresh();
+    doc.update({ text: "local" });
+    env.values.set(key, { revision: "other", text: "remote" });
+    const set = storage.setItem.bind(storage);
+    storage.setItem = (k, v) => {
+      if (k.includes(":recovery:")) throw new Error("quota");
+      set(k, v);
+    };
+    await doc[path](true);
+    await doc.flush();
+    assert.equal(env.values.get(key).text, "remote");
+    assert.equal(doc.getSnapshot().content.text, "local");
+    assert.ok(doc.getSnapshot().remoteError);
+    storage.setItem = set;
+    await doc.flush();
+    assert.equal(env.values.get(key).text, "local");
+    assert.equal(env.store.recoveryCopies(key)[0].content.text, "remote");
+  });
+}

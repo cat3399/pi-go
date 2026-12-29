@@ -349,12 +349,8 @@ export class ComposerDraft {
         this.record.content = { ...this.record.content, text: remote.text };
         this.record.revision = draftRevision();
         this.hasLocalDraft = Boolean(remote.text || remote.revision);
-      } else if (remote.text !== this.record.baseText && remote.text !== this.record.content.text) {
-        this.backupRemote(remote);
       }
-      this.record.baseRevision = remote.revision; this.record.baseText = remote.text;
-      this.record.textChanged = this.hasLocalDraft && this.record.content.text !== remote.text;
-      this.publish(this.hasLocalDraft); this.schedule();
+      if (this.acceptRemote(remote, false)) this.schedule();
     }).catch(() => {
       if (key === this.key) { this.remoteError = "文字已存本机，等待同步"; this.publish(false); }
     }).finally(() => { this.reading = null; });
@@ -372,11 +368,7 @@ export class ComposerDraft {
       const update = { baseRevision: this.record.baseRevision, revision: this.record.revision, text: this.record.content.text };
       const result = await this.store.client.writeDraftText(key, update);
       if (key !== this.key) return;
-      if (!result.saved) this.backupRemote(result.draft);
-      this.record.baseRevision = result.draft.revision; this.record.baseText = result.draft.text;
-      this.record.textChanged = this.record.content.text !== result.draft.text;
-      this.remoteError = "";
-      this.publish();
+      this.acceptRemote(result.draft, result.saved);
     })().catch(() => {
       if (key === this.key) { this.remoteError = "文字已存本机，等待同步"; this.publish(false); }
     }).finally(() => {
@@ -388,11 +380,24 @@ export class ComposerDraft {
     return this.syncing;
   }
 
-  private backupRemote(remote: DraftText): void {
-    if (!remote.text || remote.text === this.record.content.text) return;
-    this.store.backup(this.key, {
-      ...freshDraft(), revision: remote.revision || draftRevision(), content: { ...emptyContent(), text: remote.text },
-    });
+  // A conflict can advance the write base only after preserving the other edit.
+  private acceptRemote(remote: DraftText, acknowledged: boolean): boolean {
+    const differs = this.record.content.text !== remote.text;
+    if (!acknowledged && differs && remote.text && remote.text !== this.record.baseText &&
+        !this.store.backup(this.key, {
+          ...freshDraft(), revision: remote.revision || draftRevision(), content: { ...emptyContent(), text: remote.text },
+        })) {
+      this.remoteKnown = false;
+      this.remoteError = "另一份草稿未能备份，已暂停同步";
+      this.publish(false);
+      return false;
+    }
+    this.record.baseRevision = remote.revision;
+    this.record.baseText = remote.text;
+    this.record.textChanged = this.hasLocalDraft && differs;
+    this.remoteError = "";
+    this.publish(this.hasLocalDraft);
+    return true;
   }
 
   beginSend(): PendingDraft | null {

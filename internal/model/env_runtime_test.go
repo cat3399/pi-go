@@ -103,7 +103,7 @@ func (f *fakeModelFileIO) Realpath(context.Context, string) (string, error) {
 func (f *fakeModelFileIO) ReadDir(context.Context, string) ([]env.DirEntry, error) {
 	return nil, env.ErrUnsupported
 }
-func (f *fakeModelFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+func (f *fakeModelFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode, env.WriteMode) error {
 	return env.ErrUnsupported
 }
 func (f *fakeModelFileIO) MkdirAll(context.Context, string, fs.FileMode) error {

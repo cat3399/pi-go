@@ -212,3 +212,29 @@ func newFileTestService(t *testing.T, root string) *Service {
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
 	return service
 }
+
+func TestUploadCaseAliasesRespectTargetFilesystem(t *testing.T) {
+	root := t.TempDir()
+	service := newFileTestService(t, root)
+	if err := os.WriteFile(filepath.Join(root, "Check"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(root, "check"))
+	insensitive := err == nil
+	files := []UploadFile{{Name: "One.txt", Data: []byte("first")}, {Name: "one.txt", Data: []byte("second")}}
+	result, err := service.SaveUploads(t.Context(), "", root, files, UploadConflictError)
+	if insensitive {
+		if !errors.Is(err, ErrUploadConflict) && !errors.Is(err, ErrInvalidFileName) {
+			t.Fatalf("accepted aliasing names: %v %+v", err, result)
+		}
+		if content, readErr := os.ReadFile(filepath.Join(root, "One.txt")); readErr == nil && string(content) != "first" {
+			t.Fatal("first file overwritten")
+		}
+	} else if err != nil || len(result.Uploaded) != 2 {
+		t.Fatalf("distinct names rejected: %v %+v", err, result)
+	}
+	inspection, err := service.InspectUploadTargets(t.Context(), "", root, []string{"check"})
+	if err != nil || (len(inspection.Conflicts) == 1) != insensitive {
+		t.Fatalf("inspection mismatch: %+v, %v", inspection, err)
+	}
+}

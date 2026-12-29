@@ -663,6 +663,10 @@ func serveTestSFTP(rwc io.ReadWriteCloser) {
 		case sshFXPRename:
 			oldP, _ := dec.str()
 			newP, _ := dec.str()
+			if _, err := os.Lstat(newP); err == nil {
+				sendStatus(reqID, sshFXFailure, "already exists")
+				continue
+			}
 			if err := os.Rename(oldP, newP); err != nil {
 				sendStatus(reqID, mapErrCode(err), err.Error())
 				continue
@@ -870,10 +874,13 @@ func TestSSHDriverPoolRefcountSecurityAndSFTP(t *testing.T) {
 	}
 	fPath := filepath.Join(workDir, "nested", "data.txt")
 	payload := strings.Repeat("hello-sftp-", 4000) // > 32 KiB multi-chunk
-	if err := fio.WriteAtomic(ctx, fPath, strings.NewReader("initial"), 0o644); err != nil {
+	if err := fio.WriteAtomic(ctx, fPath, strings.NewReader("initial"), 0o644, WriteReplace); err != nil {
 		t.Fatalf("SFTP WriteAtomic initial: %v", err)
 	}
-	if err := fio.WriteAtomic(ctx, fPath, strings.NewReader(payload), 0o640); err != nil {
+	if err := fio.WriteAtomic(ctx, fPath, strings.NewReader("must not replace"), 0o600, WriteCreate); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("create over existing target: %v", err)
+	}
+	if err := fio.WriteAtomic(ctx, fPath, strings.NewReader(payload), 0o640, WriteReplace); err != nil {
 		t.Fatalf("SFTP WriteAtomic overwrite: %v", err)
 	}
 	rc, fi, err := fio.OpenRead(ctx, fPath)
@@ -1037,8 +1044,11 @@ func TestSSHDriverSFTPFallbackAndStrictHostKeyRejection(t *testing.T) {
 		t.Fatalf("fallback MkdirAll: %v", err)
 	}
 	targetFile := filepath.Join(targetDir, "hello world.txt")
-	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("fallback-body"), 0o644); err != nil {
+	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("fallback-body"), 0o644, WriteReplace); err != nil {
 		t.Fatalf("fallback WriteAtomic: %v", err)
+	}
+	if err := fio.WriteAtomic(ctx, targetFile, strings.NewReader("must not replace"), 0o600, WriteCreate); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("create over existing target: %v", err)
 	}
 	rc, fi, err := fio.OpenRead(ctx, targetFile)
 	if err != nil {

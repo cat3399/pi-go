@@ -180,7 +180,7 @@ func TestDockerDriverPingExecSecurityCancelAndFileIO(t *testing.T) {
 	}
 	filePath := filepath.Join(subDir, "stream.dat")
 	bigBody := strings.Repeat("docker-stream-chunk-", 5000) // ~100 KiB
-	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader(bigBody), 0o640); err != nil {
+	if err := fio.WriteAtomic(ctx, filePath, strings.NewReader(bigBody), 0o640, WriteReplace); err != nil {
 		t.Fatalf("Docker WriteAtomic: %v", err)
 	}
 	rc, fi, err := fio.OpenRead(ctx, filePath)
@@ -195,7 +195,7 @@ func TestDockerDriverPingExecSecurityCancelAndFileIO(t *testing.T) {
 
 	// Dotfile + space filename in ReadDir
 	dotPath := filepath.Join(subDir, ".hidden file")
-	if err := fio.WriteAtomic(ctx, dotPath, strings.NewReader("h"), 0o644); err != nil {
+	if err := fio.WriteAtomic(ctx, dotPath, strings.NewReader("h"), 0o644, WriteReplace); err != nil {
 		t.Fatalf("WriteAtomic dotfile: %v", err)
 	}
 	entries, err := fio.ReadDir(ctx, subDir)

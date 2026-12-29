@@ -184,8 +184,8 @@ func (c *countingFileIO) OpenRead(ctx context.Context, p string) (io.ReadCloser,
 	c.openReads.Add(1)
 	return c.inner.OpenRead(ctx, p)
 }
-func (c *countingFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode) error {
-	return c.inner.WriteAtomic(ctx, p, r, perm)
+func (c *countingFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode, mode env.WriteMode) error {
+	return c.inner.WriteAtomic(ctx, p, r, perm, mode)
 }
 func (c *countingFileIO) MkdirAll(ctx context.Context, p string, perm fs.FileMode) error {
 	return c.inner.MkdirAll(ctx, p, perm)
@@ -1245,7 +1245,7 @@ func (d *fakeMemDriver) OpenRead(_ context.Context, p string) (io.ReadCloser, en
 		IsRegular: true,
 	}, nil
 }
-func (d *fakeMemDriver) WriteAtomic(_ context.Context, p string, r io.Reader, perm fs.FileMode) error {
+func (d *fakeMemDriver) WriteAtomic(_ context.Context, p string, r io.Reader, perm fs.FileMode, mode env.WriteMode) error {
 	if d.onWrite != nil {
 		d.onWrite(p)
 	}
@@ -1450,11 +1450,11 @@ func (f *closableFileIO) OpenRead(ctx context.Context, p string) (io.ReadCloser,
 	}
 	return f.inner.OpenRead(ctx, p)
 }
-func (f *closableFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode) error {
+func (f *closableFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode, mode env.WriteMode) error {
 	if err := f.check(); err != nil {
 		return err
 	}
-	return f.inner.WriteAtomic(ctx, p, r, perm)
+	return f.inner.WriteAtomic(ctx, p, r, perm, mode)
 }
 func (f *closableFileIO) MkdirAll(ctx context.Context, p string, perm fs.FileMode) error {
 	if err := f.check(); err != nil {
@@ -1909,7 +1909,7 @@ func (f failingStatFileIO) ReadDir(context.Context, string) ([]env.DirEntry, err
 func (f failingStatFileIO) OpenRead(context.Context, string) (io.ReadCloser, env.FileInfo, error) {
 	return nil, env.FileInfo{}, f.statErr
 }
-func (f failingStatFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+func (f failingStatFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode, env.WriteMode) error {
 	return f.statErr
 }
 func (f failingStatFileIO) MkdirAll(context.Context, string, fs.FileMode) error { return f.statErr }

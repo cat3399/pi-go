@@ -225,7 +225,7 @@ func (f *fakeRemoteFileIO) OpenRead(_ context.Context, p string) (io.ReadCloser,
 	return nil, env.FileInfo{}, env.ErrNotFound
 }
 
-func (f *fakeRemoteFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode) error {
+func (f *fakeRemoteFileIO) WriteAtomic(context.Context, string, io.Reader, fs.FileMode, env.WriteMode) error {
 	return env.ErrUnsupported
 }
 func (f *fakeRemoteFileIO) MkdirAll(context.Context, string, fs.FileMode) error {

@@ -1835,18 +1835,18 @@ func (r *releaseOnCloseReader) Close() error {
 	return err
 }
 
-func (f *sshFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode) error {
+func (f *sshFileIO) WriteAtomic(ctx context.Context, p string, r io.Reader, perm fs.FileMode, mode WriteMode) error {
 	// Note: io.Reader cannot be replayed on retry, so attempt once cleanly.
 	sc, release, err := f.driver.acquireSFTP(ctx)
 	if err != nil {
 		return err
 	}
 	if sc == nil {
-		return f.fallback.WriteAtomic(ctx, p, r, perm)
+		return f.fallback.WriteAtomic(ctx, p, r, perm, mode)
 	}
 	defer release()
-	err = sc.WriteAtomic(ctx, p, r, perm)
-	if err != nil && !isSFTPProtocolError(err) {
+	err = sc.WriteAtomic(ctx, p, r, perm, mode)
+	if err != nil && !errors.Is(err, fs.ErrExist) && !isSFTPProtocolError(err) {
 		f.driver.resetSFTP(sc)
 	}
 	return err

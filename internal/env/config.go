@@ -273,7 +273,7 @@ func encodeRawEnvironments(records []rawConfigRecord) ([]byte, error) {
 // the latest on-disk environments.json, applies ONLY cfg's upsert by ID (leaving
 // other IDs untouched), and atomically writes the merged file with 0600 mode.
 func UpsertConfigOnDisk(agentDir string, cfg Config) error {
-	return writeConfigOnDisk(agentDir, &cfg, upsertConfig, "")
+	return writeConfigOnDisk(agentDir, &cfg, upsertConfig, "", nil)
 }
 
 var ErrWorkerIDTaken = errors.New("worker id already registered")
@@ -289,13 +289,17 @@ const (
 
 // A token change only updates the credential on the latest disk record.
 // Return that record to the caller so the live driver uses the same settings.
-func writeConfigOnDisk(agentDir string, cfg *Config, mode configWrite, previousHash string) error {
+func writeConfigOnDisk(agentDir string, cfg *Config, mode configWrite, previousHash string, prepare func(Config) error) error {
 	agentDir = strings.TrimSpace(agentDir)
+	c := cfg.Clone()
+	c.ID = strings.TrimSpace(c.ID)
+	if mode == upsertConfig && c.Worker != nil {
+		// Credentials may only be issued or revoked through pairing operations.
+		c.Worker.TokenHash = ""
+	}
 	if agentDir == "" {
 		return nil
 	}
-	c := cfg.Clone()
-	c.ID = strings.TrimSpace(c.ID)
 	unlock, err := acquireEnvironmentsLock(agentDir, true)
 	if err != nil {
 		return err
@@ -314,6 +318,11 @@ func writeConfigOnDisk(agentDir string, cfg *Config, mode configWrite, previousH
 		}
 		found = true
 		switch mode {
+		case upsertConfig:
+			var current Config
+			if json.Unmarshal(rec.raw, &current) == nil && current.Driver == c.Driver {
+				preserveSecrets(&c, current)
+			}
 		case createWorker, registerWorker:
 			return ErrWorkerIDTaken
 		case updateWorkerToken:
@@ -338,6 +347,11 @@ func writeConfigOnDisk(agentDir string, cfg *Config, mode configWrite, previousH
 	clearDerivedSecretFlags(&c)
 	if err := c.Validate(); err != nil {
 		return err
+	}
+	if prepare != nil {
+		if err := prepare(c); err != nil {
+			return err
+		}
 	}
 	encoded, err := json.Marshal(c)
 	if err != nil {

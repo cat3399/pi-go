@@ -143,6 +143,8 @@ func classifyWorkerError(err error) workerErrorPayload {
 	}
 	kind := ""
 	switch {
+	case errors.Is(err, fs.ErrExist):
+		kind = "exist"
 	case errors.Is(err, os.ErrNotExist):
 		kind = "not_exist"
 	case errors.Is(err, ErrNotFound):
@@ -168,6 +170,8 @@ func reconstructWorkerError(p workerErrorPayload) error {
 		return nil
 	}
 	switch p.Kind {
+	case "exist":
+		return fmt.Errorf("%w: %s", fs.ErrExist, p.Message)
 	case "not_exist":
 		return fmt.Errorf("%w: %s", os.ErrNotExist, p.Message)
 	case "not_found":
@@ -1446,7 +1450,7 @@ func (r *workerReadCloser) Close() error {
 	return err
 }
 
-func (f *workerFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode) error {
+func (f *workerFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader, perm fs.FileMode, mode WriteMode) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1466,8 +1470,12 @@ func (f *workerFileIO) WriteAtomic(ctx context.Context, path string, r io.Reader
 	}
 	defer wc.unregisterStream(streamID)
 
+	method := "write_atomic"
+	if mode == WriteCreate {
+		method = "create_atomic"
+	}
 	if err := wc.writeJSON(ctx, streamID, frameReq, workerRPCRequest{
-		Method: "write_atomic",
+		Method: method,
 		Path:   path,
 		Perm:   perm,
 	}); err != nil {
@@ -2038,7 +2046,7 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 				cancel: scancel,
 				stop:   make(chan struct{}),
 			}
-			if req.Method == "pty" || req.Method == "write_atomic" {
+			if req.Method == "pty" || req.Method == "write_atomic" || req.Method == "create_atomic" {
 				st.dataCh = make(chan []byte, 64)
 			}
 			if req.Method == "pty" {
@@ -2243,7 +2251,7 @@ func handleWorkerRPC(
 			}
 		}
 
-	case "write_atomic":
+	case "write_atomic", "create_atomic":
 		pr, pw := io.Pipe()
 		writeDone := make(chan struct{})
 		go func() {
@@ -2270,7 +2278,11 @@ func handleWorkerRPC(
 				}
 			}
 		}()
-		err := local.FileIO().WriteAtomic(ctx, req.Path, pr, req.Perm)
+		mode := WriteReplace
+		if req.Method == "create_atomic" {
+			mode = WriteCreate
+		}
+		err := local.FileIO().WriteAtomic(ctx, req.Path, pr, req.Perm, mode)
 		close(writeDone)
 		_ = pr.Close()
 		if se := stream.stalledError(); se != nil {

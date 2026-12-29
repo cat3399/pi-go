@@ -373,7 +373,7 @@ func (s *FilesystemSuite) Write(ctx context.Context, input WriteInput) (ToolResu
 			}
 		}
 
-		if err := fio.WriteAtomic(ctx, writeTarget, strings.NewReader(input.Content), perm); err != nil {
+		if err := fio.WriteAtomic(ctx, writeTarget, strings.NewReader(input.Content), perm, env.WriteReplace); err != nil {
 			if failure := contextFailure(ctx); failure != nil {
 				return failure
 			}
