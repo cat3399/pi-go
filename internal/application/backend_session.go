@@ -458,7 +458,7 @@ func (s *Service) newExternalSession(ctx context.Context, o NewSessionOptions, e
 	err = x.saveLocked()
 	x.mu.Unlock()
 	if err == nil {
-		err = s.activateProjectInEnv(normEnv, pathStyle, cwd)
+		err = s.activateProjectInEnv(ctx, normEnv, pathStyle, cwd)
 	}
 	if err == nil {
 		err = s.register(m)

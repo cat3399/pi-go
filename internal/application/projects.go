@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/filelock"
 )
 
 const (
@@ -54,9 +55,7 @@ func (s *Service) projectsForSessions(sessions []SessionInfo) ([]ProjectInfo, er
 		return nil, errors.New("application service is unavailable")
 	}
 
-	s.projectMu.Lock()
-	catalog, err := s.readProjectCatalogLocked()
-	s.projectMu.Unlock()
+	catalog, err := s.readProjectCatalog()
 	if err != nil {
 		return nil, err
 	}
@@ -143,9 +142,7 @@ func (s *Service) AddProject(ctx context.Context, envID, requested string) (Proj
 		storedEnv = ""
 	}
 
-	s.projectMu.Lock()
-	catalog, err := s.readProjectCatalogLocked()
-	if err == nil {
+	err = s.editProjectCatalog(ctx, func(catalog *projectCatalogFile) bool {
 		key := s.projectKeyInEnv(normEnv, style, path)
 		updated := false
 		for index := range catalog.Projects {
@@ -159,9 +156,8 @@ func (s *Service) AddProject(ctx context.Context, envID, requested string) (Proj
 			catalog.Projects = append(catalog.Projects, storedProject{EnvironmentID: storedEnv, Path: path, AddedAt: now})
 		}
 		catalog.Hidden = s.removeHiddenProject(catalog.Hidden, key)
-		err = s.writeProjectCatalogLocked(catalog)
-	}
-	s.projectMu.Unlock()
+		return true
+	})
 	if err != nil {
 		return ProjectInfo{}, err
 	}
@@ -187,9 +183,7 @@ func (s *Service) RemoveProject(ctx context.Context, envID, requested string) er
 	}
 	key := s.projectKeyInEnv(normEnv, "", path)
 
-	s.projectMu.Lock()
-	catalog, err := s.readProjectCatalogLocked()
-	if err == nil {
+	err = s.editProjectCatalog(ctx, func(catalog *projectCatalogFile) bool {
 		projects := catalog.Projects[:0]
 		for _, project := range catalog.Projects {
 			if s.projectKeyInEnv(project.EnvironmentID, "", project.Path) != key {
@@ -200,9 +194,8 @@ func (s *Service) RemoveProject(ctx context.Context, envID, requested string) er
 		if !s.containsHiddenProject(catalog.Hidden, key) {
 			catalog.Hidden = append(catalog.Hidden, encodeHiddenProject(normEnv, path))
 		}
-		err = s.writeProjectCatalogLocked(catalog)
-	}
-	s.projectMu.Unlock()
+		return true
+	})
 	if err != nil {
 		return err
 	}
@@ -211,33 +204,37 @@ func (s *Service) RemoveProject(ctx context.Context, envID, requested string) er
 	return nil
 }
 
-// activateProject restores a previously hidden project when the user
-// explicitly creates a new durable session in it. The following session
-// catalog event is enough to refresh every surface.
-func (s *Service) activateProject(path string) error {
-	return s.activateProjectInEnv(env.LocalID, env.LocalPathStyle(), path)
-}
-
-func (s *Service) activateProjectInEnv(envID string, style env.PathStyle, path string) error {
+// Creating a durable session makes a previously hidden project visible.
+func (s *Service) activateProjectInEnv(ctx context.Context, envID string, style env.PathStyle, path string) error {
 	key := s.projectKeyInEnv(envID, style, path)
 	if key == "" {
 		return nil
 	}
-	s.projectMu.Lock()
-	defer s.projectMu.Unlock()
-	catalog, err := s.readProjectCatalogLocked()
+	return s.editProjectCatalog(ctx, func(catalog *projectCatalogFile) bool {
+		before := len(catalog.Hidden)
+		catalog.Hidden = s.removeHiddenProject(catalog.Hidden, key)
+		return len(catalog.Hidden) != before
+	})
+}
+
+func (s *Service) editProjectCatalog(ctx context.Context, edit func(*projectCatalogFile) bool) error {
+	ctx = normalizeContext(ctx)
+	unlock, err := filelock.Acquire(ctx, filepath.Join(s.paths.AgentDir, "projects.json.lock"))
 	if err != nil {
 		return err
 	}
-	next := s.removeHiddenProject(catalog.Hidden, key)
-	if len(next) == len(catalog.Hidden) {
-		return nil
+	defer unlock()
+	catalog, err := s.readProjectCatalog()
+	if err != nil || !edit(&catalog) {
+		return err
 	}
-	catalog.Hidden = next
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return s.writeProjectCatalogLocked(catalog)
 }
 
-func (s *Service) readProjectCatalogLocked() (projectCatalogFile, error) {
+func (s *Service) readProjectCatalog() (projectCatalogFile, error) {
 	path := filepath.Join(s.paths.AgentDir, "projects.json")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

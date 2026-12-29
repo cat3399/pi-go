@@ -2,7 +2,9 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -181,4 +183,50 @@ func projectTestService(t *testing.T, cwd, agentDir string) *Service {
 		}
 	})
 	return service
+}
+
+func TestConcurrentCatalogEditsAcrossServices(t *testing.T) {
+	cwd, dir := t.TempDir(), t.TempDir()
+	services := []*Service{projectTestService(t, cwd, dir), projectTestService(t, cwd, dir)}
+	const count = 8
+	form := json.RawMessage(`{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[{"id":"local-test"}]}`)
+	for i := 0; i < count; i += 2 {
+		start, done := make(chan struct{}), make(chan error, 2)
+		for j, s := range services {
+			name := fmt.Sprintf("catalog-%d", i+j)
+			project := filepath.Join(cwd, name)
+			if err := os.Mkdir(project, 0700); err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				<-start
+				_, err := s.AddProject(t.Context(), "", project)
+				if err == nil {
+					err = s.WriteModelProvider(t.Context(), name, form)
+				}
+				done <- err
+			}()
+		}
+		close(start)
+		for range services {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	projects, err := services[0].ListProjects()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := services[1].ReadModelsConfig(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var providers map[string]json.RawMessage
+	if err := json.Unmarshal(doc["providers"], &providers); err != nil {
+		t.Fatal(err)
+	}
+	if len(projects) != count || len(providers) != count {
+		t.Fatalf("after %d successful edits each: projects=%d providers=%d", count, len(projects), len(providers))
+	}
 }

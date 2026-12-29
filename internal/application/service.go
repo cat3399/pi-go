@@ -173,7 +173,6 @@ type Service struct {
 	modelCatalogMu      sync.Mutex
 	modelCatalogEntries []ModelCatalogEntry
 	modelCatalogExpires time.Time
-	projectMu           sync.Mutex
 	allowedRootMu       sync.RWMutex
 	allowedRoots        map[env.ProjectKey]struct{}
 	fileIndexMu         sync.Mutex
@@ -408,7 +407,7 @@ func (s *Service) NewSession(ctx context.Context, options NewSessionOptions) (St
 			return State{}, fmt.Errorf("set initial thinking level: %w", err)
 		}
 	}
-	if err := s.activateProjectInEnv(envID, pathStyle, cwd); err != nil {
+	if err := s.activateProjectInEnv(ctx, envID, pathStyle, cwd); err != nil {
 		return State{}, fmt.Errorf("activate project: %w", err)
 	}
 	state, err := managed.session.State()
@@ -524,7 +523,7 @@ func (s *Service) ForkSessionTo(ctx context.Context, sourceID, leafID, targetEnv
 			_ = managed.dispose(context.Background())
 		}
 	}()
-	if err := s.activateProjectInEnv(normTargetEnv, targetPathStyle, resolvedTargetCwd); err != nil {
+	if err := s.activateProjectInEnv(ctx, normTargetEnv, targetPathStyle, resolvedTargetCwd); err != nil {
 		return State{}, fmt.Errorf("activate project: %w", err)
 	}
 	state, err := managed.session.State()

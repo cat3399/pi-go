@@ -23,9 +23,7 @@ func (s *Service) resourceRootsInEnv(envID string, style env.PathStyle) ([]strin
 	if normID == env.LocalID {
 		roots = []string{s.paths.WorkingDir}
 	}
-	s.projectMu.Lock()
-	projects, err := s.readProjectCatalogLocked()
-	s.projectMu.Unlock()
+	projects, err := s.readProjectCatalog()
 	if err != nil {
 		return nil, err
 	}
