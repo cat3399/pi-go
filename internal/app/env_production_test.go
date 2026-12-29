@@ -44,11 +44,11 @@ func startConnectedTestWorker(t *testing.T, agentDir, localDir, workerID, worker
 			}
 		}
 	})
-	token, err := mgr.CreatePairingToken(workerID)
+	token, _, err := mgr.CreateWorker(env.Config{ID: workerID})
 	if err != nil {
 		unsub()
 		_ = mgr.Close()
-		t.Fatalf("CreatePairingToken: %v", err)
+		t.Fatalf("CreateWorker: %v", err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
@@ -784,7 +784,7 @@ func TestProductionPreflightMidTurnAndNavigateTreeOfflineFailClosed(t *testing.T
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("remote-box")
+	token, _, err := mgr.CreateWorker(env.Config{ID: "remote-box"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1413,7 +1413,16 @@ exit 1
 	}
 }
 
-func startStoppableTestWorker(t *testing.T, mgr *env.Manager, workerID, workerDir string) (stop func()) {
+func startStoppableTestWorker(t *testing.T, mgr *env.Manager, workerID, workerDir string) func() {
+	t.Helper()
+	token, _, err := mgr.CreateWorker(env.Config{ID: workerID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return connectTestWorker(t, mgr, workerID, workerDir, token)
+}
+
+func connectTestWorker(t *testing.T, mgr *env.Manager, workerID, workerDir, token string) (stop func()) {
 	t.Helper()
 	statusCh := make(chan env.Status, 16)
 	unsub := mgr.Subscribe(func(ev env.Event) {
@@ -1424,11 +1433,6 @@ func startStoppableTestWorker(t *testing.T, mgr *env.Manager, workerID, workerDi
 			}
 		}
 	})
-	token, err := mgr.CreatePairingToken(workerID)
-	if err != nil {
-		unsub()
-		t.Fatalf("CreatePairingToken(%s): %v", workerID, err)
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", mgr.AcceptWorkerWebSocket)
 	wsSrv := httptest.NewServer(mux)
@@ -2326,7 +2330,13 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		}
 		defer mgr.Close()
 
-		stopFirst := startStoppableTestWorker(t, mgr, "remote-rec", realWorkerDir)
+		// A reconnect uses the same pairing. Rotating its token would invalidate
+		// the session independently of the disconnect under test.
+		token, _, err := mgr.CreateWorker(env.Config{ID: "remote-rec"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopFirst := connectTestWorker(t, mgr, "remote-rec", realWorkerDir, token)
 
 		var (
 			mu             sync.Mutex
@@ -2438,7 +2448,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 		}
 
 		// Phase 3: reconnect alone must leave workspace operations suspended.
-		stopSecond := startStoppableTestWorker(t, mgr, "remote-rec", realWorkerDir)
+		stopSecond := connectTestWorker(t, mgr, "remote-rec", realWorkerDir, token)
 		if _, err := rt2.Session().ExecuteBash(ctx, "pwd", nil, agent.ExecuteBashOptions{}); !errors.Is(err, env.ErrOffline) {
 			t.Fatalf("automatic recovery: %v", err)
 		}
@@ -2491,7 +2501,7 @@ func TestProductionWorkerDisconnectMidSessionAndReconnectRecovery(t *testing.T) 
 			t.Fatalf("rt3 ExecuteBash while offline = %v, want ErrOffline", err)
 		}
 
-		stopThird := startStoppableTestWorker(t, mgr, "remote-rec", realWorkerDir)
+		stopThird := connectTestWorker(t, mgr, "remote-rec", realWorkerDir, token)
 		defer stopThird()
 
 		if err := rt3.Session().Reload(ctx, agent.ReloadOptions{}); err != nil {

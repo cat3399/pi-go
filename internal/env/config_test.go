@@ -173,9 +173,9 @@ func TestManagerLifecycleAndSecretPreservation(t *testing.T) {
 	}
 
 	// Create pairing token for worker, verify Acquire returns ErrOffline when disconnected.
-	token, err := mgr.CreatePairingToken("my-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "my-worker"})
 	if err != nil || token == "" {
-		t.Fatalf("CreatePairingToken = (%q, %v)", token, err)
+		t.Fatalf("CreateWorker = (%q, %v)", token, err)
 	}
 	if _, err := mgr.Acquire(context.Background(), "my-worker"); !errors.Is(err, ErrOffline) {
 		t.Fatalf("Acquire offline worker = %v, want ErrOffline", err)
@@ -763,7 +763,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 	})
 
-	// 3. Atomic SaveAndCreatePairingToken + concurrent race safety.
+	// 3. Atomic RotateWorkerToken + concurrent race safety.
 	t.Run("atomic_save_and_create_pairing_token", func(t *testing.T) {
 		agentDir := t.TempDir()
 		mgr, err := NewManager(ManagerOptions{AgentDir: agentDir, IdleTimeout: -1})
@@ -772,7 +772,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 		defer mgr.Close()
 
-		tok1, info1, err := mgr.SaveAndCreatePairingToken(Config{
+		tok1, info1, err := mgr.CreateWorker(Config{
 			ID:          "atomic-worker",
 			Name:        "Atomic Worker",
 			Description: "initial desc",
@@ -780,7 +780,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 			Worker:      &WorkerConfig{AllowedRoots: []string{"/data/a"}},
 		})
 		if err != nil || tok1 == "" {
-			t.Fatalf("SaveAndCreatePairingToken create = (%q, %+v, %v)", tok1, info1, err)
+			t.Fatalf("CreateWorker = (%q, %+v, %v)", tok1, info1, err)
 		}
 		if !info1.Config.HasToken() || info1.Config.Worker.TokenHash != "" || info1.Name != "Atomic Worker" {
 			t.Fatalf("unexpected info1: %+v", info1)
@@ -790,12 +790,12 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 
 		// Rotate token while updating Description only -> Name, Env, AllowedRoots MUST be preserved!
-		tok2, info2, err := mgr.SaveAndCreatePairingToken(Config{
+		tok2, info2, err := mgr.RotateWorkerToken(Config{
 			ID:          "atomic-worker",
 			Description: "updated desc",
 		})
 		if err != nil || tok2 == "" || tok2 == tok1 {
-			t.Fatalf("SaveAndCreatePairingToken rotate = (%q, %+v, %v)", tok2, info2, err)
+			t.Fatalf("RotateWorkerToken = (%q, %+v, %v)", tok2, info2, err)
 		}
 		if info2.Name != "Atomic Worker" || info2.Description != "updated desc" || info2.Config.Env["W_VAR"] != "v1" || len(info2.Config.Worker.AllowedRoots) != 1 || info2.Config.Worker.AllowedRoots[0] != "/data/a" {
 			t.Fatalf("rotate lost preserved worker fields: %+v", info2)
@@ -808,17 +808,17 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 
 		// Reject local ID and non-worker driver.
-		if _, _, err := mgr.SaveAndCreatePairingToken(Config{ID: LocalID}); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("SaveAndCreatePairingToken(local) = %v, want ErrInvalidConfig", err)
+		if _, _, err := mgr.RotateWorkerToken(Config{ID: LocalID}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("RotateWorkerToken(local) = %v, want ErrInvalidConfig", err)
 		}
 		if _, err := mgr.SaveConfig(Config{ID: "not-worker", Driver: DriverDocker, Docker: &DockerConfig{Container: "c1"}}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := mgr.SaveAndCreatePairingToken(Config{ID: "not-worker"}); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("SaveAndCreatePairingToken(docker) = %v, want ErrInvalidConfig", err)
+		if _, _, err := mgr.RotateWorkerToken(Config{ID: "not-worker"}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("RotateWorkerToken(docker) = %v, want ErrInvalidConfig", err)
 		}
 
-		// Concurrent CreatePairingToken + SaveConfig under -race.
+		// Concurrent RotateWorkerToken + SaveConfig under -race.
 		var wg sync.WaitGroup
 		errCh := make(chan error, 16)
 		for i := 0; i < 4; i++ {
@@ -826,7 +826,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < 5; j++ {
-					if _, err := mgr.CreatePairingToken("atomic-worker"); err != nil {
+					if _, _, err := mgr.RotateWorkerToken(Config{ID: "atomic-worker"}); err != nil {
 						errCh <- err
 						return
 					}
@@ -851,7 +851,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
-			t.Fatalf("concurrent CreatePairingToken/SaveConfig error: %v", err)
+			t.Fatalf("concurrent RotateWorkerToken/SaveConfig error: %v", err)
 		}
 	})
 
@@ -863,7 +863,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 		defer mgr.Close()
 
-		token, err := mgr.CreatePairingToken("bearer-only-worker")
+		token, _, err := mgr.CreateWorker(Config{ID: "bearer-only-worker"})
 		if err != nil {
 			t.Fatal(err)
 		}

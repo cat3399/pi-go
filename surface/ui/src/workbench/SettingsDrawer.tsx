@@ -6,7 +6,7 @@ import { InlineConfirmation } from "../primitives/InlineConfirmation";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
 import type { RemoteConnection } from "../remote-connections";
 import type { HostSharing } from "../host-sharing";
-import { ShareManager, ShareOptions, ShareRow, useSharing } from "./DeviceSharing";
+import { ShareManager, ShareOptions, ShareRow, useShareAction, useSharing } from "./DeviceSharing";
 import type { HostUpdater } from "../host-update";
 import { HostUpdatePanel } from "./HostUpdatePanel";
 import { useBackNavigation } from "../primitives/useBackNavigation";
@@ -50,7 +50,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [page, setPage] = useState<"connection" | "environments" | "agents" | "models" | "translation" | "input" | "about">("connection");
   const shares = useSharing(props.open && page === "connection" ? props.hostSharing : undefined);
   const [unpairOnRemove, setUnpairOnRemove] = useState(false);
-  const [removing, setRemoving] = useState(false);
+  const removal = useShareAction();
   const nodes = props.hostSharing && props.kind === "remote" && props.endpoint &&
     !props.nodes.some(node => node.endpoint === props.endpoint)
     ? [...props.nodes, { endpoint: props.endpoint, name: props.endpoint }] : props.nodes;
@@ -73,23 +73,16 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     removeButtonRef.current?.focus();
   };
 
-  const remove = async (target: string) => {
-    setRemoving(true);
-    try {
-      if (unpairOnRemove && shares.find(target)) await props.hostSharing?.unpair(target, false);
-      props.onRemoveRemote(target);
-      setRemovingEndpoint("");
-      if (editingEndpoint === target) {
-        setEditingEndpoint(undefined);
-        setName("");
-        setEndpoint("");
-      }
-    } catch (e) {
-      shares.setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setRemoving(false);
+  const remove = (target: string) => removal.run(async () => {
+    if (unpairOnRemove && shares.find(target)) await props.hostSharing?.unpair(target, false);
+    props.onRemoveRemote(target);
+    setRemovingEndpoint("");
+    if (editingEndpoint === target) {
+      setEditingEndpoint(undefined);
+      setName("");
+      setEndpoint("");
     }
-  };
+  });
   const remoteOnly = props.hostKind !== "desktop";
   const remoteLabel = props.hostKind === "mobile"
     ? "Agent Core 地址"
@@ -263,6 +256,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       aria-expanded={removingEndpoint === node.endpoint}
                       title="移除保存的节点"
                       onClick={(event) => {
+                        removal.setError("");
                         setUnpairOnRemove(false);
                         removeButtonRef.current = event.currentTarget;
                         setRemovingEndpoint(node.endpoint);
@@ -271,16 +265,17 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     {removingEndpoint === node.endpoint ? (
                       <div className="pi-connection-remove-confirm">
                         {shares.find(node.endpoint) && <label>
-                          <input type="checkbox" checked={unpairOnRemove} disabled={removing}
+                          <input type="checkbox" checked={unpairOnRemove} disabled={removal.busy}
                             onChange={e => setUnpairOnRemove(e.target.checked)} />
                           同时停止共享并解除配对
                         </label>}
                         <InlineConfirmation
-                          working={removing}
+                          working={removal.busy}
                           message={`移除“${node.name}”的连接记录？${shares.find(node.endpoint) && !unpairOnRemove ? "将保留本机共享设置。" : ""}`}
                           onConfirm={() => void remove(node.endpoint)}
                           onCancel={cancelRemove}
                         />
+                        {removal.error && <p className="pi-settings-error" role="alert">{removal.error}</p>}
                       </div>
                     ) : <ShareRow shares={shares} endpoint={node.endpoint} name={node.name} />}
                   </div>

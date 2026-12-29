@@ -61,16 +61,26 @@ func (s *Service) GetEnvironment(id string) (env.Info, bool) {
 	return s.envs.GetInfo(id)
 }
 
+// Serialize configuration changes through event delivery. A request cancelled
+// while waiting must not issue a fresh credential or modify another device.
+func (s *Service) lockEnvironmentConfig(ctx context.Context) error {
+	if s == nil || s.envs == nil {
+		return errors.New("application service is unavailable")
+	}
+	s.envConfigMu.Lock()
+	if err := normalizeContext(ctx).Err(); err != nil {
+		s.envConfigMu.Unlock()
+		return err
+	}
+	return nil
+}
+
 // SaveEnvironment creates or updates an environment configuration in
 // environments.json and publishes an EnvironmentChangedEvent.
 func (s *Service) SaveEnvironment(ctx context.Context, cfg env.Config) (env.Info, error) {
-	if s == nil || s.envs == nil {
-		return env.Info{}, errors.New("application service is unavailable")
-	}
-	if err := normalizeContext(ctx).Err(); err != nil {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
 		return env.Info{}, err
 	}
-	s.envConfigMu.Lock()
 	defer s.envConfigMu.Unlock()
 	return s.envs.SaveConfig(cfg)
 }
@@ -78,13 +88,9 @@ func (s *Service) SaveEnvironment(ctx context.Context, cfg env.Config) (env.Info
 // DeleteEnvironment removes a non-local environment configuration and closes
 // its driver.
 func (s *Service) DeleteEnvironment(ctx context.Context, id string) error {
-	if s == nil || s.envs == nil {
-		return errors.New("application service is unavailable")
-	}
-	if err := normalizeContext(ctx).Err(); err != nil {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
 		return err
 	}
-	s.envConfigMu.Lock()
 	defer s.envConfigMu.Unlock()
 	return s.envs.DeleteConfig(id)
 }
@@ -106,36 +112,45 @@ func (s *Service) TestEnvironmentConfig(ctx context.Context, cfg env.Config) (en
 	return s.envs.TestConfig(normalizeContext(ctx), cfg)
 }
 
-// CreateWorkerPairingToken creates or updates a worker environment config with
-// a freshly generated pairing token, stores only its SHA-256 hash, and returns
-// the plaintext token once alongside the redacted Info snapshot.
+// Manual create, automatic ID allocation and explicit rotation have distinct
+// collision policies. Serialize with environment edits and their event delivery.
 func (s *Service) CreateWorkerPairingToken(ctx context.Context, cfg env.Config) (string, env.Info, error) {
-	if s == nil || s.envs == nil {
-		return "", env.Info{}, errors.New("application service is unavailable")
-	}
-	if err := normalizeContext(ctx).Err(); err != nil {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
 		return "", env.Info{}, err
 	}
-	s.envConfigMu.Lock()
 	defer s.envConfigMu.Unlock()
-	return s.envs.SaveAndCreatePairingToken(cfg)
+	return s.envs.CreateWorker(cfg)
+}
+
+func (s *Service) RotateWorkerToken(ctx context.Context, id string) (string, env.Info, error) {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
+		return "", env.Info{}, err
+	}
+	defer s.envConfigMu.Unlock()
+	return s.envs.RotateWorkerToken(env.Config{ID: id})
+}
+
+func (s *Service) CancelWorkerRegistration(ctx context.Context, id, token string) error {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
+		return err
+	}
+	defer s.envConfigMu.Unlock()
+	return s.envs.CancelWorkerRegistration(id, token)
 }
 
 func (s *Service) RegisterWorker(ctx context.Context, preferredID string) (string, env.Info, error) {
-	s.envConfigMu.Lock()
-	defer s.envConfigMu.Unlock()
-	if err := normalizeContext(ctx).Err(); err != nil {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
 		return "", env.Info{}, err
 	}
+	defer s.envConfigMu.Unlock()
 	return s.envs.RegisterWorker(preferredID)
 }
 
 func (s *Service) RevokeWorker(ctx context.Context, token string) error {
-	s.envConfigMu.Lock()
-	defer s.envConfigMu.Unlock()
-	if err := normalizeContext(ctx).Err(); err != nil {
+	if err := s.lockEnvironmentConfig(ctx); err != nil {
 		return err
 	}
+	defer s.envConfigMu.Unlock()
 	return s.envs.RevokeWorker(token)
 }
 

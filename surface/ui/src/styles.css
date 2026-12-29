@@ -5197,10 +5197,10 @@ input:-webkit-autofill:focus {
 .pi-model-provider-title > span, .pi-provider-model > span { display: grid; min-width: 0; gap: 5px; }
 .pi-model-provider-title strong, .pi-provider-model strong { font-weight: var(--pi-font-medium); font-size: 13px; }
 .pi-model-provider-title small, .pi-provider-model small { color: var(--pi-text-tertiary); font-size: 11px; overflow-wrap: anywhere; }
-.pi-model-switch { position: relative; flex: 0 0 auto; width: 30px; height: 18px; padding: 2px; border: 0; border-radius: 10px; background: var(--pi-border-heavy); cursor: pointer; }
-.pi-model-switch span { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--pi-bg); box-shadow: 0 1px 3px #0002; transition: transform 120ms ease; }
-.pi-model-switch[aria-checked="true"] { background: var(--pi-text); }
-.pi-model-switch[aria-checked="true"] span { transform: translateX(12px); }
+.pi-switch { position: relative; flex: 0 0 auto; width: 30px; height: 18px; padding: 2px; border: 0; border-radius: 10px; background: var(--pi-border-heavy); cursor: pointer; }
+.pi-switch span { display: block; width: 14px; height: 14px; border-radius: 50%; background: var(--pi-bg); box-shadow: 0 1px 3px #0002; transition: transform 120ms ease; }
+.pi-switch[aria-checked="true"] { background: var(--pi-text); }
+.pi-switch[aria-checked="true"] span { transform: translateX(12px); }
 .pi-provider-details { display: grid; gap: 15px; padding: 0 18px 18px; }
 .pi-model-key-form input { flex: 1; }
 .pi-provider-models { max-height: 300px; overflow: auto; overscroll-behavior: contain; }
@@ -5362,7 +5362,7 @@ input:-webkit-autofill:focus {
 .pi-share-link { gap: 2px; padding: 1px 0; color: var(--pi-text-secondary); }
 .pi-share-link:hover { color: var(--pi-text); }
 .pi-share-status { gap: 5px; color: var(--pi-text-secondary); font-size: 12px; }
-.pi-share-line .pi-model-switch { margin-left: 5px; }
+.pi-share-line .pi-switch { margin-left: 5px; }
 .pi-share-row .pi-remote-controls { grid-template-columns: minmax(0, 1fr) auto auto; margin-top: 5px; }
 .pi-share-row .pi-remote-controls button:last-child { background: var(--pi-hover); color: var(--pi-text); }
 .pi-share-row p,

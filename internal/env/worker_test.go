@@ -59,9 +59,9 @@ func TestWorkerEndToEndWebSocket(t *testing.T) {
 	defer unsub()
 
 	// Create pairing token.
-	token, err := mgr.CreatePairingToken("gpu-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "gpu-worker"})
 	if err != nil {
-		t.Fatalf("CreatePairingToken: %v", err)
+		t.Fatalf("CreateWorker: %v", err)
 	}
 
 	// Start Hub HTTP/WebSocket server.
@@ -428,7 +428,7 @@ func TestWorkerClientAutoReconnect(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("reconn-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "reconn-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +536,7 @@ func TestWorkerMuxCancelWithManyInFlightFramesNoDeadlock(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("mux-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "mux-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +683,7 @@ func TestWorkerHubConfiguredAllowedRootsEnforcedWithoutCLIRoot(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("hub-rooted-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "hub-rooted-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +827,7 @@ func TestWorkerClientReadLoopNoDeadlockUnderStalledStream(t *testing.T) {
 		}
 		defer mgr.Close()
 
-		token, err := mgr.CreatePairingToken("stall-worker")
+		token, _, err := mgr.CreateWorker(Config{ID: "stall-worker"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -972,7 +972,7 @@ func TestWorkerLargeReadDirExceedingFrameLimit(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("bigdir-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "bigdir-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1076,7 +1076,7 @@ func TestWorkerLiveAllowedRootsPushOnSaveConfig(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("live-roots-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "live-roots-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1218,7 +1218,7 @@ func TestWorkerDriverUnsetEnvEndToEnd(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("unset-worker")
+	token, _, err := mgr.CreateWorker(Config{ID: "unset-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1639,13 +1639,26 @@ func TestWorkerRegistrationAvoidsStaleAndConcurrentIdentityCollisions(t *testing
 	if err != nil || first.ID != "lab" {
 		t.Fatalf("worker %s: %v", first.ID, err)
 	}
-	_, second, err := b.RegisterWorker("lab")
+	secondToken, second, err := b.RegisterWorker("lab")
 	if err != nil || second.ID != "lab-2" {
 		t.Fatalf("worker %s: %v", second.ID, err)
 	}
-	newToken, err := b.CreatePairingToken("lab")
+	// A different process edited the automatically assigned record. A late
+	// cleanup must not remove it, even though its credential still matches.
+	edited := second.Config
+	edited.Description = "configured by another administrator"
+	if _, err := manager().SaveConfig(edited); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CancelWorkerRegistration(second.ID, secondToken); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("rollback after external edit: %v", err)
+	}
+	newToken, _, err := manager().RotateWorkerToken(Config{ID: "lab"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := a.CancelWorkerRegistration(first.ID, old); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("stale registration rollback: %v", err)
 	}
 	if err := a.RevokeWorker(old); !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("stale revocation: %v", err)
@@ -1672,5 +1685,42 @@ func TestWorkerRegistrationAvoidsStaleAndConcurrentIdentityCollisions(t *testing
 	check := manager()
 	if id, _ := check.matchWorkerToken(newToken); id != first.ID {
 		t.Fatal("new pairing was overwritten")
+	}
+}
+
+func TestManualPairingDoesNotReplaceExistingDevice(t *testing.T) {
+	dir := t.TempDir()
+	const id = "office"
+	one, err := NewManager(ManagerOptions{AgentDir: dir, IdleTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	two, err := NewManager(ManagerOptions{AgentDir: dir, IdleTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer two.Close()
+	type result struct {
+		token string
+		err   error
+	}
+	pair := make(chan result, 2)
+	for _, mgr := range []*Manager{one, two} {
+		go func() {
+			token, _, err := mgr.CreateWorker(Config{ID: id, Name: "Office"})
+			pair <- result{token, err}
+		}()
+	}
+	win, lose := <-pair, <-pair
+	if win.err != nil {
+		win, lose = lose, win
+	}
+	if win.err != nil || !errors.Is(lose.err, ErrWorkerIDTaken) {
+		t.Fatalf("concurrent creates: %v %v", win.err, lose.err)
+	}
+	loaded, err := LoadConfigs(dir)
+	if err != nil || len(loaded) != 1 || !VerifyToken(win.token, loaded[0].Worker.TokenHash) {
+		t.Fatal("losing create overwrote the credential")
 	}
 }

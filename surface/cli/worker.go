@@ -6,24 +6,22 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/surface/web"
 )
-
-const defaultWorkerWSPath = "/api/v1/environments/worker-ws"
 
 const cliWorkerHelp = `Usage: %s --hub <url> [--token <token>] [options]
 
 Connects this machine to a pi-go Hub as a reverse-tunneled worker environment.
 
 Options:
-  --hub <url>        Hub URL (http://, https://, ws://, or wss://; required).
-                     An empty or root path defaults to /api/v1/environments/worker-ws.
+  --hub <url>        Server base URL (http/https, including any prefix),
+                     or an explicit WebSocket endpoint (ws/wss).
   --token <token>    Worker pairing token (defaults to PI_WORKER_TOKEN)
   --id <id>          Expected environment ID (optional; verified against token)
   --name <name>      Display name reported to the Hub
@@ -83,7 +81,7 @@ func (c CommandLine) runWorker(ctx context.Context, args []string, stdout, stder
 		return 2
 	}
 
-	hubURL, err := normalizeWorkerHubURL(*hubFlag)
+	hubURL, err := web.WorkerWebSocketURL(*hubFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
 		return 2
@@ -106,6 +104,7 @@ func (c CommandLine) runWorker(ctx context.Context, args []string, stdout, stder
 
 	opts := env.WorkerClientOptions{
 		HubURL:       hubURL,
+		HTTPClient:   web.WorkerHTTPClient(),
 		Token:        token,
 		ID:           workerID,
 		Name:         strings.TrimSpace(*nameFlag),
@@ -136,37 +135,4 @@ func (c CommandLine) runWorker(ctx context.Context, args []string, stdout, stder
 		return 1
 	}
 	return 0
-}
-
-// normalizeWorkerHubURL accepts http(s):// and ws(s):// Hub URLs, converts
-// http(s) schemes to ws(s), and appends /api/v1/environments/worker-ws when
-// the path is empty or "/".
-func normalizeWorkerHubURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("--hub is required")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("invalid --hub URL: %w", err)
-	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http":
-		parsed.Scheme = "ws"
-	case "https":
-		parsed.Scheme = "wss"
-	case "ws":
-		parsed.Scheme = "ws"
-	case "wss":
-		parsed.Scheme = "wss"
-	default:
-		return "", fmt.Errorf("unsupported --hub scheme %q (expected http, https, ws, or wss)", parsed.Scheme)
-	}
-	if strings.TrimSpace(parsed.Host) == "" {
-		return "", errors.New("--hub URL must include a host")
-	}
-	if parsed.Path == "" || parsed.Path == "/" {
-		parsed.Path = defaultWorkerWSPath
-	}
-	return parsed.String(), nil
 }

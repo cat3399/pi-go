@@ -996,6 +996,22 @@ func TestDesktopWorkerRegistrationAndRevocation(t *testing.T) {
 	if first.Env.ID != "laptop" || second.Env.ID != "laptop-2" || first.Token == second.Token || second.Env.Config.Worker.TokenHash != "" {
 		t.Fatal("registration did not isolate devices")
 	}
+	cancel := func(id, webToken, deviceToken string, want int) {
+		t.Helper()
+		resp, _ := doAuthedJSON(t, h.Client(), http.MethodDelete, h.URL+"/api/v1/environments/"+id+"/registration", webToken, map[string]string{"token": deviceToken})
+		if resp.StatusCode != want {
+			t.Fatalf("cancel %s = %d, want %d", id, resp.StatusCode, want)
+		}
+	}
+	cancel(first.Env.ID, first.Token, first.Token, 401)
+	cancel(first.Env.ID, login.Token, second.Token, 403)
+	cancel(first.Env.ID, login.Token, first.Token, 204)
+	if _, ok := s.GetEnvironment(first.Env.ID); ok {
+		t.Fatal("failed registration left a record")
+	}
+	if err := json.Unmarshal(post(register, login.Token, cfg, 200), &first); err != nil || first.Env.ID != cfg.ID {
+		t.Fatal("retry did not reclaim the original ID")
+	}
 	post(register, first.Token, cfg, 401)
 	post(revoke, "", nil, 401)
 	post(revoke, first.Token, map[string]string{"id": second.Env.ID}, http.StatusNoContent)
@@ -1008,9 +1024,51 @@ func TestDesktopWorkerRegistrationAndRevocation(t *testing.T) {
 	if !ok || !info.Config.HasToken() {
 		t.Fatal("revoke changed another device")
 	}
-	_, _, err = s.CreateWorkerPairingToken(t.Context(), env.Config{ID: second.Env.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
+	post("environments/worker-token", login.Token, env.Config{ID: second.Env.ID}, 409)
+	post("environments/worker-rotate", login.Token, env.Config{ID: "missing"}, 404)
+	post("environments/worker-rotate", login.Token, env.Config{ID: second.Env.ID}, 200)
+	cancel(second.Env.ID, login.Token, second.Token, 403)
 	post(revoke, second.Token, nil, 401)
+}
+
+func TestWorkerWebSocketURL(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "http://127.0.0.1:30141", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
+		{in: "http://127.0.0.1:30141/", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
+		{in: "https://hub.example.com", want: "wss://hub.example.com/api/v1/environments/worker-ws"},
+		{in: "https://hub.example.com/", want: "wss://hub.example.com/api/v1/environments/worker-ws"},
+		{in: "https://hub.example.com/pi/", want: "wss://hub.example.com/pi/api/v1/environments/worker-ws"},
+		{in: "https://hub.example.com/pi", want: "wss://hub.example.com/pi/api/v1/environments/worker-ws"},
+		{in: "ws://hub.example.com/custom/ws", want: "ws://hub.example.com/custom/ws"},
+		{in: "wss://hub.example.com/prefix/worker-ws?x=1", want: "wss://hub.example.com/prefix/worker-ws?x=1"},
+		{in: "ws://127.0.0.1:30141", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
+		{in: "wss://hub.example.com/ws/worker", want: "wss://hub.example.com/ws/worker"},
+		{in: "", wantErr: true},
+		{in: "ftp://hub.example.com", wantErr: true},
+		{in: "https://user@hub.example.com/pi", wantErr: true},
+		{in: "https://hub.example.com/pi?query", wantErr: true},
+		{in: "https://hub.example.com/pi#fragment", wantErr: true},
+		{in: "http:///no-host", wantErr: true},
+		{in: "://bad", wantErr: true},
+	}
+	for _, tc := range tests {
+		got, err := WorkerWebSocketURL(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("WorkerWebSocketURL(%q) = %q, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("WorkerWebSocketURL(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("WorkerWebSocketURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }

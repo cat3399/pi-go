@@ -96,12 +96,13 @@ func desktopProductionConfig(options launchOptions) coreapp.ProductionConfig {
 }
 
 func openDesktop(options launchOptions) error {
-	bridge := NewGUIBridge(desktopProductionConfig(options), options.defaultRemote, product.Version)
-
 	dir, err := product.ResolveAgentDirectory(options.agentDir, options.cwd, nil)
 	if err != nil {
 		return err
 	}
+	config := desktopProductionConfig(options)
+	config.AgentDir = dir
+	bridge := NewGUIBridge(config, options.defaultRemote, product.Version)
 	shares := newSharingService(dir)
 	var mainWindow atomic.Pointer[wails.WebviewWindow]
 	application := wails.New(wails.Options{

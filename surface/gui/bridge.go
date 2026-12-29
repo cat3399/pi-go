@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -216,6 +217,23 @@ func (b *GUIBridge) ServiceShutdown() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return service.Close(ctx)
+}
+
+// Host settings belong to this desktop profile, independent of the selected server.
+func (b *GUIBridge) LoginStart() *bool {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return nil
+	}
+	enabled := loginStartEnabled(b.production.AgentDir)
+	return &enabled
+}
+
+func (b *GUIBridge) SetLoginStart(enabled bool) error {
+	return setLoginStart(b.production.AgentDir, enabled)
+}
+
+func (b *GUIBridge) ChooseDirectory() (string, error) {
+	return wails.Get().Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).PromptForSingleSelection()
 }
 
 func (b *GUIBridge) HostInfo() HostInfo {

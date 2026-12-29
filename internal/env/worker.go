@@ -31,6 +31,7 @@ const (
 	framePing         uint8 = 3
 	framePong         uint8 = 4
 	frameConfigUpdate uint8 = 5
+	frameMetadata     uint8 = 6
 	frameReq          uint8 = 10
 	frameResp         uint8 = 11
 	frameData         uint8 = 12
@@ -64,6 +65,12 @@ func decodeWorkerFrame(raw []byte) (workerFrame, error) {
 		typ:      raw[4],
 		payload:  raw[5:],
 	}, nil
+}
+
+// WorkerMetadata can change without replacing the execution endpoint.
+type WorkerMetadata struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
 }
 
 type workerHello struct {
@@ -391,7 +398,7 @@ func (c *workerHubConn) drainStream(entry *workerHubStream) {
 	}
 }
 
-func (c *workerHubConn) serve(ctx context.Context) error {
+func (c *workerHubConn) serve(ctx context.Context, driver *WorkerDriver) error {
 	defer func() {
 		c.close()
 		c.streamsMu.Lock()
@@ -412,6 +419,14 @@ func (c *workerHubConn) serve(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if frame.streamID == 0 && frame.typ == frameMetadata {
+			var display WorkerMetadata
+			if err := json.Unmarshal(frame.payload, &display); err != nil {
+				return err
+			}
+			driver.reportMetadata(c, display)
+			continue
+		}
 		c.streamsMu.Lock()
 		entry := c.streams[frame.streamID]
 		c.streamsMu.Unlock()
@@ -425,13 +440,15 @@ func (c *workerHubConn) serve(ctx context.Context) error {
 // WorkerDriver represents a reverse-connected remote execution worker on the Hub.
 type WorkerDriver struct {
 	connectionEpoch
-	mu             sync.Mutex
-	configPushMu   sync.Mutex
-	cfg            Config
-	info           Info
-	conn           *workerHubConn
-	closed         bool
-	onStatusChange func(Info)
+	pendingRegistration bool // owned by Manager under persistMu, until the first hello or edit
+	mu                  sync.Mutex
+	configPushMu        sync.Mutex
+	cfg                 Config
+	info                Info
+	reported            WorkerMetadata
+	conn                *workerHubConn
+	closed              bool
+	onStatusChange      func(Info)
 }
 
 // NewWorkerDriver creates a WorkerDriver (initially StatusOffline until a worker attaches).
@@ -498,6 +515,34 @@ func (d *WorkerDriver) SnapshotInfo() Info {
 	return out
 }
 
+// An explicit server label takes precedence over the device's live label.
+func (d *WorkerDriver) applyMetadataLocked() {
+	d.info.Name = d.cfg.Name
+	if d.cfg.Name == d.cfg.ID && d.reported.Name != "" {
+		d.info.Name = d.reported.Name
+	}
+	d.info.Description = d.cfg.Description
+	if d.cfg.Description == "" {
+		d.info.Description = d.reported.Description
+	}
+}
+
+func (d *WorkerDriver) reportMetadata(from *workerHubConn, display WorkerMetadata) {
+	d.mu.Lock()
+	if d.closed || d.conn != from || d.reported == display {
+		d.mu.Unlock()
+		return
+	}
+	d.reported = display
+	d.applyMetadataLocked()
+	info, cb := d.info, d.onStatusChange
+	info.Config = d.cfg.Redacted()
+	d.mu.Unlock()
+	if cb != nil {
+		cb(info)
+	}
+}
+
 func (d *WorkerDriver) updateConfig(cfg Config) {
 	d.mu.Lock()
 	cloned := cfg.Clone()
@@ -508,8 +553,7 @@ func (d *WorkerDriver) updateConfig(cfg Config) {
 		cloned.Name = cloned.ID
 	}
 	d.cfg = cloned
-	d.info.Name = cloned.Name
-	d.info.Description = cloned.Description
+	d.applyMetadataLocked()
 	if cloned.DefaultCWD != "" {
 		d.info.DefaultCWD = cloned.DefaultCWD
 	} else {
@@ -722,12 +766,8 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 			d.info.HomeDir = hello.HomeDir
 		}
 		d.applyReportedDefaultCWDLocked(hello.DefaultCWD)
-		if d.cfg.Name == d.cfg.ID && hello.Name != "" {
-			d.info.Name = hello.Name
-		}
-		if d.cfg.Description == "" {
-			d.info.Description = hello.Description
-		}
+		d.reported = WorkerMetadata{Name: hello.Name, Description: hello.Description}
+		d.applyMetadataLocked()
 		d.info.Status = StatusOnline
 		d.info.LastError = ""
 		onlineInfo = d.info
@@ -744,7 +784,7 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 		cb(onlineInfo)
 	}
 
-	serveErr := wc.serve(ctx)
+	serveErr := wc.serve(ctx, d)
 
 	d.mu.Lock()
 	replaced := d.conn != wc
@@ -1563,22 +1603,23 @@ func (f *workerFileIO) RemoveAll(ctx context.Context, path string) error {
 
 // WorkerClientOptions configures a reverse-connecting WorkerClient daemon.
 type WorkerClientOptions struct {
-	HubURL         string
-	Token          string
-	ID             string
-	Name           string
-	Description    string
-	DefaultCWD     string
-	ShellPath      string
-	CommandPrefix  string
-	Env            map[string]string
-	AllowedRoots   []string
-	HTTPClient     *http.Client
-	ReconnectDelay time.Duration
-	MaxReconnect   time.Duration
-	Once           bool
-	OnConnected    func()
-	OnDisconnected func(error)
+	HubURL          string
+	Token           string
+	ID              string
+	Name            string
+	Description     string
+	DefaultCWD      string
+	ShellPath       string
+	CommandPrefix   string
+	Env             map[string]string
+	AllowedRoots    []string
+	HTTPClient      *http.Client
+	ReconnectDelay  time.Duration
+	MaxReconnect    time.Duration
+	Once            bool
+	MetadataUpdates <-chan WorkerMetadata
+	OnConnected     func()
+	OnDisconnected  func(error)
 }
 
 // RunWorkerClient dials HubURL with Bearer token authentication, exposes a local
@@ -1623,7 +1664,7 @@ func RunWorkerClient(ctx context.Context, opts WorkerClientOptions) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		connected, permanent, err := runWorkerSessionOnce(ctx, opts, local)
+		connected, permanent, err := runWorkerSessionOnce(ctx, &opts, local)
 		if permanent {
 			return err
 		}
@@ -1653,7 +1694,7 @@ func RunWorkerClient(ctx context.Context, opts WorkerClientOptions) error {
 	}
 }
 
-func runWorkerSessionOnce(ctx context.Context, opts WorkerClientOptions, local *LocalDriver) (connected bool, permanent bool, err error) {
+func runWorkerSessionOnce(ctx context.Context, opts *WorkerClientOptions, local *LocalDriver) (connected bool, permanent bool, err error) {
 	dialOpts := &websocket.DialOptions{
 		HTTPClient: opts.HTTPClient,
 		HTTPHeader: http.Header{
@@ -1670,6 +1711,14 @@ func runWorkerSessionOnce(ctx context.Context, opts WorkerClientOptions, local *
 	ws.SetReadLimit(workerWSReadLimit)
 	defer ws.Close(websocket.StatusNormalClosure, "shutdown")
 
+	// A change made during backoff belongs in the next hello.
+	select {
+	case display, ok := <-opts.MetadataUpdates:
+		if ok {
+			opts.Name, opts.Description = display.Name, display.Description
+		}
+	default:
+	}
 	info := local.SnapshotInfo()
 	hello := workerHello{
 		ID:           opts.ID,
@@ -1719,7 +1768,7 @@ func runWorkerSessionOnce(ctx context.Context, opts WorkerClientOptions, local *
 		opts.OnConnected()
 	}
 
-	err = serveWorkerClientConn(ctx, ws, local)
+	err = serveWorkerClientConn(ctx, ws, local, opts)
 	return true, false, err
 }
 
@@ -1880,7 +1929,7 @@ func (s *workerClientStream) drainData(connCtx context.Context, wg *sync.WaitGro
 	}
 }
 
-func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local *LocalDriver) error {
+func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local *LocalDriver, opts *WorkerClientOptions) error {
 	connCtx, connCancel := context.WithCancel(parentCtx)
 	var writeMu sync.Mutex
 	var streamsMu sync.Mutex
@@ -1901,6 +1950,26 @@ func serveWorkerClientConn(parentCtx context.Context, ws *websocket.Conn, local 
 			return err
 		}
 		return writeFrame(streamID, typ, data)
+	}
+	if opts.MetadataUpdates != nil {
+		wg.Go(func() {
+			for {
+				select {
+				case <-connCtx.Done():
+					return
+				case display, ok := <-opts.MetadataUpdates:
+					if !ok {
+						return
+					}
+					// Remember the latest label even if this socket fails mid-write.
+					opts.Name, opts.Description = display.Name, display.Description
+					if writeJSON(0, frameMetadata, display) != nil {
+						connCancel()
+						return
+					}
+				}
+			}
+		})
 	}
 	writeErr := func(streamID uint32, err error) {
 		_ = writeJSON(streamID, frameErr, classifyWorkerError(err))

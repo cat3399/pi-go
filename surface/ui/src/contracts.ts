@@ -882,6 +882,7 @@ export interface ApplicationClient {
   deleteEnvironment?(id: string): Promise<void>;
   testEnvironment?(id: string): Promise<EnvironmentInfo>;
   testEnvironmentConfig?(config: EnvironmentConfig): Promise<EnvironmentInfo>;
+  rotateWorkerToken?(id: string): Promise<WorkerPairingResult>;
   createWorkerPairingToken?(config: EnvironmentConfig): Promise<WorkerPairingResult>;
   forkSessionTo?(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult>;
   projectTrust?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;

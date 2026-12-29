@@ -2,6 +2,7 @@ import { ArrowLeft, ChevronRight, FolderOpen, Link2, LoaderCircle } from "lucide
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseWorkerPairing, type HostSharing, type ShareConfig, type ShareStatus, type SharingSnapshot } from "../host-sharing";
 import { ApplicationRequestError } from "../http-client";
+import { Switch } from "../primitives/Switch";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 import { useBackNavigation } from "../primitives/useBackNavigation";
 
@@ -37,52 +38,56 @@ export function useSharing(host?: HostSharing) {
     return () => { generation.current++; off(); };
   }, [host, refresh]);
   const find = (endpoint: string) => state?.devices.find(item => item.endpoint === endpoint);
-  return { state, host, refresh, find, error, setError, manage: setManage, managed: find(manage) };
+  return { state, host, find, error, manage: setManage, managed: find(manage) };
 }
 
 type Sharing = ReturnType<typeof useSharing>;
 
-function Switch({ label, enabled, busy, onClick }: {
-  label: string; enabled: boolean; busy?: boolean; onClick(): void;
-}) {
-  return (
-    <button type="button" className="pi-model-switch" role="switch" aria-checked={enabled}
-      aria-label={label} disabled={busy} onClick={onClick}><span /></button>
-  );
+// Each row or form owns its pending operation. A slow server must not
+// disable actions on the other devices.
+export function useShareAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const run = async (action: () => Promise<void>, onError = message) => {
+    if (busy) return false;
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      setError(onError(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, error, setError, run };
 }
 
 export function ShareRow({ shares, endpoint, name, standalone }: {
   shares: Sharing; endpoint: string; name: string; standalone?: boolean;
 }) {
-  const { host, state, find, manage, refresh } = shares;
+  const { host, state, find, manage } = shares;
   const device = find(endpoint);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const { busy, error, setError, run } = useShareAction();
   const [password, setPassword] = useState("");
   const [login, setLogin] = useState(false);
   if (!host || !state) return null;
-  const enabled = !!device && device.state !== "paused" && device.state !== "error";
-  async function toggle() {
-    if (!host || !state || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      if (device) await host.setEnabled(endpoint, !enabled);
-      else await host.register(endpoint, state.preferredId, login ? password : undefined);
-      setLogin(false);
-      refresh();
-    } catch (e) {
+  const enabled = !!device?.enabled;
+  const toggle = async (next: boolean) => {
+    const ok = await run(() => device
+      ? host.setEnabled(endpoint, next)
+      : host.register(endpoint, state.preferredId, login ? password : undefined), e => {
       if (e instanceof ApplicationRequestError && e.status === 401) {
-        if (login) setError("登录失败，请检查密码。");
         setLogin(true);
-      } else {
-        setError(message(e));
+        return login ? "登录失败，请检查密码。" : "";
       }
-    } finally {
-      setPassword("");
-      setBusy(false);
-    }
-  }
+      return message(e);
+    });
+    setPassword("");
+    if (ok) setLogin(false);
+  };
   const dot = device?.state === "paused" ? "offline" : device?.state === "reconnecting" ? "connecting" : device?.state;
   return (
     <div className={"pi-share-row" + (standalone ? " is-standalone" : "")}>
@@ -92,14 +97,15 @@ export function ShareRow({ shares, endpoint, name, standalone }: {
           {device && <span className="pi-share-status" role="status"><i className={"pi-env-dot is-" + dot} />
             {statusLabel[device.state]} · {device.name}</span>}
         </div>
-        {busy && <LoaderCircle className="pi-spin" size={14} />}
+        {busy && <LoaderCircle className="pi-loading-spinner" size={14} />}
+        {device?.state === "error" && <button type="button" className="pi-share-link" disabled={busy} onClick={() => void toggle(true)}>重试</button>}
         {device && <button type="button" className="pi-share-link" onClick={() => manage(endpoint)}>管理 <ChevronRight size={13} /></button>}
-        <Switch label={"向 " + name + " 共享本机"} enabled={enabled} onClick={() => void toggle()} busy={busy || login} />
+        <Switch label={"向 " + name + " 共享本机"} checked={enabled} onChange={toggle} disabled={busy || login} />
       </div>
       {!enabled && <p>{grant}</p>}
       {device?.state === "online" && <p>关窗后继续共享，可在菜单栏或系统托盘中暂停或退出。</p>}
       {device?.state === "reconnecting" && <p>网络恢复后自动重连，已暂停的会话仍需重新选择环境。</p>}
-      {login && <form className="pi-remote-controls" onSubmit={event => {event.preventDefault(); void toggle();}}>
+      {login && <form className="pi-remote-controls" onSubmit={event => {event.preventDefault(); void toggle(true);}}>
         <input type="password" required autoFocus autoComplete="current-password" placeholder="请输入服务器密码"
           aria-label="服务器密码" value={password} onChange={event => setPassword(event.target.value)} />
         <button type="submit" disabled={busy}>登录并共享</button>
@@ -111,27 +117,18 @@ export function ShareRow({ shares, endpoint, name, standalone }: {
 }
 
 export function ShareOptions({ shares, saved }: { shares: Sharing; saved: string[] }) {
-  const { state, host, refresh, find } = shares;
+  const { state, host, find } = shares;
   const [paste, setPaste] = useState(false);
   const [raw, setRaw] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, run } = useShareAction();
+  const [loginStart, setLoginStart] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (host) void host.loginStart().then(setLoginStart, e => setError(message(e)));
+  }, [host, setError]);
   const pairing = parseWorkerPairing(raw);
   const paired = pairing && find(pairing.endpoint);
   if (!state || !host) return null;
   const standalone = state.devices.filter(d => !saved.includes(d.endpoint));
-  const change = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setError("");
-    try {
-      await action();
-      refresh();
-    } catch (e) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
   return (
     <section className="pi-settings-content-section">
       <h2>本机共享</h2>
@@ -143,7 +140,7 @@ export function ShareOptions({ shares, saved }: { shares: Sharing; saved: string
         {paste && <form className="pi-share-form" onSubmit={event => {
           event.preventDefault();
           if (!pairing || paired) return;
-          void change(async () => {
+          void run(async () => {
             await host.pair(pairing);
             setRaw("");
             setPaste(false);
@@ -161,10 +158,10 @@ export function ShareOptions({ shares, saved }: { shares: Sharing; saved: string
             <button className="pi-env-primary-btn" type="submit" disabled={!pairing || !!paired || busy}>配对并共享</button>
           </div>
         </form>}
-        {state.loginSupported && <div className="pi-share-line">
+        {loginStart !== null && <div className="pi-share-line">
           登录系统时自动启动 pi-go
-          <Switch label="登录系统时自动启动 pi-go" busy={busy} enabled={state.loginStart}
-            onClick={() => void change(() => host.setLoginStart(!state.loginStart))} />
+          <Switch label="登录系统时自动启动 pi-go" disabled={busy} checked={loginStart}
+            onChange={enabled => void run(async () => { await host.setLoginStart(enabled); setLoginStart(enabled); })} />
         </div>}
       </div>
       {error && <p className="pi-settings-error" role="alert">{error}</p>}
@@ -177,28 +174,18 @@ export function ShareManager({ shares, device, host }: { shares: Sharing; device
   const [roots, setRoots] = useState(device.roots?.join("\n") ?? "");
   const [confirm, setConfirm] = useState<"remote" | "local" | null>(null);
   const [failed, setFailed] = useState(false);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const { busy, error, setError, run } = useShareAction();
   const back = () => { if (!busy) shares.manage(""); };
   useBackNavigation(true, back, 45);
   const change = (patch: Partial<ShareConfig>) => setDraft(current => ({ ...current, ...patch }));
   const perform = async (action: () => Promise<void>) => {
-    setBusy(true);
-    setError("");
-    try {
-      await action();
-      shares.refresh();
+    if (await run(action)) {
       shares.manage("");
-    } catch (e) {
-      setError(message(e));
+    } else {
       if (confirm === "remote") setFailed(true);
       setConfirm(null);
-    } finally {
-      setBusy(false);
     }
   };
-  const changeConnection = draft.name !== device.name || draft.cwd !== device.cwd || draft.description !== device.description
-    || draft.shellPath !== device.shellPath || roots !== (device.roots ?? []).join("\n");
   return (
     <>
       <h1>共享本机</h1>
@@ -232,9 +219,9 @@ export function ShareManager({ shares, device, host }: { shares: Sharing; device
           </details>
           <div className="pi-share-line">
             启动应用时恢复已开启的共享
-            <Switch label="启动应用时恢复已开启的共享" enabled={draft.autoStart} onClick={() => change({autoStart: !draft.autoStart})} />
+            <Switch label="启动应用时恢复已开启的共享" checked={draft.autoStart} onChange={autoStart => change({autoStart})} />
           </div>
-          {changeConnection && device.state === "online" && <p>保存后会重新连接，正在使用此环境的会话将暂停执行。</p>}
+          {device.enabled && <p>修改工作目录、允许的根目录或 Shell 会重新连接，使用此环境的会话将暂停执行。</p>}
           <div className="pi-env-switcher-actions">
             <button className="pi-share-unpair" disabled={busy} type="button" onClick={() => setConfirm("remote")}>解除配对</button>
             <button disabled={busy} type="button" onClick={back}>取消</button>

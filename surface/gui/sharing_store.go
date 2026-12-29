@@ -1,38 +1,22 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strings"
 
-	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/zalando/go-keyring"
 )
 
-// These are local permissions and launch preferences, independent of both
-// the selected Workbench connection and the embedded Core's environments.
-type ShareConfig struct {
-	Endpoint    string   `json:"endpoint"`
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	CWD         string   `json:"cwd"`
-	Roots       []string `json:"roots,omitempty"`
-	ShellPath   string   `json:"shellPath"`
-	AutoStart   bool     `json:"autoStart"`
-}
-
-type savedShare struct {
-	ShareConfig
-	Resume bool `json:"resume"`
+// The settings file never contains credentials. Each credential is scoped
+// to the local profile, remote server and assigned device ID.
+type shareStore struct {
+	directory string
+	vault     shareVault
 }
 
 type shareVault interface {
@@ -51,109 +35,68 @@ func (systemVault) Delete(service, user string) error        { return keyring.De
 
 const shareKeyring = "pi-go.desktop.worker"
 
-func (s *SharingService) account(c ShareConfig) string {
+func (s shareStore) account(c ShareConfig) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(s.directory+"\x00"+c.Endpoint+"\x00"+c.ID)))
 }
 
-var invalidDeviceID = regexp.MustCompile("[^a-z0-9._-]+")
-
-func preferredID(name string) string {
-	id := strings.Trim(invalidDeviceID.ReplaceAllString(strings.ToLower(name), "-"), "._-")
-	if id == "" || id == env.LocalID {
-		return "desktop"
+func (s shareStore) token(c ShareConfig) (string, error) {
+	token, err := s.vault.Get(shareKeyring, s.account(c))
+	if err != nil || token == "" {
+		return "", errors.New("无法读取系统凭据，请检查凭据库或重新配对")
 	}
-	return id[:min(len(id), 64)]
+	return token, nil
 }
 
-// Workbench has already canonicalised the server origin. Keep any deployment
-// prefix and reject ambiguous addresses before associating them with a secret.
-func checkShareIdentity(endpoint, id string) error {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.HasSuffix(endpoint, "/") {
-		return errors.New("服务器地址无效")
-	}
-	if env.ValidateID(id) != nil || id == env.LocalID {
-		return errors.New("执行环境 ID 无效")
-	}
-	return nil
-}
-
-func (c ShareConfig) validate() error {
-	if err := checkShareIdentity(c.Endpoint, c.ID); err != nil {
-		return err
-	}
-	if strings.TrimSpace(c.Name) == "" {
-		return errors.New("请填写设备名称")
-	}
-	for _, path := range append([]string{c.CWD}, c.Roots...) {
-		if !filepath.IsAbs(path) {
-			return fmt.Errorf("请填写本机目录的绝对路径 %q", path)
-		}
-		info, err := os.Stat(path)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("无法访问本机目录 %q", path)
-		}
-	}
-	if len(c.Roots) > 0 {
-		d := env.NewLocalDriverWithRoots(env.Config{ID: c.ID}, c.Roots)
-		defer d.Close()
-		if _, err := d.FileIO().Stat(context.Background(), c.CWD); err != nil {
-			return errors.New("默认工作目录必须位于允许的根目录内")
-		}
-	}
-	if c.ShellPath != "" {
-		fi, err := os.Stat(c.ShellPath)
-		if !filepath.IsAbs(c.ShellPath) || err != nil || !fi.Mode().IsRegular() {
-			return errors.New("请填写本机 Shell 的可执行文件路径")
-		}
-	}
-	return nil
-}
-
-func (s *SharingService) load() error {
-	b, err := os.ReadFile(filepath.Join(s.directory, "desktop-shares.json"))
-	if errors.Is(err, os.ErrNotExist) {
+func (s shareStore) forget(c ShareConfig) error {
+	err := s.vault.Delete(shareKeyring, s.account(c))
+	if errors.Is(err, keyring.ErrNotFound) {
 		return nil
 	}
+	return err
+}
+
+func (s shareStore) remember(c ShareConfig, token string) error {
+	if err := s.vault.Set(shareKeyring, s.account(c), token); err != nil {
+		return fmt.Errorf("无法保存系统凭据 (%w)", err)
+	}
+	if value, err := s.token(c); err != nil || value != token {
+		return errors.Join(errors.New("无法验证系统凭据，请检查凭据库"), s.forget(c))
+	}
+	return nil
+}
+
+func (s shareStore) load() ([]savedShare, error) {
+	b, err := os.ReadFile(filepath.Join(s.directory, "desktop-shares.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var rows []savedShare
 	if err := json.Unmarshal(b, &rows); err != nil {
-		return err
+		return nil, err
 	}
+	seen := map[string]bool{}
 	for _, row := range rows {
-		if err := checkShareIdentity(row.Endpoint, row.ID); err != nil {
-			return err
+		if err := row.checkIdentity(); err != nil {
+			return nil, err
 		}
-		if _, ok := s.saved[row.Endpoint]; ok {
-			return errors.New("服务器共享配置重复")
+		if seen[row.Endpoint] {
+			return nil, errors.New("服务器共享配置重复")
 		}
-		s.saved[row.Endpoint] = row
+		seen[row.Endpoint] = true
 	}
-	return nil
+	return rows, nil
 }
 
-func (s *SharingService) persist() error {
-	if s.loadErr != nil {
-		return s.loadErr
-	}
-	rows := make([]savedShare, 0, len(s.saved))
-	for _, ep := range s.endpoints() {
-		rows = append(rows, s.saved[ep])
-	}
+func (s shareStore) save(rows []savedShare) error {
 	data, err := json.MarshalIndent(rows, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(filepath.Join(s.directory, "desktop-shares.json"), append(data, '\n'))
-}
-
-func writePrivateFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	if err := os.MkdirAll(s.directory, 0700); err != nil {
 		return err
 	}
-	local := env.NewLocalDriver(env.Config{ID: env.LocalID})
-	defer local.Close()
-	return local.FileIO().WriteAtomic(context.Background(), path, bytes.NewReader(data), 0600)
+	return fileio.WritePrivate(filepath.Join(s.directory, "desktop-shares.json"), append(data, '\n'))
 }

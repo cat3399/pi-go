@@ -57,6 +57,7 @@ export interface PiWorkbenchProps {
     subscribe(listener: () => void): () => void;
   };
   createRemoteClient?(endpoint: string): ApplicationClient;
+  onForgetRemote?(endpoint: string): void;
   onEdgeGesturesEnabledChange?(enabled: boolean): void;
 }
 
@@ -408,7 +409,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const saveRemote = (node: RemoteConnection, previousEndpoint?: string) => {
     const endpoint = normalizeRemoteEndpoint(node.endpoint);
     const nextClient = createRemoteClient(endpoint);
-    if (previousEndpoint && previousEndpoint !== endpoint) props.hostSharing?.forgetLogin(previousEndpoint);
+    if (previousEndpoint && previousEndpoint !== endpoint) props.onForgetRemote?.(previousEndpoint);
     const saved = { endpoint, name: node.name.trim() || endpoint };
     const nodes = remoteConnections.nodes.filter((value) => value.endpoint !== previousEndpoint);
     const index = nodes.findIndex((value) => value.endpoint === endpoint);
@@ -421,8 +422,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   };
 
   const removeRemote = (endpoint: string) => {
-    props.hostSharing?.forgetLogin(endpoint);
-    if (props.hostSharing && endpoint === remoteEndpoint) setRemoteEndpoint("");
+    props.onForgetRemote?.(endpoint);
+    if (endpoint === remoteEndpoint) setRemoteEndpoint("");
     saveConnections({
       nodes: remoteConnections.nodes.filter((node) => node.endpoint !== endpoint),
       selectedEndpoint: remoteConnections.selectedEndpoint === endpoint ? "" : remoteConnections.selectedEndpoint,

@@ -12,7 +12,9 @@ import {
   environmentStatusLabel,
   formatWorkerPairingCommand,
   sortEnvironments,
+  validRemoteEnvironmentId,
 } from "../environments";
+import { ApplicationRequestError } from "../http-client";
 import { writeClipboardText } from "../clipboard";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 
@@ -138,7 +140,7 @@ function buildConfigFromDraft(draft: EnvironmentFormDraft): EnvironmentConfig {
   const id = draft.id.trim();
   if (!id) throw new Error("请填写环境 ID");
   if (id === LOCAL_ENVIRONMENT_ID) throw new Error("环境 ID 不能使用保留名称 local");
-  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id) || id === "." || id === "..") {
+  if (!validRemoteEnvironmentId(id)) {
     throw new Error("环境 ID 仅支持 1-64 位字母、数字、点、下划线和连字符");
   }
 
@@ -389,15 +391,11 @@ export function EnvironmentsSettings({
   };
 
   const runPairExistingWorker = async (item: EnvironmentInfo) => {
-    if (isLocalStandalone || !client.createWorkerPairingToken) return;
+    if (isLocalStandalone || !client.rotateWorkerToken) return;
     setTestingId(item.id);
     setError("");
     try {
-      const result = await client.createWorkerPairingToken({
-        ...item.config,
-        id: item.id,
-        driver: "worker",
-      });
+      const result = await client.rotateWorkerToken(item.id);
       setRotatingWorkerId("");
       setPairing(result);
       setCopiedCommand(null);
@@ -423,10 +421,6 @@ export function EnvironmentsSettings({
     }
 
     if (draft.driver === "worker") {
-      if (!draft.editingId && localList.some(item => item.id === config.id)) {
-        setFormError("该环境 ID 已存在。请更换 ID，或在原环境中选择「重新配对」。");
-        return;
-      }
       if (!draft.editingId && isLocalStandalone) {
         setFormError("请先连接服务器，再为其他设备生成配对信息");
         return;
@@ -451,7 +445,9 @@ export function EnvironmentsSettings({
           await refreshList().catch(() => undefined);
         }
       } catch (saveError) {
-        setFormError(saveError instanceof Error ? saveError.message : String(saveError));
+        setFormError(saveError instanceof ApplicationRequestError && saveError.status === 409
+          ? "该环境 ID 已存在。请更换 ID，或在原环境中选择「重新配对」。"
+          : saveError instanceof Error ? saveError.message : String(saveError));
       } finally {
         setFormBusy("");
       }
@@ -910,7 +906,7 @@ export function EnvironmentsSettings({
                           <span>{busy ? "检测中…" : "测试"}</span>
                         </button>
                       )}
-                      {!isLocal && item.driver === "worker" && client.createWorkerPairingToken && (
+                      {!isLocal && item.driver === "worker" && client.rotateWorkerToken && (
                         <button
                           type="button"
                           disabled={busy || deleting || isLocalStandalone}

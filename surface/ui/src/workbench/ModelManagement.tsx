@@ -5,17 +5,11 @@ import { currentPreset, matchModelPreset, modelFromService, modelPresetRequest, 
 import { editorThinking, thinkingLevels } from "./model-thinking";
 import { thinkingLevelLabel } from "./ModelConfigControl";
 import { useBackNavigation } from "../primitives/useBackNavigation";
+import { Switch } from "../primitives/Switch";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 const numberText = (value: number) => value >= 1000 ? `${Math.round(value / 1000)}k` : String(value);
-
-function ModelSwitch({ label, checked, disabled, onChange }: {
-  label: string; checked: boolean; disabled?: boolean; onChange(checked: boolean): void;
-}) {
-  return <button className="pi-model-switch" type="button" role="switch" aria-label={label} aria-checked={checked}
-    disabled={disabled} onClick={() => onChange(!checked)}><span /></button>;
-}
 
 function ProviderDetails({ client, cwd, provider, busy, run, onEdit }: {
   client: ApplicationClient; cwd: string; provider: ModelProviderInfo; busy: boolean;
@@ -155,8 +149,8 @@ function ProviderEditor({ client, initialId, initial, existingIds, onSave, onCan
       </div></div><div className="pi-model-form-grid">
         <label>上下文长度<input type="number" min="1" placeholder="默认" value={model.contextWindow ?? ""} onChange={(event) => updateModel(index, { contextWindow: event.target.value ? Number(event.target.value) : undefined })} /></label>
         <label>最大输出<input type="number" min="1" placeholder="默认" value={model.maxTokens ?? ""} onChange={(event) => updateModel(index, { maxTokens: event.target.value ? Number(event.target.value) : undefined })} /></label>
-        <label className="pi-model-check"><ModelSwitch label="支持推理" checked={Boolean(model.reasoning)} onChange={(reasoning) => updateModel(index, { reasoning })} />支持推理</label>
-        <label className="pi-model-check"><ModelSwitch label="支持图片" checked={model.input?.includes("image") ?? false} onChange={(enabled) => updateModel(index, { input: enabled ? ["text", "image"] : ["text"] })} />支持图片</label>
+        <label className="pi-model-check"><Switch label="支持推理" checked={Boolean(model.reasoning)} onChange={(reasoning) => updateModel(index, { reasoning })} />支持推理</label>
+        <label className="pi-model-check"><Switch label="支持图片" checked={model.input?.includes("image") ?? false} onChange={(enabled) => updateModel(index, { input: enabled ? ["text", "image"] : ["text"] })} />支持图片</label>
       </div>
       <div className="pi-model-thinking-row">
         <div className="pi-model-levels" role="group" aria-label="可选思考强度">
@@ -240,7 +234,7 @@ export function ModelManagement({ client, cwd }: { client: ApplicationClient; cw
               <div className="pi-model-provider-row"><button className="pi-model-provider-title" type="button" aria-expanded={expanded === provider.id} onClick={() => { setExpanded((current) => current === provider.id ? "" : provider.id); setRemoving(""); }}>
                 {expanded === provider.id ? <ChevronDown size={15} /> : <ChevronRight size={15} />}<span><strong>{provider.name || provider.id}</strong><small>{provider.credentialType === "oauth" && provider.configured ? "已登录" : provider.configured ? "已配置" : "未配置"} · {provider.modelCount} 个模型</small></span>
               </button>
-              {builtin ? <ModelSwitch label={`启用 ${provider.name}`} checked={provider.enabled} disabled={busy} onChange={(enabled) => void run(() => client.setBuiltinProviderEnabled(provider.id, enabled))} />
+              {builtin ? <Switch label={`启用 ${provider.name}`} checked={provider.enabled} disabled={busy} onChange={(enabled) => void run(() => client.setBuiltinProviderEnabled(provider.id, enabled))} />
                 : <button className="pi-icon-button" type="button" aria-label={`移除渠道 ${provider.name}`} disabled={busy} onClick={() => setRemoving(provider.id)}><Trash2 size={15} /></button>}</div>
               {removing === provider.id && <InlineConfirmation className="pi-model-remove-confirm" message={`移除 ${provider.name}？`} working={busy}
                 onCancel={() => setRemoving("")} onConfirm={() => void run(async () => { await client.writeModelProvider(provider.id, null); setRemoving(""); })} />}

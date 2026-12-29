@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 func launchAgentPath(dir string) (string, error) {
@@ -51,5 +53,8 @@ func setLoginStart(dir string, enabled bool) error {
 		b.WriteString("</string>")
 	}
 	b.WriteString(`</array><key>RunAtLoad</key><true/></dict></plist>`)
-	return writePrivateFile(path, b.Bytes())
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return fileio.WritePrivate(path, b.Bytes())
 }

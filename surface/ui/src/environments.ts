@@ -25,6 +25,10 @@ export function resolveEnvironmentStatus(
   return "ready";
 }
 
+export function validRemoteEnvironmentId(id: string): boolean {
+  return /^[a-zA-Z0-9._-]{1,64}$/.test(id) && id !== "." && id !== ".." && id !== LOCAL_ENVIRONMENT_ID;
+}
+
 export function normalizeEnvironmentId(id?: string | null): string {
   const trimmed = (id ?? "").trim();
   return trimmed || LOCAL_ENVIRONMENT_ID;

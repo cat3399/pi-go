@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/filelock"
 )
 
@@ -195,7 +196,7 @@ func SaveConfigs(agentDir string, configs []Config) error {
 		return fmt.Errorf("encode environments config: %w", err)
 	}
 	payload = append(payload, '\n')
-	return writeEnvironmentsFileLocked(agentDir, payload)
+	return fileio.WritePrivate(EnvironmentsConfigPath(agentDir), payload)
 }
 
 type rawConfigRecord struct {
@@ -268,40 +269,6 @@ func encodeRawEnvironments(records []rawConfigRecord) ([]byte, error) {
 	return append(payload, '\n'), nil
 }
 
-func writeEnvironmentsFileLocked(agentDir string, payload []byte) error {
-	target := EnvironmentsConfigPath(agentDir)
-	tmp, err := os.CreateTemp(agentDir, ".environments.json.tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("chmod temp config: %w", err)
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync temp config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return fmt.Errorf("rename config into place: %w", err)
-	}
-	cleanup = false
-	return nil
-}
-
 // UpsertConfigOnDisk acquires the cross-process environments file lock, reloads
 // the latest on-disk environments.json, applies ONLY cfg's upsert by ID (leaving
 // other IDs untouched), and atomically writes the merged file with 0600 mode.
@@ -309,13 +276,15 @@ func UpsertConfigOnDisk(agentDir string, cfg Config) error {
 	return writeConfigOnDisk(agentDir, cfg, upsertConfig, "")
 }
 
-var errWorkerIDTaken = errors.New("worker id already registered")
+var ErrWorkerIDTaken = errors.New("worker id already registered")
 
 type configWrite uint8
 
 const (
 	upsertConfig configWrite = iota
+	createWorker
 	registerWorker
+	rotateWorker
 	revokeWorker
 )
 
@@ -353,13 +322,21 @@ func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHa
 		if rec.id == c.ID {
 			found = true
 			switch mode {
-			case registerWorker:
-				return errWorkerIDTaken
-			case revokeWorker:
+			case createWorker, registerWorker:
+				return ErrWorkerIDTaken
+			case rotateWorker, revokeWorker:
 				var current Config
-				if json.Unmarshal(rec.raw, &current) != nil || current.Driver != DriverWorker ||
-					current.Worker == nil || current.Worker.TokenHash != previousHash {
+				if json.Unmarshal(rec.raw, &current) != nil || current.Driver != DriverWorker {
 					return ErrAccessDenied
+				}
+				if current.Worker == nil {
+					current.Worker = &WorkerConfig{}
+				}
+				if current.Worker.TokenHash != previousHash {
+					return ErrAccessDenied
+				}
+				if mode == rotateWorker {
+					continue
 				}
 				current.Worker.TokenHash = ""
 				clearDerivedSecretFlags(&current)
@@ -372,7 +349,7 @@ func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHa
 		}
 		merged = append(merged, rec)
 	}
-	if mode == revokeWorker && !found {
+	if (mode == revokeWorker || mode == rotateWorker) && !found {
 		return ErrAccessDenied
 	}
 	merged = append(merged, rawConfigRecord{id: c.ID, raw: encoded})
@@ -381,13 +358,23 @@ func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHa
 	if err != nil {
 		return err
 	}
-	return writeEnvironmentsFileLocked(agentDir, payload)
+	return fileio.WritePrivate(EnvironmentsConfigPath(agentDir), payload)
 }
 
 // DeleteConfigOnDisk acquires the cross-process environments file lock, reloads
 // the latest on-disk environments.json, removes ONLY entries matching id
 // (leaving other IDs untouched), and atomically writes the merged file.
 func DeleteConfigOnDisk(agentDir, id string) error {
+	return deleteConfigOnDisk(agentDir, id, "")
+}
+
+func matchesRegistration(c Config, hash string) bool {
+	return c.Driver == DriverWorker && c.Worker != nil && c.Worker.TokenHash == hash &&
+		c.Name == c.ID && c.Description == "" && c.DefaultCWD == "" && len(c.Worker.AllowedRoots) == 0 &&
+		c.ShellPath == "" && c.CommandPrefix == "" && len(c.Env) == 0
+}
+
+func deleteConfigOnDisk(agentDir, id, registrationHash string) error {
 	agentDir = strings.TrimSpace(agentDir)
 	id = strings.TrimSpace(id)
 	if agentDir == "" || id == "" {
@@ -416,6 +403,12 @@ func DeleteConfigOnDisk(agentDir, id string) error {
 	removed := false
 	for _, rec := range records {
 		if rec.id == id {
+			if registrationHash != "" {
+				var current Config
+				if json.Unmarshal(rec.raw, &current) != nil || !matchesRegistration(current, registrationHash) {
+					return ErrAccessDenied
+				}
+			}
 			removed = true
 			continue
 		}
@@ -429,7 +422,7 @@ func DeleteConfigOnDisk(agentDir, id string) error {
 	if err != nil {
 		return err
 	}
-	return writeEnvironmentsFileLocked(agentDir, payload)
+	return fileio.WritePrivate(EnvironmentsConfigPath(agentDir), payload)
 }
 
 func clearDerivedSecretFlags(c *Config) {

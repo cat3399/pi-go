@@ -21,6 +21,7 @@ import (
 	"github.com/cat3399/pi-go/internal/env"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/session"
+	"github.com/cat3399/pi-go/surface/web"
 )
 
 func clearSessionControlEnv(t *testing.T) {
@@ -321,7 +322,7 @@ func TestEnvLoopbackForwardingSharesCoreManagerAndWorker(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	workerToken, err := mgr.CreatePairingToken("worker-a")
+	workerToken, _, err := mgr.CreateWorker(env.Config{ID: "worker-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -666,43 +667,6 @@ func TestSessionControlLoopbackStreamingNoTimeoutAndLargePayload(t *testing.T) {
 	}
 }
 
-func TestNormalizeWorkerHubURL(t *testing.T) {
-	tests := []struct {
-		in      string
-		want    string
-		wantErr bool
-	}{
-		{in: "http://127.0.0.1:30141", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
-		{in: "http://127.0.0.1:30141/", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
-		{in: "https://hub.example.com", want: "wss://hub.example.com/api/v1/environments/worker-ws"},
-		{in: "https://hub.example.com/", want: "wss://hub.example.com/api/v1/environments/worker-ws"},
-		{in: "http://hub.example.com/custom/ws", want: "ws://hub.example.com/custom/ws"},
-		{in: "https://hub.example.com/prefix/worker-ws?x=1", want: "wss://hub.example.com/prefix/worker-ws?x=1"},
-		{in: "ws://127.0.0.1:30141", want: "ws://127.0.0.1:30141/api/v1/environments/worker-ws"},
-		{in: "wss://hub.example.com/ws/worker", want: "wss://hub.example.com/ws/worker"},
-		{in: "", wantErr: true},
-		{in: "ftp://hub.example.com", wantErr: true},
-		{in: "http:///no-host", wantErr: true},
-		{in: "://bad", wantErr: true},
-	}
-	for _, tc := range tests {
-		got, err := normalizeWorkerHubURL(tc.in)
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("normalizeWorkerHubURL(%q) = %q, want error", tc.in, got)
-			}
-			continue
-		}
-		if err != nil {
-			t.Errorf("normalizeWorkerHubURL(%q) unexpected error: %v", tc.in, err)
-			continue
-		}
-		if got != tc.want {
-			t.Errorf("normalizeWorkerHubURL(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestWorkerCLIIntegrationWithHubManager(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell worker CLI integration test")
@@ -725,7 +689,7 @@ func TestWorkerCLIIntegrationWithHubManager(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	token, err := mgr.CreatePairingToken("cli-worker")
+	token, _, err := mgr.CreateWorker(env.Config{ID: "cli-worker"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -744,7 +708,7 @@ func TestWorkerCLIIntegrationWithHubManager(t *testing.T) {
 	// Mount Hub WebSocket at the default /api/v1/environments/worker-ws path so
 	// passing bare http://127.0.0.1:<port> tests automatic URL normalization!
 	mux := http.NewServeMux()
-	mux.HandleFunc(defaultWorkerWSPath, mgr.AcceptWorkerWebSocket)
+	mux.HandleFunc(web.WorkerWebSocketPath, mgr.AcceptWorkerWebSocket)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -845,7 +809,7 @@ func TestEnvTestLoopbackUsesCoreTestEnvironmentAndStandaloneRespectsAgentDir(t *
 	}
 	defer mgr.Close()
 
-	workerToken, err := mgr.CreatePairingToken("worker-probe")
+	workerToken, _, err := mgr.CreateWorker(env.Config{ID: "worker-probe"})
 	if err != nil {
 		t.Fatal(err)
 	}

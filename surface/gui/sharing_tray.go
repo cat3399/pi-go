@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"runtime"
-	"sync/atomic"
 
 	pigo "github.com/cat3399/pi-go"
 	wails "github.com/wailsapp/wails/v3/pkg/application"
@@ -42,7 +41,7 @@ func installSharingTray(app *wails.App, window *wails.WebviewWindow, s *SharingS
 	menu.Add("暂停全部共享").OnClick(func(*wails.Context) {
 		state, _ := s.Snapshot()
 		for _, item := range state.Devices {
-			if item.State != "paused" {
+			if item.Enabled {
 				if err := s.SetEnabled(item.Endpoint, false); err != nil {
 					app.Dialog.Error().SetMessage(err.Error()).Show()
 				}
@@ -53,12 +52,11 @@ func installSharingTray(app *wails.App, window *wails.WebviewWindow, s *SharingS
 	menu.AddSeparator()
 	menu.Add("退出 pi-go").OnClick(func(*wails.Context) { app.Quit() })
 	tray.SetMenu(menu)
-	var resident atomic.Bool
 	window.RegisterHook(events.Common.WindowClosing, func(e *wails.WindowEvent) {
 		if app.Context().Err() != nil {
 			return
 		}
-		if resident.Load() {
+		if state, _ := s.Snapshot(); state.Enabled > 0 {
 			e.Cancel()
 			window.Hide()
 		} else if runtime.GOOS == "darwin" {
@@ -80,25 +78,14 @@ func installSharingTray(app *wails.App, window *wails.WebviewWindow, s *SharingS
 					return
 				}
 				state, err := s.Snapshot()
-				online, active := 0, 0
-				for _, item := range state.Devices {
-					if item.State == "online" {
-						online++
-					}
-					if item.State != "paused" && item.State != "error" {
-						active++
-					}
-				}
-				if active > 0 {
-					msg := fmt.Sprintf("共享本机 · %d / %d 台服务器在线", online, active)
+				if state.Enabled > 0 {
+					msg := fmt.Sprintf("共享本机 · %d / %d 台服务器在线", state.Online, state.Enabled)
 					status.SetLabel(msg)
 					tray.SetTooltip("pi-go · " + msg)
 					tray.Show()
-					resident.Store(true)
 				} else {
-					wasActive := resident.Swap(false)
 					tray.Hide()
-					if background || err != nil || (wasActive && !window.IsVisible()) {
+					if background || err != nil || !window.IsVisible() {
 						showDesktop(window)
 					}
 				}

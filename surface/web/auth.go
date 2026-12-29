@@ -105,7 +105,7 @@ func authPublicPath(path string) bool {
 	switch path {
 	case "/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout",
 		"/api/v1/health", "/api/v1/capabilities",
-		"/api/v1/environments/worker-ws", "/api/v1/environments/worker-revoke":
+		WorkerWebSocketPath, workerRevokePath:
 		return true
 	default:
 		return false

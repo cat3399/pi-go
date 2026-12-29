@@ -85,6 +85,8 @@ function call<T>(method: string, ...args: unknown[]): Promise<T> {
   return Call.ByName(`${bridge}.${method}`, ...args) as Promise<T>;
 }
 
+export { call as callGUIBridge };
+
 export function readGUIHostInfo(): Promise<GUIHostInfo> {
   return call("HostInfo");
 }
@@ -117,22 +119,26 @@ class GUIRemoteTransport extends BrowserRemoteTransport {
   }
 }
 
-// Preserve the login in memory while changing views. Background device
-// sharing only retains its own worker credential in the native vault.
-const remoteClients = new Map<string, RemoteApplicationClient>();
-
-export function createGUIRemoteClient(endpoint: string): RemoteApplicationClient {
-  const key = normalizeRemoteEndpoint(endpoint);
-  let client = remoteClients.get(key);
-  if (!client) {
-    client = new RemoteApplicationClient(key, new GUIRemoteTransport());
-    remoteClients.set(key, client);
-  }
-  return client;
-}
-
-export function forgetGUIRemoteClient(endpoint: string) {
-  remoteClients.delete(normalizeRemoteEndpoint(endpoint));
+// One login per server within this Workbench window, shared by navigation
+// and device registration. The window owns the lifetime of these clients.
+export function createGUIConnections() {
+  const clients = new Map<string, RemoteApplicationClient>();
+  return {
+    get(endpoint: string) {
+      const key = normalizeRemoteEndpoint(endpoint);
+      let client = clients.get(key);
+      if (!client) {
+        client = new RemoteApplicationClient(key, new GUIRemoteTransport());
+        clients.set(key, client);
+      }
+      return client;
+    },
+    forget(endpoint: string) { clients.delete(normalizeRemoteEndpoint(endpoint)); },
+    close() {
+      for (const client of clients.values()) client.close();
+      clients.clear();
+    },
+  };
 }
 
 export class WailsApplicationClient implements ApplicationClient {

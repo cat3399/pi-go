@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,10 +20,16 @@ func environmentRoutes(mux *http.ServeMux, api application.API, workerWS http.Ha
 	mux.HandleFunc("DELETE /api/v1/environments/{id}", handleEnvironmentDelete(api))
 	mux.HandleFunc("POST /api/v1/environments/{id}/test", handleEnvironmentTestByID(api))
 	mux.HandleFunc("POST /api/v1/environments/test", handleEnvironmentTestConfig(api))
-	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api, false))
-	mux.HandleFunc("POST /api/v1/environments/worker-register", handleWorkerPairingToken(api, true))
-	mux.HandleFunc("POST /api/v1/environments/worker-revoke", handleWorkerRevoke(api))
-	mux.HandleFunc("GET /api/v1/environments/worker-ws", handleWorkerWebSocket(api, workerWS))
+	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api.CreateWorkerPairingToken))
+	mux.HandleFunc("POST /api/v1/environments/worker-register", handleWorkerPairingToken(func(ctx context.Context, cfg env.Config) (string, env.Info, error) {
+		return api.RegisterWorker(ctx, cfg.ID)
+	}))
+	mux.HandleFunc("POST /api/v1/environments/worker-rotate", handleWorkerPairingToken(func(ctx context.Context, cfg env.Config) (string, env.Info, error) {
+		return api.RotateWorkerToken(ctx, cfg.ID)
+	}))
+	mux.HandleFunc("DELETE /api/v1/environments/{id}/registration", handleCancelWorkerRegistration(api))
+	mux.HandleFunc("POST "+workerRevokePath, handleWorkerRevoke(api))
+	mux.HandleFunc("GET "+WorkerWebSocketPath, handleWorkerWebSocket(api, workerWS))
 }
 
 func handleEnvironmentsList(api application.API) http.HandlerFunc {
@@ -109,7 +116,7 @@ func handleEnvironmentTestConfig(api application.API) http.HandlerFunc {
 	}
 }
 
-func handleWorkerPairingToken(api application.API, register bool) http.HandlerFunc {
+func handleWorkerPairingToken(issue func(context.Context, env.Config) (string, env.Info, error)) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		body, err := readRequestBody(writer, request)
 		if err != nil {
@@ -121,18 +128,36 @@ func handleWorkerPairingToken(api application.API, register bool) http.HandlerFu
 			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
 			return
 		}
-		var token string
-		var info env.Info
-		if register {
-			token, info, err = api.RegisterWorker(request.Context(), cfg.ID)
-		} else {
-			token, info, err = api.CreateWorkerPairingToken(request.Context(), cfg)
-		}
+		token, info, err := issue(request.Context(), cfg)
 		if err != nil {
 			writeEnvironmentError(writer, err)
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"token": token, "environment": info})
+	}
+}
+
+// This route requires the same authenticated server client that registered the
+// device. The worker credential alone only authorizes revocation.
+func handleCancelWorkerRegistration(api application.API) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := readRequestBody(w, r)
+		if err != nil {
+			writeRequestBodyError(w, err)
+			return
+		}
+		var input struct {
+			Token string `json:"token"`
+		}
+		if json.Unmarshal(body, &input) != nil || input.Token == "" {
+			writeAPIError(w, http.StatusBadRequest, errors.New("missing registration token"))
+			return
+		}
+		if err := api.CancelWorkerRegistration(r.Context(), r.PathValue("id"), input.Token); err != nil {
+			writeEnvironmentError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -192,6 +217,9 @@ func resolveEnvID(raw string) (string, error) {
 
 func writeEnvironmentErrorIfMatched(writer http.ResponseWriter, err error) bool {
 	switch {
+	case errors.Is(err, env.ErrWorkerIDTaken):
+		writeAPIError(writer, http.StatusConflict, err)
+		return true
 	case errors.Is(err, env.ErrInvalidConfig), errors.Is(err, env.ErrUnsupported):
 		writeAPIError(writer, http.StatusBadRequest, err)
 		return true

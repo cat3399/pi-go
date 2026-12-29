@@ -3,59 +3,96 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
-	"net/http"
 	"os"
-	"runtime"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/surface/web"
 	wails "github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/zalando/go-keyring"
 )
+
+type ShareConfig struct {
+	Endpoint    string   `json:"endpoint"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	CWD         string   `json:"cwd"`
+	Roots       []string `json:"roots,omitempty"`
+	ShellPath   string   `json:"shellPath"`
+	AutoStart   bool     `json:"autoStart"`
+}
+
+func (c ShareConfig) checkIdentity() error {
+	if (!strings.HasPrefix(c.Endpoint, "http://") && !strings.HasPrefix(c.Endpoint, "https://")) || strings.HasSuffix(c.Endpoint, "/") {
+		return errors.New("服务器地址无效")
+	}
+	if _, err := web.WorkerWebSocketURL(c.Endpoint); err != nil {
+		return err
+	}
+	if env.ValidateID(c.ID) != nil || c.ID == env.LocalID {
+		return errors.New("执行环境 ID 无效")
+	}
+	return nil
+}
+
+func (c ShareConfig) executionChanged(old ShareConfig) bool {
+	return c.CWD != old.CWD || c.ShellPath != old.ShellPath || !slices.Equal(c.Roots, old.Roots)
+}
+
+// Resume records the user's last choice. AutoStart only applies at launch.
+// Connection errors never mutate either setting.
+type savedShare struct {
+	ShareConfig
+	Enabled bool `json:"resume"`
+}
 
 type ShareStatus struct {
 	ShareConfig
-	State string `json:"state"`
-	Error string `json:"error,omitempty"`
-}
-
-type shareConnection struct {
-	state, message string
+	Enabled bool   `json:"enabled"`
+	State   string `json:"state"`
+	Error   string `json:"error,omitempty"`
 }
 
 type SharingSnapshot struct {
-	Devices        []ShareStatus `json:"devices"`
-	PreferredID    string        `json:"preferredId"`
-	DeviceName     string        `json:"deviceName"`
-	LoginStart     bool          `json:"loginStart"`
-	LoginSupported bool          `json:"loginSupported"`
+	Devices     []ShareStatus `json:"devices"`
+	PreferredID string        `json:"preferredId"`
+	Enabled     int           `json:"enabled"`
+	Online      int           `json:"online"`
 }
 
-// Worker callbacks publish to their own run, never to a replacement. Stop
-// can therefore join a worker under the command lock without a callback cycle.
-type shareRun struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	status atomic.Pointer[shareConnection]
+type deviceShare struct {
+	savedShare
+	run *shareRun
 }
 
 type SharingService struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	directory  string
+	store      shareStore
 	home, name string
-	vault      shareVault
-	saved      map[string]savedShare
-	runs       map[string]*shareRun
-	loadErr    error
-	closed     bool
+	ctx        context.Context
+	cancel     context.CancelFunc
 	changed    chan struct{}
+	// mu protects only memory. Mutations on one endpoint are exclusive,
+	// while different endpoints serialize only their shared file commits.
+	mu       sync.Mutex
+	writeMu  sync.Mutex
+	devices  map[string]deviceShare
+	busy     map[string]bool
+	commands sync.WaitGroup
+	loadErr  error
+}
+
+var invalidDeviceID = regexp.MustCompile("[^a-z0-9._-]+")
+
+func preferredID(name string) string {
+	id := strings.Trim(invalidDeviceID.ReplaceAllString(strings.ToLower(name), "-"), "._-")
+	if id == "" || id == env.LocalID {
+		return "desktop"
+	}
+	return id[:min(len(id), 64)]
 }
 
 func newSharingService(directory string) *SharingService {
@@ -66,37 +103,30 @@ func newSharingService(directory string) *SharingService {
 	}
 	home, _ := os.UserHomeDir()
 	return &SharingService{
-		directory: directory, name: name, home: home, vault: systemVault{},
-		saved: make(map[string]savedShare), runs: make(map[string]*shareRun),
-		changed: make(chan struct{}, 1),
+		store: shareStore{directory, systemVault{}}, name: name, home: home,
+		devices: make(map[string]deviceShare), busy: make(map[string]bool), changed: make(chan struct{}, 1),
 	}
 }
 
 func (s *SharingService) ServiceStartup(ctx context.Context, _ wails.ServiceOptions) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ctx = ctx
-	s.loadErr = s.load()
-	if s.loadErr == nil {
-		for _, row := range s.saved {
-			if row.AutoStart && row.Resume {
-				s.launch(row.ShareConfig)
-			}
-		}
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	rows, err := s.store.load()
+	s.loadErr = err
+	for _, row := range rows {
+		row.Enabled = row.Enabled && row.AutoStart
+		s.install(row.Endpoint, row)
 	}
 	s.notify()
-	return nil // A failed credential store must not prevent opening the app.
+	return nil
 }
 
 func (s *SharingService) ServiceShutdown() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	for _, run := range s.runs {
-		run.cancel()
-	}
-	for ep := range s.runs {
-		s.stop(ep)
+	s.cancel()
+	s.mu.Unlock()
+	s.commands.Wait()
+	for _, d := range s.devices {
+		d.run.stop()
 	}
 	return nil
 }
@@ -108,260 +138,179 @@ func (s *SharingService) notify() {
 	}
 }
 
-func (s *SharingService) endpoints() []string { return slices.Sorted(maps.Keys(s.saved)) }
-
 func (s *SharingService) Snapshot() (SharingSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.loadErr != nil {
-		return SharingSnapshot{}, s.loadErr
-	}
-	out := SharingSnapshot{
-		Devices:     make([]ShareStatus, 0, len(s.saved)),
-		PreferredID: preferredID(s.name), DeviceName: s.name,
-		LoginStart:     loginStartEnabled(s.directory),
-		LoginSupported: runtime.GOOS == "darwin" || runtime.GOOS == "windows",
-	}
-	for _, ep := range s.endpoints() {
-		status := ShareStatus{ShareConfig: s.saved[ep].ShareConfig, State: "paused"}
-		if run := s.runs[ep]; run != nil {
-			current := run.status.Load()
-			status.State, status.Error = current.state, current.message
+	out := SharingSnapshot{Devices: make([]ShareStatus, 0, len(s.devices)), PreferredID: preferredID(s.name)}
+	for _, ep := range slices.Sorted(maps.Keys(s.devices)) {
+		d := s.devices[ep]
+		status := ShareStatus{ShareConfig: d.ShareConfig, Enabled: d.Enabled, State: "paused"}
+		if d.Enabled {
+			out.Enabled++
+			connection := d.run.status.Load()
+			status.State, status.Error = connection.state, connection.message
+			if status.State == "online" {
+				out.Online++
+			}
 		}
 		out.Devices = append(out.Devices, status)
 	}
-	return out, nil
+	return out, s.loadErr
 }
 
-var shareHTTP = &http.Client{
-	// Worker credentials belong to exactly one server.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	Timeout:       15 * time.Second,
-}
-
-func (s *SharingService) launch(c ShareConfig) {
-	s.stop(c.Endpoint)
-	ctx, cancel := context.WithCancel(s.ctx)
-	run := &shareRun{cancel: cancel, done: make(chan struct{})}
-	s.runs[c.Endpoint] = run
-	update := func(state, message string) {
-		run.status.Store(&shareConnection{state, message})
-		s.notify()
-	}
-	update("connecting", "")
-	go func() {
-		defer close(run.done)
-		defer cancel()
-		if err := c.validate(); err != nil {
-			update("error", err.Error())
-			return
-		}
-		token, err := s.vault.Get(shareKeyring, s.account(c))
-		if err != nil || token == "" {
-			update("error", "无法读取系统凭据，请解锁凭据库或重新配对")
-			return
-		}
-		url := "ws" + strings.TrimPrefix(c.Endpoint, "http") + "/api/v1/environments/worker-ws"
-		err = env.RunWorkerClient(ctx, env.WorkerClientOptions{
-			HubURL: url, Token: token, ID: c.ID, Name: c.Name, Description: c.Description,
-			DefaultCWD: c.CWD, AllowedRoots: c.Roots, ShellPath: c.ShellPath, HTTPClient: shareHTTP,
-			OnConnected: func() { update("online", "") },
-			OnDisconnected: func(err error) {
-				if ctx.Err() == nil {
-					update("reconnecting", "连接中断，正在自动重试")
-				}
-			},
-		})
-		if ctx.Err() == nil && err != nil {
-			update("error", "服务器拒绝了配对，请检查服务器地址或重新配对")
-		}
-	}()
-}
-
-func (s *SharingService) stop(ep string) {
-	if run := s.runs[ep]; run != nil {
-		run.cancel()
-		<-run.done
-		delete(s.runs, ep)
-	}
-}
-
-func (s *SharingService) Pair(endpoint, id, token string, registered bool) error {
+func (s *SharingService) change(ep string, apply func(deviceShare) error) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkShareIdentity(endpoint, id); err != nil {
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
 		return err
-	}
-	if !strings.HasPrefix(token, "piw_") || strings.ContainsAny(token, " \r\n\t") {
-		return errors.New("配对令牌无效")
-	}
-	// Only newly allocated identities may be rolled back on local failure.
-	err := s.savePairing(endpoint, id, token)
-	if registered && err != nil && s.saved[endpoint].ID != id {
-		err = errors.Join(err, revokeShare(s.ctx, endpoint, token))
-	}
-	return err
-}
-
-func (s *SharingService) savePairing(endpoint, id, token string) error {
-	if s.closed {
-		return context.Canceled
 	}
 	if s.loadErr != nil {
+		s.mu.Unlock()
 		return s.loadErr
 	}
-	if _, exists := s.saved[endpoint]; exists {
-		return errors.New("此服务器已经配对，请先解除原有配对")
+	if s.busy[ep] {
+		s.mu.Unlock()
+		return errors.New("正在更新此服务器的共享")
 	}
-	c := ShareConfig{Endpoint: endpoint, ID: id, Name: s.name, CWD: s.home, AutoStart: true}
-	if err := c.validate(); err != nil {
+	s.busy[ep] = true
+	s.commands.Add(1)
+	d := s.devices[ep]
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.busy, ep)
+		s.mu.Unlock()
+		s.commands.Done()
+	}()
+	return apply(d)
+}
+
+// Publish exactly the configuration that reached disk. Do not hold either
+// lock while stopping a worker or communicating with a server or keychain.
+func (s *SharingService) commit(ep string, next savedShare) error {
+	s.writeMu.Lock()
+	s.mu.Lock()
+	rows := make([]savedShare, 0, len(s.devices)+1)
+	for endpoint, device := range s.devices {
+		if endpoint != ep {
+			rows = append(rows, device.savedShare)
+		}
+	}
+	s.mu.Unlock()
+	if next.ID != "" {
+		rows = append(rows, next)
+	}
+	slices.SortFunc(rows, func(a, b savedShare) int { return strings.Compare(a.Endpoint, b.Endpoint) })
+	if err := s.store.save(rows); err != nil {
+		s.writeMu.Unlock()
 		return err
 	}
-	key := s.account(c)
-	if err := s.vault.Set(shareKeyring, key, token); err != nil {
-		return fmt.Errorf("无法保存到系统凭据库，请先解锁或启用凭据库 (%w)", err)
-	}
-	if read, err := s.vault.Get(shareKeyring, key); err != nil || read != token {
-		_ = s.vault.Delete(shareKeyring, key)
-		return errors.New("无法验证系统凭据，请检查凭据库")
-	}
-	s.saved[endpoint] = savedShare{ShareConfig: c, Resume: true}
-	if err := s.persist(); err != nil {
-		delete(s.saved, endpoint)
-		_ = s.vault.Delete(shareKeyring, key)
-		return err
-	}
-	s.launch(c)
+	old := s.install(ep, next)
+	s.writeMu.Unlock()
+	s.notify()
+	old.stop()
 	return nil
+}
+
+// install is the sole owner of worker replacement. A label change goes over
+// the existing connection and cannot invalidate a session's execution binding.
+func (s *SharingService) install(ep string, next savedShare) *shareRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.devices[ep]
+	if next.ID == "" {
+		delete(s.devices, ep)
+		return prev.run
+	}
+	d := deviceShare{savedShare: next}
+	if next.Enabled {
+		if prev.Enabled && !next.executionChanged(prev.ShareConfig) && prev.run.status.Load().state != "error" {
+			d.run = prev.run
+			if next.Name != prev.Name || next.Description != prev.Description {
+				d.run.describe(next.ShareConfig)
+			}
+			prev.run = nil
+		} else {
+			d.run = startWorker(s.ctx, s.store, next.ShareConfig, prev.run, s.notify)
+		}
+	}
+	s.devices[ep] = d
+	return prev.run
+}
+
+func (s *SharingService) Pair(endpoint, id, token string) error {
+	c := ShareConfig{Endpoint: endpoint, ID: id, Name: s.name, CWD: s.home, AutoStart: true}
+	if err := c.checkIdentity(); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(token, "piw_") || strings.ContainsAny(token, " \t\r\n") {
+		return errors.New("配对令牌无效")
+	}
+	return s.change(endpoint, func(d deviceShare) error {
+		if d.ID != "" {
+			return errors.New("此服务器已经配对，请先解除原有配对")
+		}
+		if err := s.store.remember(c, token); err != nil {
+			return err
+		}
+		if err := s.commit(endpoint, savedShare{c, true}); err != nil {
+			return errors.Join(err, s.store.forget(c))
+		}
+		return nil
+	})
 }
 
 func (s *SharingService) SetEnabled(endpoint string, enabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return context.Canceled
-	}
-	row, ok := s.saved[endpoint]
-	if !ok {
-		return errors.New("尚未配对此服务器")
-	}
-	if !enabled {
-		s.stop(endpoint)
-		s.notify()
-	}
-	old := row
-	row.Resume = enabled && row.AutoStart
-	s.saved[endpoint] = row
-	if err := s.persist(); err != nil {
-		s.saved[endpoint] = old
-		return err
-	}
-	if enabled && !s.active(endpoint) {
-		s.launch(row.ShareConfig)
-	}
-	return nil
-}
-
-func (s *SharingService) active(ep string) bool {
-	run := s.runs[ep]
-	return run != nil && run.status.Load().state != "error"
+	return s.change(endpoint, func(d deviceShare) error {
+		if d.ID == "" {
+			return errors.New("尚未配对此服务器")
+		}
+		d.Enabled = enabled
+		return s.commit(endpoint, d.savedShare)
+	})
 }
 
 func (s *SharingService) Update(c ShareConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return context.Canceled
-	}
-	old, ok := s.saved[c.Endpoint]
-	if !ok || old.ID != c.ID {
-		return errors.New("配对已更改，请刷新")
-	}
-	if err := c.validate(); err != nil {
-		return err
-	}
-	active := s.active(c.Endpoint)
-	s.saved[c.Endpoint] = savedShare{ShareConfig: c, Resume: active && c.AutoStart}
-	if err := s.persist(); err != nil {
-		s.saved[c.Endpoint] = old
-		return err
-	}
-	if old.Name != c.Name || old.CWD != c.CWD || old.Description != c.Description || old.ShellPath != c.ShellPath || !slices.Equal(old.Roots, c.Roots) {
-		if active {
-			s.launch(c)
-		} else {
-			s.stop(c.Endpoint)
+	return s.change(c.Endpoint, func(d deviceShare) error {
+		if d.ID == "" || d.ID != c.ID {
+			return errors.New("配对已更改，请刷新")
 		}
-	}
-	s.notify()
-	return nil
+		if strings.TrimSpace(c.Name) == "" {
+			return errors.New("请填写设备名称")
+		}
+		if c.executionChanged(d.ShareConfig) {
+			if err := env.ValidateWorkerPaths(s.ctx, c.CWD, c.Roots, c.ShellPath); err != nil {
+				return err
+			}
+		}
+		d.ShareConfig = c
+		return s.commit(c.Endpoint, d.savedShare)
+	})
 }
 
-// Unpair always stops execution first. A network failure leaves the credential
-// available for retry, unless the user explicitly chooses local removal.
 func (s *SharingService) Unpair(endpoint string, localOnly bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return context.Canceled
-	}
-	row, ok := s.saved[endpoint]
-	if !ok {
-		return nil
-	}
-	s.stop(endpoint)
-	s.notify()
-	row.Resume = false
-	s.saved[endpoint] = row
-	if err := s.persist(); err != nil {
-		return err
-	}
-	key := s.account(row.ShareConfig)
-	if !localOnly {
-		token, err := s.vault.Get(shareKeyring, key)
-		if err != nil {
-			return errors.New("无法读取系统凭据，未撤销服务器授权")
+	return s.change(endpoint, func(d deviceShare) error {
+		if d.ID == "" {
+			return nil
 		}
-		if err := revokeShare(s.ctx, endpoint, token); err != nil {
+		if d.Enabled {
+			d.Enabled = false
+			if err := s.commit(endpoint, d.savedShare); err != nil {
+				return err
+			}
+		}
+		if !localOnly {
+			token, err := s.store.token(d.ShareConfig)
+			if err != nil {
+				return err
+			}
+			if err := web.RevokeWorker(s.ctx, endpoint, token); err != nil {
+				return err
+			}
+		}
+		if err := s.store.forget(d.ShareConfig); err != nil {
 			return err
 		}
-	}
-	if err := s.vault.Delete(shareKeyring, key); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		return fmt.Errorf("清除系统凭据失败 (%w)", err)
-	}
-	delete(s.saved, endpoint)
-	if err := s.persist(); err != nil {
-		s.saved[endpoint] = row
-		return err
-	}
-	return nil
-}
-
-func revokeShare(ctx context.Context, endpoint, token string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/api/v1/environments/worker-revoke", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := shareHTTP.Do(req)
-	if err != nil {
-		return errors.New("无法连接服务器撤销令牌，请稍后重试")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("服务器未确认撤销令牌 (HTTP %d)", resp.StatusCode)
-	}
-	return nil
-}
-
-func (s *SharingService) ChooseDirectory() (string, error) {
-	return wails.Get().Dialog.OpenFile().CanChooseDirectories(true).CanChooseFiles(false).PromptForSingleSelection()
-}
-
-func (s *SharingService) SetLoginStart(enabled bool) error {
-	if err := setLoginStart(s.directory, enabled); err != nil {
-		return err
-	}
-	s.notify()
-	return nil
+		return s.commit(endpoint, savedShare{})
+	})
 }

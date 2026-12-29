@@ -42,6 +42,11 @@ func startConnectedWorker(t *testing.T, s *Service, envID, workerRoot string) (s
 		t.Fatalf("unexpected pairing info = %#v (token len=%d)", info, len(token))
 	}
 
+	return token, connectWorkerWithToken(t, s, envID, workerRoot, token)
+}
+
+func connectWorkerWithToken(t *testing.T, s *Service, envID, workerRoot, token string) func() {
+	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", s.EnvManager().AcceptWorkerWebSocket)
 	srv := httptest.NewServer(mux)
@@ -93,16 +98,16 @@ func startConnectedWorker(t *testing.T, s *Service, envID, workerRoot string) (s
 		t.Fatalf("worker %s did not reach online status: %#v, ok=%v", envID, got, ok)
 	}
 
-	stop := func() {
+	stop := sync.OnceFunc(func() {
 		cancelWorker()
 		srv.Close()
 		select {
 		case <-workerDone:
 		case <-time.After(3 * time.Second):
 		}
-	}
+	})
 	t.Cleanup(stop)
-	return token, stop
+	return stop
 }
 
 func runLocalGit(t *testing.T, dir string, args ...string) {
@@ -217,7 +222,7 @@ func TestEnvironmentCRUDRedactionPairingAndEvents(t *testing.T) {
 	waitEnvEvent(env.EventStatusChanged, "gpu-box", env.StatusOnline)
 
 	// Rotate pairing token while preserving Name/DefaultCWD/AllowedRoots.
-	token2, rotatedInfo, err := s.CreateWorkerPairingToken(ctx, env.Config{ID: "gpu-box"})
+	token2, rotatedInfo, err := s.RotateWorkerToken(ctx, "gpu-box")
 	if err != nil {
 		t.Fatalf("rotate pairing token: %v", err)
 	}
@@ -1976,19 +1981,17 @@ func TestOpenFileLocalReturnsReadSeekerAndConcurrentPairingTokens(t *testing.T) 
 		t.Fatalf("seeked read = (%q, %v), want 6789", string(tail), err)
 	}
 
-	// Concurrent CreateWorkerPairingToken calls stay race-free and preserve metadata.
+	// Concurrent rotations stay race-free and preserve the initial metadata.
+	if _, _, err := s.CreateWorkerPairingToken(ctx, env.Config{ID: "race-worker", Name: "Race Worker", DefaultCWD: "/srv/race"}); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			cfg := env.Config{ID: "race-worker"}
-			if idx == 0 {
-				cfg.Name = "Race Worker"
-				cfg.DefaultCWD = "/srv/race"
-			}
-			tok, info, err := s.CreateWorkerPairingToken(ctx, cfg)
+			tok, info, err := s.RotateWorkerToken(ctx, "race-worker")
 			if err != nil {
 				errs <- err
 				return
@@ -2001,7 +2004,7 @@ func TestOpenFileLocalReturnsReadSeekerAndConcurrentPairingTokens(t *testing.T) 
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatalf("concurrent CreateWorkerPairingToken error: %v", err)
+		t.Fatalf("concurrent RotateWorkerToken error: %v", err)
 	}
 	info, ok := s.GetEnvironment("race-worker")
 	if !ok || !info.Config.HasToken() || info.DefaultCWD != "/srv/race" {

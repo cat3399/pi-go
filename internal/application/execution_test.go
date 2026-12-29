@@ -133,7 +133,7 @@ func TestDeletedEnvironmentSuspendsAllSessionExecution(t *testing.T) {
 	agentDir := s.AgentDir()
 	requireExecutionOK(t, s.Close(ctx))
 	reopened := projectTestService(t, local, agentDir)
-	startConnectedWorker(t, reopened, "work", remote)
+	token, _ := startConnectedWorker(t, reopened, "work", remote)
 	assertExecutionSuspended(t, reopened, st.SessionID)
 	_, err = reopened.Dispatch(ctx, st.SessionID, SwitchEnvironmentCommand{EnvironmentID: "work", CWD: remote})
 	requireExecutionOK(t, err)
@@ -144,7 +144,7 @@ func TestDeletedEnvironmentSuspendsAllSessionExecution(t *testing.T) {
 	}
 	requireExecutionOK(t, reopened.Close(ctx))
 	third := projectTestService(t, local, agentDir)
-	startConnectedWorker(t, third, "work", remote)
+	connectWorkerWithToken(t, third, "work", remote, token)
 	_, err = third.Dispatch(ctx, st.SessionID, BashCommand{Command: "pwd"})
 	requireExecutionOK(t, err)
 }

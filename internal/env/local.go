@@ -34,6 +34,30 @@ type LocalDriver struct {
 	fileIO          *localFileIO
 }
 
+// ValidateWorkerPaths checks the local paths exposed by a managed worker.
+// Use the same physical path restrictions as a live file operation.
+func ValidateWorkerPaths(ctx context.Context, cwd string, roots []string, shell string) error {
+	if !filepath.IsAbs(cwd) {
+		return fmt.Errorf("%w: expected an absolute working directory", ErrInvalidConfig)
+	}
+	for _, root := range roots {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("%w: expected an absolute root %q", ErrInvalidConfig, root)
+		}
+	}
+	local := NewLocalDriverWithRoots(Config{ID: LocalID}, roots)
+	defer local.Close()
+	for _, path := range append([]string{cwd}, roots...) {
+		if _, err := ResolveTarget(ctx, local, "", path); err != nil {
+			return err
+		}
+	}
+	if shell != "" && (!filepath.IsAbs(shell) || !executableAt(shell)) {
+		return fmt.Errorf("%w: invalid shell executable %q", ErrInvalidConfig, shell)
+	}
+	return nil
+}
+
 // NewLocalDriver creates an in-process LocalDriver.
 func NewLocalDriver(cfg Config) *LocalDriver {
 	var roots []string
