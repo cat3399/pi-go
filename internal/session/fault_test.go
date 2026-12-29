@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cat3399/pi-go/internal/agentmsg"
 	"github.com/cat3399/pi-go/internal/llm"
 )
 
@@ -652,20 +653,36 @@ func TestAppendCancellationWhileWaitingForWriterDoesNotWriteLater(t *testing.T) 
 
 func TestAppendCancellationAtStorageBoundaryIsRetryable(t *testing.T) {
 	t.Parallel()
-
-	storage := &fakeStorage{createCreated: true}
-	session := newFakeSession(t, storage, sequenceIDs("entry-1"))
-	ctx, cancel := context.WithCancel(context.Background())
-	storage.appendFunc = func(context.Context, []byte) (bool, error) {
-		cancel()
-		return false, context.Canceled
-	}
-	_, err := session.Append(ctx, mustUserMessage(t, "canceled", time.UnixMilli(1)), AppendOptions{})
-	if !errors.Is(err, ErrAppendCanceled) || errors.Is(err, ErrCommitUnknown) {
-		t.Fatalf("Append() error = %v, want retryable ErrAppendCanceled", err)
-	}
-	if len(session.Entries()) != 0 || session.Poisoned() {
-		t.Fatalf("pre-write cancellation changed state: entries=%d poisoned=%t", len(session.Entries()), session.Poisoned())
+	for _, kind := range []string{"llm", "bash", "payload", "batch"} {
+		t.Run(kind, func(t *testing.T) {
+			storage := &fakeStorage{createCreated: true}
+			session := newFakeSession(t, storage, sequenceIDs("one", "two", "retry"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			storage.appendFunc = func(context.Context, []byte) (bool, error) { cancel(); return false, context.Canceled }
+			var err error
+			payload := ThinkingLevelChangePayload{ThinkingLevel: "low"}
+			switch kind {
+			case "llm":
+				_, err = session.Append(ctx, mustUserMessage(t, "canceled", time.UnixMilli(1)), AppendOptions{})
+			case "bash":
+				_, err = session.AppendAgentMessage(ctx, agentmsg.BashExecution{Command: "pwd", At: time.UnixMilli(1)}, AppendOptions{})
+			case "payload":
+				_, err = session.AppendPayload(ctx, payload)
+			case "batch":
+				_, err = session.AppendPayloads(ctx, []EntryPayload{payload, payload})
+			}
+			if !errors.Is(err, ErrAppendCanceled) || !errors.Is(err, context.Canceled) || errors.Is(err, ErrCommitUnknown) || errors.Is(err, ErrStorage) {
+				t.Fatalf("expected retryable cancellation, got %v", err)
+			}
+			if len(session.Entries()) != 0 || session.Poisoned() {
+				t.Fatal("pre-write cancellation changed state")
+			}
+			storage.appendFunc = func(context.Context, []byte) (bool, error) { return true, nil }
+			if _, err := session.AppendPayload(t.Context(), payload); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+		})
 	}
 }
 

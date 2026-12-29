@@ -439,31 +439,19 @@ func (s *Session) compactionSnapshot(ctx context.Context, request CompactRequest
 }
 
 func (s *Session) commitCompaction(ctx context.Context, input SummaryInput, output SummaryOutput) (Entry, error) {
-	if err := s.acquireAppend(ctx); err != nil {
+	if err := s.beginAppend(ctx); err != nil {
 		return Entry{}, err
 	}
-	defer s.releaseAppend()
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return Entry{}, ErrClosed
-	}
-	if s.poisoned {
-		s.mu.Unlock()
-		return Entry{}, ErrPoisoned
-	}
+	defer s.endAppend()
 	if s.generation != input.Generation || s.leaf < 0 || s.entries[s.leaf].id != input.SelectedLeafID {
-		s.mu.Unlock()
 		return Entry{}, ErrCompactionConflict
 	}
 	entryID, err := s.nextEntryID()
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, err
 	}
 	timestamp := canonicalTime(s.runtime.now())
 	if timestamp.IsZero() || validateISOTime(timestamp) != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: compaction timestamp", ErrInvalidEntry)
 	}
 	firstKeptEntryID, tokensBefore := input.FirstKeptEntryID, input.TokensBefore
@@ -478,42 +466,13 @@ func (s *Session) commitCompaction(ctx context.Context, input SummaryInput, outp
 	}
 	raw, err := encodeCompactionEntry(entryID, input.SelectedLeafID, timestamp, payload)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: encode compaction: %w", ErrInvalidEntry, err)
 	}
 	entry, err := decodeEntry(raw)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: decode compaction: %w", ErrInvalidEntry, err)
 	}
-	appendBytes := make([]byte, 0, len(raw)+2)
-	if s.needsSeparator {
-		appendBytes = append(appendBytes, '\n')
-	}
-	appendBytes = append(appendBytes, raw...)
-	appendBytes = append(appendBytes, '\n')
-	path := s.path
-	s.mu.Unlock()
-
-	started, err := s.storage.append(ctx, path, appendBytes)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if started {
-			s.poisoned = true
-			return Entry{}, fmt.Errorf("%w: %w", ErrCommitUnknown, err)
-		}
-		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
-			return Entry{}, fmt.Errorf("%w: %w", ErrAppendCanceled, err)
-		}
-		return Entry{}, fmt.Errorf("%w: append compaction %s: %w", ErrStorage, path, err)
-	}
-	s.entries = append(s.entries, entry)
-	s.leaf = len(s.entries) - 1
-	s.byID[entry.id] = s.leaf
-	s.needsSeparator = false
-	s.generation++
-	return entry.clone(), nil
+	return s.commitEntryLocked(ctx, entry)
 }
 
 func cloneSummaryOutput(value SummaryOutput) SummaryOutput {

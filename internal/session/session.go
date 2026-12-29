@@ -491,44 +491,35 @@ func applyContextSettings(context *Context, entry Entry) {
 // Append ignores later cancellation and synchronously returns the settled
 // durable result (success or ErrCommitUnknown).
 func (s *Session) Append(ctx context.Context, message llm.ConversationMessage, options AppendOptions) (Entry, error) {
+	return s.appendMessage(ctx, func() (json.RawMessage, error) {
+		if err := llm.ValidateConversationMessage(message); err != nil {
+			return nil, err
+		}
+		return encodeMessage(message, options)
+	})
+}
+
+func (s *Session) appendMessage(ctx context.Context, encode func() (json.RawMessage, error)) (Entry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.acquireAppend(ctx); err != nil {
+	if err := s.beginAppend(ctx); err != nil {
 		return Entry{}, err
 	}
-	defer s.releaseAppend()
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return Entry{}, ErrClosed
-	}
-	if s.poisoned {
-		s.mu.Unlock()
-		return Entry{}, ErrPoisoned
-	}
-	if err := llm.ValidateConversationMessage(message); err != nil {
-		s.mu.Unlock()
-		return Entry{}, err
-	}
-	messageJSON, err := encodeMessage(message, options)
+	defer s.endAppend()
+	messageJSON, err := encode()
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, err
 	}
 	entryID, err := s.nextEntryID()
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, err
 	}
 	timestamp := canonicalTime(s.runtime.now())
 	if timestamp.IsZero() {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: zero entry timestamp", ErrInvalidEntry)
 	}
 	if err := validateISOTime(timestamp); err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: entry timestamp: %v", ErrInvalidEntry, err)
 	}
 
@@ -539,7 +530,6 @@ func (s *Session) Append(ctx context.Context, message llm.ConversationMessage, o
 	}
 	raw, err := encodeMessageEntry(entryID, parentID, hasParent, timestamp, messageJSON)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: encode entry: %w", ErrInvalidEntry, err)
 	}
 	// Build the in-memory value from the exact bytes that will be committed.
@@ -547,37 +537,9 @@ func (s *Session) Append(ctx context.Context, message llm.ConversationMessage, o
 	// and after reopen.
 	entry, err := decodeEntry(raw)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: decode encoded entry: %w", ErrInvalidEntry, err)
 	}
-	appendBytes := make([]byte, 0, len(raw)+2)
-	if s.needsSeparator {
-		appendBytes = append(appendBytes, '\n')
-	}
-	appendBytes = append(appendBytes, raw...)
-	appendBytes = append(appendBytes, '\n')
-	s.mu.Unlock()
-
-	started, err := s.storage.append(ctx, s.path, appendBytes)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if started {
-			s.poisoned = true
-			return Entry{}, fmt.Errorf("%w: %w", ErrCommitUnknown, err)
-		}
-		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
-			return Entry{}, fmt.Errorf("%w: %w", ErrAppendCanceled, err)
-		}
-		return Entry{}, fmt.Errorf("%w: append %s: %w", ErrStorage, s.path, err)
-	}
-
-	s.entries = append(s.entries, entry)
-	s.leaf = len(s.entries) - 1
-	s.byID[entry.id] = s.leaf
-	s.needsSeparator = false
-	s.generation++
-	return entry.clone(), nil
+	return s.commitEntryLocked(ctx, entry)
 }
 
 // AppendPayload appends one non-message member of pi's v3 SessionEntry union.
@@ -606,20 +568,10 @@ func (s *Session) AppendPayloads(ctx context.Context, payloads []EntryPayload) (
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.acquireAppend(ctx); err != nil {
+	if err := s.beginAppend(ctx); err != nil {
 		return nil, err
 	}
-	defer s.releaseAppend()
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, ErrClosed
-	}
-	if s.poisoned {
-		s.mu.Unlock()
-		return nil, ErrPoisoned
-	}
+	defer s.endAppend()
 	entries := make([]Entry, 0, len(payloads))
 	reserved := make(map[string]struct{}, len(payloads))
 	parentID := ""
@@ -627,16 +579,11 @@ func (s *Session) AppendPayloads(ctx context.Context, payloads []EntryPayload) (
 	if hasParent {
 		parentID = s.entries[s.leaf].id
 	}
-	appendBytes := make([]byte, 0, len(payloads)*128)
-	if s.needsSeparator {
-		appendBytes = append(appendBytes, '\n')
-	}
 	for _, payload := range payloads {
 		var entryID string
 		for attempt := 0; attempt < entryIDAttempts; attempt++ {
 			candidate, err := s.nextEntryID()
 			if err != nil {
-				s.mu.Unlock()
 				return nil, err
 			}
 			if _, duplicate := reserved[candidate]; !duplicate {
@@ -646,56 +593,27 @@ func (s *Session) AppendPayloads(ctx context.Context, payloads []EntryPayload) (
 			}
 		}
 		if entryID == "" {
-			s.mu.Unlock()
 			return nil, ErrEntryIDExhausted
 		}
 		timestamp := canonicalTime(s.runtime.now())
 		if timestamp.IsZero() || validateISOTime(timestamp) != nil {
-			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: invalid entry timestamp", ErrInvalidEntry)
 		}
 		raw, err := encodePayloadEntry(entryID, parentID, hasParent, timestamp, payload.CloneEntryPayload())
 		if err != nil {
-			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: encode payload: %w", ErrInvalidEntry, err)
 		}
 		entry, err := decodeEntry(raw)
 		if err != nil {
-			s.mu.Unlock()
 			return nil, fmt.Errorf("%w: decode payload: %w", ErrInvalidEntry, err)
 		}
 		entries = append(entries, entry)
-		appendBytes = append(appendBytes, raw...)
-		appendBytes = append(appendBytes, '\n')
 		parentID, hasParent = entryID, true
 	}
-	s.mu.Unlock()
-
-	started, err := s.storage.append(ctx, s.path, appendBytes)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if started {
-			s.poisoned = true
-			return nil, fmt.Errorf("%w: %w", ErrCommitUnknown, err)
-		}
-		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
-			return nil, fmt.Errorf("%w: %w", ErrAppendCanceled, err)
-		}
-		return nil, fmt.Errorf("%w: append %s: %w", ErrStorage, s.path, err)
+	if err := s.commitEntriesLocked(ctx, entries); err != nil {
+		return nil, err
 	}
-	for _, entry := range entries {
-		s.entries = append(s.entries, entry)
-		s.leaf = len(s.entries) - 1
-		s.byID[entry.id] = s.leaf
-	}
-	s.needsSeparator = false
-	s.generation++
-	result := make([]Entry, len(entries))
-	for index := range entries {
-		result[index] = entries[index].clone()
-	}
-	return result, nil
+	return cloneEntries(entries), nil
 }
 
 // AppendPayloadAt appends a non-message entry with an explicit parent and only
@@ -723,27 +641,16 @@ func (s *Session) appendGeneratedPayload(ctx context.Context, selectedParent *st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := s.acquireAppend(ctx); err != nil {
+	if err := s.beginAppend(ctx); err != nil {
 		return Entry{}, err
 	}
-	defer s.releaseAppend()
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return Entry{}, ErrClosed
-	}
-	if s.poisoned {
-		s.mu.Unlock()
-		return Entry{}, ErrPoisoned
-	}
+	defer s.endAppend()
 	entryID, err := s.nextEntryID()
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, err
 	}
 	timestamp := canonicalTime(s.runtime.now())
 	if timestamp.IsZero() || validateISOTime(timestamp) != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: invalid entry timestamp", ErrInvalidEntry)
 	}
 	parentID := ""
@@ -751,7 +658,6 @@ func (s *Session) appendGeneratedPayload(ctx context.Context, selectedParent *st
 	if explicitParent {
 		if selectedParent != nil {
 			if _, ok := s.byID[*selectedParent]; !ok {
-				s.mu.Unlock()
 				return Entry{}, fmt.Errorf("%w: %s", ErrEntryNotFound, *selectedParent)
 			}
 			parentID, hasParent = *selectedParent, true
@@ -761,45 +667,17 @@ func (s *Session) appendGeneratedPayload(ctx context.Context, selectedParent *st
 	}
 	payload, err := build(entryID)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, err
 	}
 	raw, err := encodePayloadEntry(entryID, parentID, hasParent, timestamp, payload.CloneEntryPayload())
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: encode payload: %w", ErrInvalidEntry, err)
 	}
 	entry, err := decodeEntry(raw)
 	if err != nil {
-		s.mu.Unlock()
 		return Entry{}, fmt.Errorf("%w: decode payload: %w", ErrInvalidEntry, err)
 	}
-	appendBytes := make([]byte, 0, len(raw)+2)
-	if s.needsSeparator {
-		appendBytes = append(appendBytes, '\n')
-	}
-	appendBytes = append(appendBytes, raw...)
-	appendBytes = append(appendBytes, '\n')
-	s.mu.Unlock()
-	started, err := s.storage.append(ctx, s.path, appendBytes)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		if started {
-			s.poisoned = true
-			return Entry{}, fmt.Errorf("%w: %w", ErrCommitUnknown, err)
-		}
-		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
-			return Entry{}, fmt.Errorf("%w: %w", ErrAppendCanceled, err)
-		}
-		return Entry{}, fmt.Errorf("%w: append %s: %w", ErrStorage, s.path, err)
-	}
-	s.entries = append(s.entries, entry)
-	s.leaf = len(s.entries) - 1
-	s.byID[entry.id] = s.leaf
-	s.needsSeparator = false
-	s.generation++
-	return entry.clone(), nil
+	return s.commitEntryLocked(ctx, entry)
 }
 
 // AppendAgentMessage is the v3 `type:"message"` boundary. It persists the
@@ -812,75 +690,77 @@ func (s *Session) AppendAgentMessage(ctx context.Context, message agentmsg.Messa
 	if standard, ok := message.(agentmsg.LLM); ok {
 		return s.Append(ctx, standard.Conversation(), options)
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	return s.appendMessage(ctx, func() (json.RawMessage, error) { return encodeAgentMessage(message) })
+}
+
+// The append gate serializes writers and Close. Readers can still see the
+// last committed generation while a write is in progress.
+func (s *Session) beginAppend(ctx context.Context) error {
 	if err := s.acquireAppend(ctx); err != nil {
-		return Entry{}, err
+		return err
 	}
-	defer s.releaseAppend()
 	s.mu.Lock()
 	if s.closed {
-		s.mu.Unlock()
-		return Entry{}, ErrClosed
+		s.endAppend()
+		return ErrClosed
 	}
 	if s.poisoned {
-		s.mu.Unlock()
-		return Entry{}, ErrPoisoned
+		s.endAppend()
+		return ErrPoisoned
 	}
-	messageJSON, err := encodeAgentMessage(message)
-	if err != nil {
-		s.mu.Unlock()
-		return Entry{}, err
-	}
-	entryID, err := s.nextEntryID()
-	if err != nil {
-		s.mu.Unlock()
-		return Entry{}, err
-	}
-	timestamp := canonicalTime(s.runtime.now())
-	if timestamp.IsZero() || validateISOTime(timestamp) != nil {
-		s.mu.Unlock()
-		return Entry{}, fmt.Errorf("%w: invalid entry timestamp", ErrInvalidEntry)
-	}
-	parentID := ""
-	hasParent := s.leaf >= 0
-	if hasParent {
-		parentID = s.entries[s.leaf].id
-	}
-	raw, err := encodeMessageEntry(entryID, parentID, hasParent, timestamp, messageJSON)
-	if err != nil {
-		s.mu.Unlock()
-		return Entry{}, err
-	}
-	entry, err := decodeEntry(raw)
-	if err != nil {
-		s.mu.Unlock()
-		return Entry{}, err
-	}
-	appendBytes := make([]byte, 0, len(raw)+2)
-	if s.needsSeparator {
-		appendBytes = append(appendBytes, '\n')
-	}
-	appendBytes = append(appendBytes, raw...)
-	appendBytes = append(appendBytes, '\n')
+	return nil
+}
+
+func (s *Session) endAppend() {
 	s.mu.Unlock()
-	started, err := s.storage.append(ctx, s.path, appendBytes)
+	s.releaseAppend()
+}
+
+func (s *Session) commitEntryLocked(ctx context.Context, entry Entry) (Entry, error) {
+	if err := s.commitEntriesLocked(ctx, []Entry{entry}); err != nil {
+		return Entry{}, err
+	}
+	return entry.clone(), nil
+}
+
+// commitEntriesLocked writes one complete JSONL batch, then advances the
+// in-memory index exactly once. A write that started must settle even if
+// the request is cancelled.
+func (s *Session) commitEntriesLocked(ctx context.Context, entries []Entry) error {
+	size := 1
+	for _, entry := range entries {
+		size += len(entry.raw) + 1
+	}
+	data := make([]byte, 0, size)
+	if s.needsSeparator {
+		data = append(data, '\n')
+	}
+	for _, entry := range entries {
+		data = append(data, entry.raw...)
+		data = append(data, '\n')
+	}
+	path := s.path
+	s.mu.Unlock()
+	started, err := s.storage.append(ctx, path, data)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err != nil {
 		if started {
 			s.poisoned = true
-			return Entry{}, fmt.Errorf("%w: %w", ErrCommitUnknown, err)
+			return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
 		}
-		return Entry{}, fmt.Errorf("%w: append: %w", ErrStorage, err)
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+			return fmt.Errorf("%w: %w", ErrAppendCanceled, err)
+		}
+		return fmt.Errorf("%w: append %s: %w", ErrStorage, path, err)
 	}
-	s.entries = append(s.entries, entry)
+	for _, entry := range entries {
+		s.byID[entry.id] = len(s.entries)
+		s.entries = append(s.entries, entry)
+	}
 	s.leaf = len(s.entries) - 1
-	s.byID[entry.id] = s.leaf
 	s.needsSeparator = false
 	s.generation++
-	return entry.clone(), nil
+	return nil
 }
 
 func (s *Session) Poisoned() bool {
