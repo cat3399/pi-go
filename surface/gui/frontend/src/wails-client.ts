@@ -44,6 +44,7 @@ import type {
 import {
   BrowserRemoteTransport,
   RemoteApplicationClient,
+  normalizeRemoteEndpoint,
   encodeUploadFiles,
   isRemoteEnvironment,
   normalizeEnvironmentId,
@@ -116,8 +117,22 @@ class GUIRemoteTransport extends BrowserRemoteTransport {
   }
 }
 
-export function createGUIRemoteClient(endpoint: string): ApplicationClient {
-  return new RemoteApplicationClient(endpoint, new GUIRemoteTransport());
+// Preserve the login in memory while changing views. Background device
+// sharing only retains its own worker credential in the native vault.
+const remoteClients = new Map<string, RemoteApplicationClient>();
+
+export function createGUIRemoteClient(endpoint: string): RemoteApplicationClient {
+  const key = normalizeRemoteEndpoint(endpoint);
+  let client = remoteClients.get(key);
+  if (!client) {
+    client = new RemoteApplicationClient(key, new GUIRemoteTransport());
+    remoteClients.set(key, client);
+  }
+  return client;
+}
+
+export function forgetGUIRemoteClient(endpoint: string) {
+  remoteClients.delete(normalizeRemoteEndpoint(endpoint));
 }
 
 export class WailsApplicationClient implements ApplicationClient {

@@ -13,7 +13,7 @@ pi-go 将控制面（Core）与执行面（Environment）分离：会话历史�
 | `local` | 本机默认执行环境（内置，不可删除） | 无 | 进程内直调 |
 | `ssh` | 远端 Linux/macOS 服务器 | 常规 `sshd`，**无需预装 pi-go 或 ACP** | 持久 SSH 连接池（复用 `~/.ssh/config`、SSH Agent、密钥或密码）、SFTP v3 与 POSIX shell 回退 |
 | `docker` | 本地或指定 Docker Host 上的容器 | 容器可执行 `exec`，**无需预装 pi-go 或 ACP** | `docker exec` 命令/PTY 与流式文件传输 |
-| `worker` | 位于 NAT 或内网、无法正向直连的机器 | 运行单二进制 `pi-go worker`（无凭据、无会话落盘） | 反向长连 WebSocket 多路复用流 + 配对令牌鉴权 |
+| `worker` | 位于 NAT 或内网、无法正向直连的机器 | 桌面端[共享本机](gui.md#多执行环境与-worker-边界)或运行 `pi-go worker` | 反向 WebSocket 长连与配对令牌 |
 
 SSH 与 Docker 采用按需懒连接、连接池复用与空闲回收；空闲回收计入活跃命令与 PTY 引用计数，不会误断挂载着活跃终端的连接。会话目录、概览与环境列表读取不触发远端网络 I/O。
 
@@ -41,7 +41,7 @@ SSH 与 Docker 采用按需懒连接、连接池复用与空闲回收；空闲�
 - **凭据不外流**：非 `local` 驱动严禁继承控制面进程 `os.Environ()`（如 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`PI_GO_WEB_PASSWORD`），仅使用目标机自身环境与该环境配置中显式声明的环境变量；非 `local` 的 `shellPath` 与 `commandPrefix` 同样按环境独立配置。
 - **跨 OS 路径与分桶**：非 `local` 路径按目标环境的 `PathStyle`（POSIX/Windows）做词法规范化，物理校验交由对应驱动完成。`local` 会话沿用 `--<编码路径>--` 分桶与裸路径 `trust.json` 键；非 `local` 会话使用 `--env-<id>--<编码路径>--` 分桶与 `env:<id>:<path>` 信任键，不同环境的同名路径互不冲突。
 - **输出归档**。远端命令和终端日志保存在 Core，读取方式与限制见[控制面工具](tools.md#控制面工具-pi-go)。
-- **命令中断**。取消命令时驱动尝试清理远端进程树。断连后不会自动重放命令，恢复前应确认执行结果。`worker` 的 `AllowedRoots` 同时受 Hub 配置与启动参数约束。
+- **命令中断**。取消命令时驱动尝试清理远端进程树。断连后不会自动重放命令，恢复前应确认执行结果。Worker 两端的根目录限制适用于文件接口和命令启动目录。命令以本机用户权限运行。
 
 ## 外部 ACP 后端的多环境协作
 
@@ -72,7 +72,7 @@ pi-go env exec dev-linux --cwd /srv/app -- go test ./...
 pi-go env read dev-linux /srv/app/README.md --offset 1 --limit 80
 pi-go env cp local:./artifact.tar.gz dev-linux:/tmp/artifact.tar.gz
 
-# 反向长连 Worker（在位于 NAT/内网的目标机器上运行；token 由 Web Hub 设置页生成）
+# 在服务器「设置 → 执行环境 → 配对 Worker」复制配对信息或命令，供目标机器使用
 pi-go worker --hub https://hub.example.com --token "$PI_WORKER_TOKEN" \
   --id mac-workstation --note "本机工作站（含已授权 gh/kubectl）" --root /Users/dev/projects
 ```

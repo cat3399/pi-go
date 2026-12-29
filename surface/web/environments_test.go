@@ -957,3 +957,60 @@ func TestWindowsQueryPathPreservedAndNonLocalCWDValidateSkipsHostStat(t *testing
 		}
 	}
 }
+
+func TestDesktopWorkerRegistrationAndRevocation(t *testing.T) {
+	s := testService(t, app.ProductionConfig{AgentDir: t.TempDir(), WorkingDir: t.TempDir(), Environment: []string{}}, nil)
+	server, err := New(Options{Application: s, Password: "test-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := httptest.NewServer(server.Handler())
+	defer h.Close()
+	post := func(path, token string, body any, want int) []byte {
+		t.Helper()
+		resp, data := doAuthedJSON(t, h.Client(), "POST", h.URL+"/api/v1/"+path, token, body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s = %d, want %d", path, resp.StatusCode, want)
+		}
+		return data
+	}
+	const register = "environments/worker-register"
+	const revoke = "environments/worker-revoke"
+	var login authStatusResponse
+	if err := json.Unmarshal(post("auth/login", "", map[string]string{"passwordHash": passwordHash("test-password")}, 200), &login); err != nil {
+		t.Fatal(err)
+	}
+	cfg := env.Config{ID: "laptop"}
+	post(register, "", cfg, 401)
+	post(revoke, login.Token, nil, 401)
+	var first, second struct {
+		Token string   `json:"token"`
+		Env   env.Info `json:"environment"`
+	}
+	if err := json.Unmarshal(post(register, login.Token, cfg, 200), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(post(register, login.Token, cfg, 200), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.Env.ID != "laptop" || second.Env.ID != "laptop-2" || first.Token == second.Token || second.Env.Config.Worker.TokenHash != "" {
+		t.Fatal("registration did not isolate devices")
+	}
+	post(register, first.Token, cfg, 401)
+	post(revoke, "", nil, 401)
+	post(revoke, first.Token, map[string]string{"id": second.Env.ID}, http.StatusNoContent)
+	post(revoke, first.Token, nil, 401)
+	info, ok := s.GetEnvironment(first.Env.ID)
+	if !ok || info.Config.HasToken() {
+		t.Fatal("expected retained record without credential")
+	}
+	info, ok = s.GetEnvironment(second.Env.ID)
+	if !ok || !info.Config.HasToken() {
+		t.Fatal("revoke changed another device")
+	}
+	_, _, err = s.CreateWorkerPairingToken(t.Context(), env.Config{ID: second.Env.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(revoke, second.Token, nil, 401)
+}

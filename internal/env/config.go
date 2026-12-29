@@ -306,6 +306,22 @@ func writeEnvironmentsFileLocked(agentDir string, payload []byte) error {
 // the latest on-disk environments.json, applies ONLY cfg's upsert by ID (leaving
 // other IDs untouched), and atomically writes the merged file with 0600 mode.
 func UpsertConfigOnDisk(agentDir string, cfg Config) error {
+	return writeConfigOnDisk(agentDir, cfg, upsertConfig, "")
+}
+
+var errWorkerIDTaken = errors.New("worker id already registered")
+
+type configWrite uint8
+
+const (
+	upsertConfig configWrite = iota
+	registerWorker
+	revokeWorker
+)
+
+// Check the disk copy under the same lock as the write. Other processes may
+// have registered a device or rotated a token since this manager was opened.
+func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHash string) error {
 	agentDir = strings.TrimSpace(agentDir)
 	if agentDir == "" {
 		return nil
@@ -332,11 +348,32 @@ func UpsertConfigOnDisk(agentDir string, cfg Config) error {
 		return err
 	}
 	merged := make([]rawConfigRecord, 0, len(records)+1)
+	found := false
 	for _, rec := range records {
 		if rec.id == c.ID {
+			found = true
+			switch mode {
+			case registerWorker:
+				return errWorkerIDTaken
+			case revokeWorker:
+				var current Config
+				if json.Unmarshal(rec.raw, &current) != nil || current.Driver != DriverWorker ||
+					current.Worker == nil || current.Worker.TokenHash != previousHash {
+					return ErrAccessDenied
+				}
+				current.Worker.TokenHash = ""
+				clearDerivedSecretFlags(&current)
+				encoded, err = json.Marshal(current)
+				if err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		merged = append(merged, rec)
+	}
+	if mode == revokeWorker && !found {
+		return ErrAccessDenied
 	}
 	merged = append(merged, rawConfigRecord{id: c.ID, raw: encoded})
 

@@ -1623,3 +1623,54 @@ func TestWorkerDriverAttachSendsConfigUpdateBeforePublishingConn(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerRegistrationAvoidsStaleAndConcurrentIdentityCollisions(t *testing.T) {
+	dir := t.TempDir()
+	manager := func() *Manager {
+		m, err := NewManager(ManagerOptions{AgentDir: dir, IdleTimeout: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		return m
+	}
+	a, b := manager(), manager()
+	old, first, err := a.RegisterWorker("lab")
+	if err != nil || first.ID != "lab" {
+		t.Fatalf("worker %s: %v", first.ID, err)
+	}
+	_, second, err := b.RegisterWorker("lab")
+	if err != nil || second.ID != "lab-2" {
+		t.Fatalf("worker %s: %v", second.ID, err)
+	}
+	newToken, err := b.CreatePairingToken("lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RevokeWorker(old); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("stale revocation: %v", err)
+	}
+	seen := make(chan string, 8)
+	for i := range 8 {
+		go func() {
+			m := []*Manager{a, b}[i%2]
+			_, info, err := m.RegisterWorker(strings.Repeat("a", 64))
+			if err != nil {
+				t.Error(err)
+			}
+			seen <- info.ID
+		}()
+	}
+	unique := map[string]bool{}
+	for range 8 {
+		id := <-seen
+		if unique[id] || ValidateID(id) != nil {
+			t.Errorf("invalid or repeated id %q", id)
+		}
+		unique[id] = true
+	}
+	check := manager()
+	if id, _ := check.matchWorkerToken(newToken); id != first.ID {
+		t.Fatal("new pairing was overwritten")
+	}
+}

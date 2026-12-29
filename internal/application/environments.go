@@ -121,6 +121,24 @@ func (s *Service) CreateWorkerPairingToken(ctx context.Context, cfg env.Config) 
 	return s.envs.SaveAndCreatePairingToken(cfg)
 }
 
+func (s *Service) RegisterWorker(ctx context.Context, preferredID string) (string, env.Info, error) {
+	s.envConfigMu.Lock()
+	defer s.envConfigMu.Unlock()
+	if err := normalizeContext(ctx).Err(); err != nil {
+		return "", env.Info{}, err
+	}
+	return s.envs.RegisterWorker(preferredID)
+}
+
+func (s *Service) RevokeWorker(ctx context.Context, token string) error {
+	s.envConfigMu.Lock()
+	defer s.envConfigMu.Unlock()
+	if err := normalizeContext(ctx).Err(); err != nil {
+		return err
+	}
+	return s.envs.RevokeWorker(token)
+}
+
 func externalEnvironmentOffline(envs *env.Manager, activeEnvID string) bool {
 	normID := env.NormalizeID(activeEnvID)
 	if envs == nil || normID == env.LocalID {

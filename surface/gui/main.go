@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	coreapp "github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/product"
@@ -25,6 +26,7 @@ type launchOptions struct {
 	docsDir         string
 	defaultRemote   string
 	devToolsEnabled bool
+	background      bool
 }
 
 func desktopFlags(options *launchOptions, output io.Writer) *flag.FlagSet {
@@ -34,6 +36,7 @@ func desktopFlags(options *launchOptions, output io.Writer) *flag.FlagSet {
 	flags.StringVar(&options.agentDir, "agent-dir", "", "pi-go agent directory")
 	flags.StringVar(&options.docsDir, "docs-dir", "", "pi-go documentation directory override")
 	flags.StringVar(&options.defaultRemote, "remote", "", "initial remote pi-go endpoint")
+	flags.BoolVar(&options.background, "background", false, "start in the background while sharing this device")
 	flags.BoolVar(&options.devToolsEnabled, "devtools", false, "enable WebView developer tools")
 	return flags
 }
@@ -95,22 +98,31 @@ func desktopProductionConfig(options launchOptions) coreapp.ProductionConfig {
 func openDesktop(options launchOptions) error {
 	bridge := NewGUIBridge(desktopProductionConfig(options), options.defaultRemote, product.Version)
 
+	dir, err := product.ResolveAgentDirectory(options.agentDir, options.cwd, nil)
+	if err != nil {
+		return err
+	}
+	shares := newSharingService(dir)
+	var mainWindow atomic.Pointer[wails.WebviewWindow]
 	application := wails.New(wails.Options{
+		SingleInstance: &wails.SingleInstanceOptions{
+			UniqueID:               desktopID(dir),
+			OnSecondInstanceLaunch: func(wails.SecondInstanceData) { showDesktop(mainWindow.Load()) },
+		},
 		Name:        product.Name,
 		Description: "pi-go desktop agent",
 		Services: []wails.Service{
 			wails.NewService(bridge),
+			wails.NewService(shares),
 			wails.NewService(NewUpdateBridge()),
 		},
 		Assets: wails.AssetOptions{
 			Handler: wails.AssetFileServerFS(frontendAssets),
 		},
-		Mac: wails.MacOptions{
-			ApplicationShouldTerminateAfterLastWindowClosed: true,
-		},
 	})
 
-	application.Window.NewWithOptions(wails.WebviewWindowOptions{
+	window := application.Window.NewWithOptions(wails.WebviewWindowOptions{
+		Hidden:           options.background,
 		Title:            product.Name,
 		Width:            1253,
 		Height:           760,
@@ -123,5 +135,7 @@ func openDesktop(options launchOptions) error {
 		},
 	})
 
+	mainWindow.Store(window)
+	installSharingTray(application, window, shares, options.background)
 	return application.Run()
 }

@@ -19,7 +19,9 @@ func environmentRoutes(mux *http.ServeMux, api application.API, workerWS http.Ha
 	mux.HandleFunc("DELETE /api/v1/environments/{id}", handleEnvironmentDelete(api))
 	mux.HandleFunc("POST /api/v1/environments/{id}/test", handleEnvironmentTestByID(api))
 	mux.HandleFunc("POST /api/v1/environments/test", handleEnvironmentTestConfig(api))
-	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api))
+	mux.HandleFunc("POST /api/v1/environments/worker-token", handleWorkerPairingToken(api, false))
+	mux.HandleFunc("POST /api/v1/environments/worker-register", handleWorkerPairingToken(api, true))
+	mux.HandleFunc("POST /api/v1/environments/worker-revoke", handleWorkerRevoke(api))
 	mux.HandleFunc("GET /api/v1/environments/worker-ws", handleWorkerWebSocket(api, workerWS))
 }
 
@@ -107,7 +109,7 @@ func handleEnvironmentTestConfig(api application.API) http.HandlerFunc {
 	}
 }
 
-func handleWorkerPairingToken(api application.API) http.HandlerFunc {
+func handleWorkerPairingToken(api application.API, register bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		body, err := readRequestBody(writer, request)
 		if err != nil {
@@ -119,12 +121,37 @@ func handleWorkerPairingToken(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, fmt.Errorf("invalid JSON: %w", err))
 			return
 		}
-		token, info, err := api.CreateWorkerPairingToken(request.Context(), cfg)
+		var token string
+		var info env.Info
+		if register {
+			token, info, err = api.RegisterWorker(request.Context(), cfg.ID)
+		} else {
+			token, info, err = api.CreateWorkerPairingToken(request.Context(), cfg)
+		}
 		if err != nil {
 			writeEnvironmentError(writer, err)
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"token": token, "environment": info})
+	}
+}
+
+func handleWorkerRevoke(api application.API) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		if !strings.EqualFold(scheme, "Bearer") || token == "" {
+			writeAPIError(w, http.StatusUnauthorized, env.ErrAccessDenied)
+			return
+		}
+		if err := api.RevokeWorker(r.Context(), token); err != nil {
+			if errors.Is(err, env.ErrAccessDenied) {
+				writeAPIError(w, http.StatusUnauthorized, err)
+				return
+			}
+			writeEnvironmentError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

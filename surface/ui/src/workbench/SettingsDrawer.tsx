@@ -5,6 +5,8 @@ import { useDialogFocus } from "../primitives/useDialogFocus";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
 import type { RemoteConnection } from "../remote-connections";
+import type { HostSharing } from "../host-sharing";
+import { ShareManager, ShareOptions, ShareRow, useSharing } from "./DeviceSharing";
 import type { HostUpdater } from "../host-update";
 import { HostUpdatePanel } from "./HostUpdatePanel";
 import { useBackNavigation } from "../primitives/useBackNavigation";
@@ -24,6 +26,7 @@ interface SettingsDrawerProps {
   nodes: RemoteConnection[];
   version: string;
   hostUpdater?: HostUpdater;
+  hostSharing?: HostSharing;
   localAvailable: boolean;
   localError?: string;
   hostKind: "desktop" | "web" | "mobile";
@@ -45,6 +48,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [removingEndpoint, setRemovingEndpoint] = useState("");
   const [error, setError] = useState("");
   const [page, setPage] = useState<"connection" | "environments" | "agents" | "models" | "translation" | "input" | "about">("connection");
+  const shares = useSharing(props.open && page === "connection" ? props.hostSharing : undefined);
+  const [unpairOnRemove, setUnpairOnRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const nodes = props.hostSharing && props.kind === "remote" && props.endpoint &&
+    !props.nodes.some(node => node.endpoint === props.endpoint)
+    ? [...props.nodes, { endpoint: props.endpoint, name: props.endpoint }] : props.nodes;
   const dialogRef = useRef<HTMLElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   const removeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -64,17 +73,34 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     removeButtonRef.current?.focus();
   };
 
+  const remove = async (target: string) => {
+    setRemoving(true);
+    try {
+      if (unpairOnRemove && shares.find(target)) await props.hostSharing?.unpair(target, false);
+      props.onRemoveRemote(target);
+      setRemovingEndpoint("");
+      if (editingEndpoint === target) {
+        setEditingEndpoint(undefined);
+        setName("");
+        setEndpoint("");
+      }
+    } catch (e) {
+      shares.setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoving(false);
+    }
+  };
   const remoteOnly = props.hostKind !== "desktop";
   const remoteLabel = props.hostKind === "mobile"
     ? "Agent Core 地址"
     : props.hostKind === "web"
       ? "Web 服务地址"
-      : "远程桌面端";
+      : "服务器地址";
   const remoteDescription = props.hostKind === "web"
     ? "连接提供当前工作区的 pi-go Web API。"
     : props.hostKind === "mobile"
       ? "连接运行 pi-go Web API 的设备。"
-      : "连接另一台 pi-go 桌面端，与 WebUI 使用同一套远程协议。";
+      : "输入 pi-go 服务器地址，连接后可选择共享本机。";
 
   const connectRemote = (event: FormEvent) => {
     event.preventDefault();
@@ -167,11 +193,13 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       </aside>
 
       <main className="pi-settings-content">
-        {page === "connection" ? (
+        {page === "connection" && shares.managed && shares.host ? (
+          <ShareManager key={shares.managed.endpoint} device={shares.managed} host={shares.host} shares={shares} />
+        ) : page === "connection" ? (
           <>
             <h1>连接</h1>
             <section className="pi-settings-content-section">
-              <h2>Agent Core</h2>
+              <h2>{props.hostSharing ? "服务器" : "Agent Core"}</h2>
               <div className="pi-settings-card">
                 {props.hostKind === "desktop" && (
                   <button
@@ -182,14 +210,14 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   >
                     <span className="pi-settings-item-icon"><Settings size={17} /></span>
                     <span>
-                      <strong>此设备</strong>
-                      <small>使用桌面端内嵌的完整 pi-go Agent Core</small>
+                      <strong>本地模式</strong>
+                      <small>使用此设备运行的 pi-go</small>
                     </span>
                     <span className="pi-selection-dot" aria-hidden="true" />
                   </button>
                 )}
                 {props.hostKind === "desktop" && props.localError && <p className="pi-settings-error">{props.localError}</p>}
-                {props.nodes.map((node) => (
+                {nodes.map((node) => (
                   <div
                     className={`pi-saved-connection ${removingEndpoint === node.endpoint ? "is-removing" : ""}`}
                     key={node.endpoint}
@@ -235,38 +263,38 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                       aria-expanded={removingEndpoint === node.endpoint}
                       title="移除保存的节点"
                       onClick={(event) => {
+                        setUnpairOnRemove(false);
                         removeButtonRef.current = event.currentTarget;
                         setRemovingEndpoint(node.endpoint);
                       }}
                     ><Trash2 size={15} /></button>
-                    {removingEndpoint === node.endpoint && (
-                      <InlineConfirmation
-                        className="pi-connection-remove-confirm"
-                        message={`移除节点“${node.name}”？`}
-                        title={`移除 ${node.name}（${node.endpoint}）的本机连接记录`}
-                        onConfirm={() => {
-                          props.onRemoveRemote(node.endpoint);
-                          setRemovingEndpoint("");
-                          if (editingEndpoint === node.endpoint) {
-                            setEditingEndpoint(undefined);
-                            setName("");
-                            setEndpoint("");
-                          }
-                        }}
-                        onCancel={cancelRemove}
-                      />
-                    )}
+                    {removingEndpoint === node.endpoint ? (
+                      <div className="pi-connection-remove-confirm">
+                        {shares.find(node.endpoint) && <label>
+                          <input type="checkbox" checked={unpairOnRemove} disabled={removing}
+                            onChange={e => setUnpairOnRemove(e.target.checked)} />
+                          同时停止共享并解除配对
+                        </label>}
+                        <InlineConfirmation
+                          working={removing}
+                          message={`移除“${node.name}”的连接记录？${shares.find(node.endpoint) && !unpairOnRemove ? "将保留本机共享设置。" : ""}`}
+                          onConfirm={() => void remove(node.endpoint)}
+                          onCancel={cancelRemove}
+                        />
+                      </div>
+                    ) : <ShareRow shares={shares} endpoint={node.endpoint} name={node.name} />}
                   </div>
                 ))}
                 <form className={`pi-remote-form ${remoteOnly ? "is-remote-only" : ""}`} onSubmit={connectRemote}>
                   <div>
-                    <label htmlFor="pi-remote-name">{editingEndpoint ? "编辑节点" : "添加节点"}</label>
+                    <label htmlFor="pi-remote-name">{editingEndpoint ? "编辑" : "添加"}{props.hostSharing ? "服务器" : "节点"}</label>
                     <p>{remoteDescription}</p>
+                    {editingEndpoint && shares.find(editingEndpoint) && <p>更改地址会保留原服务器的共享，新地址需要单独授权。</p>}
                   </div>
                   <input
                     id="pi-remote-name"
-                    aria-label="节点名称"
-                    placeholder="节点名称（可选）"
+                    aria-label={props.hostSharing ? "服务器名称" : "节点名称"}
+                    placeholder={props.hostSharing ? "服务器名称（可选）" : "节点名称（可选）"}
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                   />
@@ -292,7 +320,9 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   {error && <p className="pi-settings-error">{error}</p>}
                 </form>
               </div>
+              {shares.error && <p className="pi-settings-error" role="alert">{shares.error}</p>}
             </section>
+            <ShareOptions shares={shares} saved={nodes.map(node => node.endpoint)} />
           </>
         ) : page === "environments" ? (
           <EnvironmentsSettings

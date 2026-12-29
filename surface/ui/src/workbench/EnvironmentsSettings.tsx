@@ -257,7 +257,7 @@ export function EnvironmentsSettings({
 
   const [pairing, setPairing] = useState<WorkerPairingResult | null>(null);
   const [pairingHubOrigin, setPairingHubOrigin] = useState(() => defaultHubOrigin(client, hubEndpoint));
-  const [copiedCommand, setCopiedCommand] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState<"desktop" | "cli" | null>(null);
 
   useEffect(() => {
     setPairingHubOrigin(defaultHubOrigin(client, hubEndpoint));
@@ -400,7 +400,7 @@ export function EnvironmentsSettings({
       });
       setRotatingWorkerId("");
       setPairing(result);
-      setCopiedCommand(false);
+      setCopiedCommand(null);
       upsertLocal(result.environment);
       await refreshList().catch(() => undefined);
     } catch (pairError) {
@@ -423,8 +423,12 @@ export function EnvironmentsSettings({
     }
 
     if (draft.driver === "worker") {
+      if (!draft.editingId && localList.some(item => item.id === config.id)) {
+        setFormError("该环境 ID 已存在。请更换 ID，或在原环境中选择「重新配对」。");
+        return;
+      }
       if (!draft.editingId && isLocalStandalone) {
-        setFormError("本地独立桌面模式未运行 HTTP Worker Hub，请在「连接」中连接到远程 pi-go web 后再配对 Worker");
+        setFormError("请先连接服务器，再为其他设备生成配对信息");
         return;
       }
       if (!draft.editingId && !client.createWorkerPairingToken) {
@@ -441,7 +445,7 @@ export function EnvironmentsSettings({
         } else if (client.createWorkerPairingToken) {
           const result = await client.createWorkerPairingToken(config);
           setPairing(result);
-          setCopiedCommand(false);
+          setCopiedCommand(null);
           upsertLocal(result.environment);
           closeForm();
           await refreshList().catch(() => undefined);
@@ -475,12 +479,14 @@ export function EnvironmentsSettings({
     ? formatWorkerPairingCommand(pairingHubOrigin, pairing.token, pairing.environment.id)
     : "";
 
-  const copyPairingCommand = async () => {
-    if (!pairingCommand) return;
+  const copyPairingCommand = async (kind: "desktop" | "cli") => {
+    if (!pairing || !pairingCommand) return;
     try {
-      await writeClipboardText(pairingCommand);
-      setCopiedCommand(true);
-      window.setTimeout(() => setCopiedCommand(false), 1800);
+      await writeClipboardText(kind === "cli" ? pairingCommand : JSON.stringify({
+        endpoint: pairingHubOrigin.trim(), id: pairing.environment.id, token: pairing.token,
+      }));
+      setCopiedCommand(kind);
+      window.setTimeout(() => setCopiedCommand(null), 1800);
     } catch (copyError) {
       setError(copyError instanceof Error ? copyError.message : String(copyError));
     }
@@ -490,7 +496,7 @@ export function EnvironmentsSettings({
     <>
       <h1>执行环境</h1>
       <section className="pi-settings-content-section pi-model-management pi-agent-settings pi-env-settings">
-        <p>配置 Agent 可访问的本机、SSH、Docker 容器或反向 Worker 节点。添加项目或切换会话执行环境后，文件读写、终端和工具都会在对应环境中执行。</p>
+        <p>管理 Agent 可以使用的设备和容器。{!isLocalStandalone && "Local 指当前服务器。"}</p>
 
         <div className="pi-env-toolbar">
           <button type="button" className="pi-env-primary-btn" onClick={() => openNewForm("ssh")}>
@@ -505,7 +511,7 @@ export function EnvironmentsSettings({
             <button
               type="button"
               disabled={isLocalStandalone}
-              title={isLocalStandalone ? "反向 Worker 需要 pi-go web Hub：请先在「连接」中连接到远程 pi-go web 服务" : undefined}
+              title={isLocalStandalone ? "请先连接服务器，再为其他设备生成配对信息" : undefined}
               onClick={() => openNewForm("worker")}
             >
               <KeyRound size={14} />
@@ -518,7 +524,7 @@ export function EnvironmentsSettings({
           <div className="pi-env-local-notice" role="note">
             <Info size={14} aria-hidden="true" />
             <span>
-              当前为本地独立桌面模式，未启动 HTTP Worker WebSocket Hub。SSH 与 Docker 环境可直接使用；如需配对反向连接的 Worker 节点，请先在左侧「连接」中连接到远程 <code>pi-go web</code> 服务。
+              要共享这台电脑，请前往「连接」开启共享或粘贴配对信息。要为其他电脑生成配对信息，请先连接服务器。
             </span>
           </div>
         )}
@@ -528,29 +534,39 @@ export function EnvironmentsSettings({
         {pairing && !isLocalStandalone && (
           <div className="pi-settings-card pi-agent-card pi-env-pairing-card" role="status">
             <div className="pi-model-section-title">
-              <strong>Worker 配对命令 · {pairing.environment.name || pairing.environment.id}</strong>
+              <strong>Worker 配对 · {pairing.environment.name || pairing.environment.id}</strong>
               <button type="button" onClick={() => setPairing(null)}>关闭</button>
             </div>
-            <small>在目标机器运行以下命令即可反向连接到 Hub（适用于 NAT / 内网 / Windows 节点）。令牌仅显示这一次，服务端只保存其 SHA-256 哈希。</small>
+            <small>在目标电脑打开桌面端「设置 → 连接 → 使用配对信息共享本机」，粘贴配对信息。配对信息包含可重复使用的令牌，请妥善保管。</small>
             <label>
-              Hub 地址
+              服务器地址
               <input
                 type="url"
-                aria-label="Worker Hub 地址"
+                aria-label="Worker 服务器地址"
                 value={pairingHubOrigin}
                 onChange={(event) => {
                   setPairingHubOrigin(event.target.value);
-                  setCopiedCommand(false);
+                  setCopiedCommand(null);
                 }}
               />
             </label>
-            <div className="pi-env-command-box">
-              <code>{pairingCommand}</code>
-              <button type="button" onClick={() => void copyPairingCommand()}>
-                {copiedCommand ? <Check size={14} /> : <Copy size={14} />}
-                <span>{copiedCommand ? "已复制" : "复制命令"}</span>
+            <div className="pi-env-toolbar">
+              <button className="pi-env-primary-btn" type="button" disabled={!pairingHubOrigin.trim()}
+                onClick={() => void copyPairingCommand("desktop")}>
+                {copiedCommand === "desktop" ? <Check size={14} /> : <Copy size={14} />}
+                {copiedCommand === "desktop" ? "已复制" : "复制配对信息"}
               </button>
             </div>
+            <details>
+              <summary>在终端中连接</summary>
+              <div className="pi-env-command-box">
+                <code>{pairingCommand}</code>
+                <button type="button" onClick={() => void copyPairingCommand("cli")}>
+                  {copiedCommand === "cli" ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{copiedCommand === "cli" ? "已复制" : "复制命令"}</span>
+                </button>
+              </div>
+            </details>
           </div>
         )}
 
@@ -786,8 +802,7 @@ export function EnvironmentsSettings({
                 <small>
                   {draft.editingId
                     ? "保存配置不会轮换现有配对令牌；如需重新配对请使用卡片上的「重新配对」。"
-                    : "保存后将生成一次性配对令牌和 "}
-                  {!draft.editingId && <><code>pi-go worker</code> 启动命令。</>}
+                    : "可在目标电脑的桌面端粘贴配对信息，或使用终端命令连接。"}
                 </small>
               </>
             )}
@@ -846,7 +861,7 @@ export function EnvironmentsSettings({
               )}
               <button type="submit" className="pi-translation-save" disabled={Boolean(formBusy)}>
                 {draft.driver === "worker"
-                  ? (formBusy === "pair" ? "正在处理…" : (draft.editingId ? "保存配置" : "生成配对令牌"))
+                  ? (formBusy === "pair" ? "正在处理…" : (draft.editingId ? "保存配置" : "生成配对信息"))
                   : (formBusy === "save" ? "正在保存…" : "保存环境")}
               </button>
             </div>
@@ -904,8 +919,8 @@ export function EnvironmentsSettings({
                             setRotatingWorkerId(item.id);
                           }}
                           title={isLocalStandalone
-                            ? "本地独立桌面模式无 Worker Hub，请连接到远程 pi-go web 后再重新配对"
-                            : "重新生成一次性配对令牌（会断开当前已连接的 Worker）"}
+                            ? "请先连接服务器再重新配对"
+                            : "重新生成配对令牌（会断开当前已连接的 Worker）"}
                         >
                           <Terminal size={13} />
                           <span>重新配对</span>

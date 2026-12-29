@@ -336,7 +336,7 @@ func (m *Manager) SaveConfig(cfg Config) (Info, error) {
 	}
 
 	m.persistMu.Lock()
-	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next)
+	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next, upsertConfig)
 	m.persistMu.Unlock()
 	if err != nil {
 		return Info{}, err
@@ -349,7 +349,7 @@ func (m *Manager) SaveConfig(cfg Config) (Info, error) {
 // saveConfigUnderPersistMu executes config secret preservation, driver construction,
 // cross-process merged disk persistence (WITHOUT holding m.mu), and atomic live state commit.
 // Caller MUST hold m.persistMu and MUST NOT hold m.mu.
-func (m *Manager) saveConfigUnderPersistMu(next Config) (Info, Driver, *WorkerDriver, error) {
+func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info, Driver, *WorkerDriver, error) {
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
@@ -359,7 +359,10 @@ func (m *Manager) saveConfigUnderPersistMu(next Config) (Info, Driver, *WorkerDr
 	existingDrv, hasExistingDrv := m.drivers[next.ID]
 	m.mu.RUnlock()
 
-	if existed {
+	if existed && mode == registerWorker {
+		return Info{}, nil, nil, errWorkerIDTaken
+	}
+	if existed && mode == upsertConfig {
 		preserveSecrets(&next, existing)
 	}
 	if next.Driver == DriverWorker && next.Worker == nil {
@@ -413,7 +416,11 @@ func (m *Manager) saveConfigUnderPersistMu(next Config) (Info, Driver, *WorkerDr
 	if next.ID == LocalID && isDefaultLocalConfig(next) {
 		persistErr = DeleteConfigOnDisk(m.agentDir, LocalID)
 	} else {
-		persistErr = UpsertConfigOnDisk(m.agentDir, next)
+		var previousHash string
+		if existing.Worker != nil {
+			previousHash = existing.Worker.TokenHash
+		}
+		persistErr = writeConfigOnDisk(m.agentDir, next, mode, previousHash)
 	}
 	if persistErr != nil {
 		if newDrv != nil {
@@ -683,7 +690,7 @@ func (m *Manager) SaveAndCreatePairingToken(cfg Config) (string, Info, error) {
 		return "", Info{}, err
 	}
 
-	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next)
+	info, oldToClose, updateWorkerInPlace, err := m.saveConfigUnderPersistMu(next, upsertConfig)
 	m.persistMu.Unlock()
 	if err != nil {
 		return "", Info{}, err
@@ -691,6 +698,63 @@ func (m *Manager) SaveAndCreatePairingToken(cfg Config) (string, Info, error) {
 
 	m.finishSaveSideEffects(info, oldToClose, updateWorkerInPlace)
 	return token, info, nil
+}
+
+// RegisterWorker allocates a new identity. Re-pairing an existing identity
+// is an explicit, separate operation because it invalidates live sessions.
+func (m *Manager) RegisterWorker(preferredID string) (string, Info, error) {
+	if err := ValidateID(preferredID); err != nil {
+		return "", Info{}, err
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		return "", Info{}, err
+	}
+	next := Config{Driver: DriverWorker, Worker: &WorkerConfig{TokenHash: HashToken(token)}}
+	m.persistMu.Lock()
+	for n := 1; ; n++ {
+		suffix := ""
+		if n > 1 {
+			suffix = fmt.Sprintf("-%d", n)
+		}
+		next.ID = preferredID[:min(len(preferredID), 64-len(suffix))] + suffix
+		if next.ID == LocalID {
+			continue
+		}
+		next.Name = next.ID
+		info, old, update, err := m.saveConfigUnderPersistMu(next, registerWorker)
+		if errors.Is(err, errWorkerIDTaken) {
+			continue
+		}
+		m.persistMu.Unlock()
+		if err != nil {
+			return "", Info{}, err
+		}
+		m.finishSaveSideEffects(info, old, update)
+		return token, info, nil
+	}
+}
+
+// RevokeWorker invalidates only the caller's own pairing, without granting
+// the device permission to delete the server's configuration or history.
+func (m *Manager) RevokeWorker(token string) error {
+	m.persistMu.Lock()
+	id, driver := m.matchWorkerToken(token)
+	if driver == nil {
+		m.persistMu.Unlock()
+		return ErrAccessDenied
+	}
+	m.mu.RLock()
+	next := m.configs[id].Clone()
+	m.mu.RUnlock()
+	next.Worker.TokenHash = ""
+	info, old, update, err := m.saveConfigUnderPersistMu(next, revokeWorker)
+	m.persistMu.Unlock()
+	if err != nil {
+		return err
+	}
+	m.finishSaveSideEffects(info, old, update)
+	return nil
 }
 
 func mergeWorkerPairingFields(next *Config, cfg Config) {

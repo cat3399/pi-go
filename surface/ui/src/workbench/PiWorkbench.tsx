@@ -26,6 +26,7 @@ import { SessionPointPicker } from "./SessionPointPicker";
 import { SessionStatsPanel } from "./SessionStatsPanel";
 import { externalCommand } from "./backend-models";
 import { SettingsDrawer } from "./SettingsDrawer";
+import type { HostSharing } from "../host-sharing";
 import type { HostUpdater } from "../host-update";
 import { Sidebar } from "./Sidebar";
 import { useApplicationController, type SendBehavior } from "./useApplicationController";
@@ -46,6 +47,7 @@ export interface PiWorkbenchProps {
   defaultRemoteEndpoint?: string;
   version: string;
   hostUpdater?: HostUpdater;
+  hostSharing?: HostSharing;
   hostKind?: "desktop" | "web" | "mobile";
   sessionNavigation?: {
     read(): string | null;
@@ -155,7 +157,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const [remoteConnections, setRemoteConnections] = useState(readRemoteConnections);
   const initialRemote = props.sessionNavigation?.endpoint() || remoteConnections.selectedEndpoint || props.defaultRemoteEndpoint?.trim() || "";
   const createRemoteClient = props.createRemoteClient ?? ((endpoint: string) => new HTTPApplicationClient(endpoint));
-  const [remoteEndpoint, setRemoteEndpoint] = useState(initialRemote);
+  const [remoteEndpoint, setRemoteEndpoint] = useState(() => initialRemote ? normalizeRemoteEndpoint(initialRemote) : "");
   const [client, setClient] = useState<ApplicationClient>(() => {
     if (props.defaultRemoteEndpoint && initialRemote) return createRemoteClient(initialRemote);
     if (props.localAvailable && props.localClient) return props.localClient;
@@ -406,6 +408,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const saveRemote = (node: RemoteConnection, previousEndpoint?: string) => {
     const endpoint = normalizeRemoteEndpoint(node.endpoint);
     const nextClient = createRemoteClient(endpoint);
+    if (previousEndpoint && previousEndpoint !== endpoint) props.hostSharing?.forgetLogin(previousEndpoint);
     const saved = { endpoint, name: node.name.trim() || endpoint };
     const nodes = remoteConnections.nodes.filter((value) => value.endpoint !== previousEndpoint);
     const index = nodes.findIndex((value) => value.endpoint === endpoint);
@@ -418,6 +421,8 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   };
 
   const removeRemote = (endpoint: string) => {
+    props.hostSharing?.forgetLogin(endpoint);
+    if (props.hostSharing && endpoint === remoteEndpoint) setRemoteEndpoint("");
     saveConnections({
       nodes: remoteConnections.nodes.filter((node) => node.endpoint !== endpoint),
       selectedEndpoint: remoteConnections.selectedEndpoint === endpoint ? "" : remoteConnections.selectedEndpoint,
@@ -563,6 +568,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       nodes={remoteConnections.nodes}
       version={props.version}
       hostUpdater={props.hostUpdater}
+      hostSharing={props.hostSharing}
       localAvailable={props.localAvailable}
       localError={props.localError}
       hostKind={hostKind}

@@ -330,6 +330,13 @@ export class RemoteApplicationClient implements ApplicationClient {
     return response.environment;
   }
 
+  registerWorker(preferredId: string): Promise<WorkerPairingResult> {
+    return this.request("/api/v1/environments/worker-register", {
+      method: "POST",
+      body: JSON.stringify({ id: preferredId }),
+    });
+  }
+
   createWorkerPairingToken(config: EnvironmentConfig): Promise<WorkerPairingResult> {
     return this.request("/api/v1/environments/worker-token", {
       method: "POST",

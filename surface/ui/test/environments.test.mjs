@@ -770,3 +770,32 @@ test("default and full tool presets include the built-in pi-go control tool", ()
     "full",
   );
 });
+
+test("desktop registration uses current login and the create-only endpoint", async () => {
+  const calls = [];
+  const client = new RemoteApplicationClient("https://office.example/pi", {
+    async request(endpoint, path, token, init) {
+      calls.push({endpoint, path, token, ...init});
+      return {status:200, body:JSON.stringify({environment:{id:"mac-2"},token:"piw_fixture"})};
+    }
+  }, "current-login");
+  const pairing = await client.registerWorker("mac");
+  assert.equal(pairing.environment.id, "mac-2");
+  assert.deepEqual(calls, [{ endpoint:"https://office.example/pi", path:"/api/v1/environments/worker-register",
+    token:"current-login", method:"POST", body:JSON.stringify({id:"mac"}) }]);
+});
+
+test("desktop accepts only pairing data from the server", async () => {
+  const { parseWorkerPairing } = await import("../src/host-sharing.ts");
+  const expected = { endpoint:"https://example.net/pi", id:"Laptop", token:"piw_test-fixture" };
+  assert.deepEqual(parseWorkerPairing(JSON.stringify({...expected,endpoint:expected.endpoint+"/"})),expected);
+  const command = formatWorkerPairingCommand(expected.endpoint, expected.token, expected.id);
+  assert.equal(parseWorkerPairing(command), null);
+  for (const input of [
+    "", "invalid", "null", command+"; echo hello", command+" --root /tmp",
+    JSON.stringify({...expected,id:"local"}), JSON.stringify({...expected,token:"login-token"}),
+    JSON.stringify({...expected,endpoint:"https://user:pwd@example.net"}),
+    JSON.stringify({...expected,endpoint:"file:///Applications"}),
+    JSON.stringify({...expected,endpoint:"https://example.net/?token=other"}),
+  ]) assert.equal(parseWorkerPairing(input),null);
+});

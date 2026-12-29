@@ -725,7 +725,7 @@ func (d *WorkerDriver) attach(ctx context.Context, ws *websocket.Conn, hello wor
 		if d.cfg.Name == d.cfg.ID && hello.Name != "" {
 			d.info.Name = hello.Name
 		}
-		if d.cfg.Description == "" && hello.Description != "" {
+		if d.cfg.Description == "" {
 			d.info.Description = hello.Description
 		}
 		d.info.Status = StatusOnline
