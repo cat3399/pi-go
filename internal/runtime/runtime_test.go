@@ -659,6 +659,9 @@ func TestRuntimeSwitchCwdValidationImportAndFactoryFailureOwnership(t *testing.T
 	if err == nil || err.Error() != "factory failed" {
 		t.Fatalf("factory failure = %v", err)
 	}
+	if runtime.Session() != nil || runtime.Services() != nil {
+		t.Fatal("failed replacement exposed the invalidated runtime")
+	}
 	failedManager := h.created[len(h.created)-1]
 	_, appendErr := appendUser(context.Background(), failedManager, "must fail")
 	if !errors.Is(appendErr, session.ErrClosed) {

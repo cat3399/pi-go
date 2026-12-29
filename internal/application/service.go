@@ -569,19 +569,30 @@ func (s *Service) adoptRuntime(runtime *agentruntime.Runtime) (*managedSession, 
 	return managed, nil
 }
 
+// All new and reopened sessions transfer ownership here under s.mu. The
+// caller owns a rejected or duplicate candidate and must dispose it.
+func (s *Service) registerLocked(id string, candidate *managedSession) (*managedSession, error) {
+	if s.closed {
+		return nil, ErrClosed
+	}
+	if existing := s.sessions[id]; existing != nil {
+		return existing, nil
+	}
+	s.sessions[id] = candidate
+	return candidate, nil
+}
+
 func (s *Service) register(managed *managedSession) error {
 	id, _, _ := managed.identity()
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return errors.New("application service is closed")
+	current, err := s.registerLocked(id, managed)
+	s.mu.Unlock()
+	if err != nil {
+		return err
 	}
-	if existing := s.sessions[id]; existing != nil && existing != managed {
-		s.mu.Unlock()
+	if current != managed {
 		return fmt.Errorf("session %s is already active", id)
 	}
-	s.sessions[id] = managed
-	s.mu.Unlock()
 	s.publishAvailability(managed, true)
 	return nil
 }
@@ -602,8 +613,12 @@ func (s *Service) active(id string) (*managedSession, bool) {
 		return nil, false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeLocked(id)
+}
+
+func (s *Service) activeLocked(id string) (*managedSession, bool) {
 	managed := s.sessions[id]
-	s.mu.Unlock()
 	if managed == nil || managed.closing.Load() {
 		return nil, false
 	}
@@ -620,7 +635,15 @@ func (s *Service) open(ctx context.Context, id string) (*managedSession, error) 
 	if id == "" {
 		return nil, errors.New("session id is required")
 	}
-	if managed, ok := s.active(id); ok {
+	// Lookup and reservation must be one operation: another opener can
+	// finish and release its reservation at any time.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if managed, ok := s.activeLocked(id); ok {
+		s.mu.Unlock()
 		if managed.external != nil {
 			if err := managed.external.syncRead(ctx); err != nil {
 				return nil, err
@@ -629,16 +652,13 @@ func (s *Service) open(ctx context.Context, id string) (*managedSession, error) 
 		return managed, nil
 	}
 
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil, errors.New("application service is closed")
-	}
 	if call := s.opening[id]; call != nil {
 		s.mu.Unlock()
 		select {
 		case <-call.done:
 			return call.session, call.err
+		case <-s.ctx.Done():
+			return nil, ErrClosed
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		}
@@ -647,27 +667,27 @@ func (s *Service) open(ctx context.Context, id string) (*managedSession, error) 
 	s.opening[id] = call
 	s.mu.Unlock()
 
-	managed, err := s.openExisting(ctx, id)
-	var redundant *managedSession
+	openCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.ctx, cancel)
+	candidate, err := s.openExisting(openCtx, id)
+	stop()
+	cancel()
 	s.mu.Lock()
 	delete(s.opening, id)
 	if err == nil {
-		if existing := s.sessions[id]; existing != nil {
-			redundant = managed
-			managed = existing
-		} else {
-			s.sessions[id] = managed
-		}
+		call.session, err = s.registerLocked(id, candidate)
+	} else if s.closed {
+		err = ErrClosed
 	}
-	call.session, call.err = managed, err
+	call.err = err
 	close(call.done)
 	s.mu.Unlock()
-	if redundant != nil {
-		_ = redundant.dispose(context.Background())
+	if candidate != nil && candidate != call.session {
+		_ = candidate.dispose(context.Background())
 	} else if err == nil {
-		s.publishAvailability(managed, true)
+		s.publishAvailability(candidate, true)
 	}
-	return managed, err
+	return call.session, err
 }
 
 func (s *Service) openExisting(ctx context.Context, id string) (*managedSession, error) {
@@ -800,13 +820,15 @@ func (s *Service) reconcileIdentity(managed *managedSession) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.closed || s.sessions[oldID] != managed {
+		s.mu.Unlock()
+		return ErrClosed
+	}
 	if existing := s.sessions[identity.id]; existing != nil && existing != managed {
 		s.mu.Unlock()
 		return fmt.Errorf("session identity changed to already-active session %s", identity.id)
 	}
-	if s.sessions[oldID] == managed {
-		delete(s.sessions, oldID)
-	}
+	delete(s.sessions, oldID)
 	managed.updateIdentity(identity)
 	s.sessions[identity.id] = managed
 	s.mu.Unlock()

@@ -280,36 +280,7 @@ func (r *Runtime) SwitchSession(ctx context.Context, sessionPath string, options
 	if err != nil {
 		return ReplacementResult{}, err
 	}
-	owned := true
-	defer func() {
-		if owned {
-			_ = nextManager.Close()
-		}
-	}()
-	if err := AssertSessionWorkspaceExists(ctx, nextManager, services.Envs, services.CWD); err != nil {
-		return ReplacementResult{}, err
-	}
-	if err := r.teardownCurrent(ctx, agent.ShutdownResume, managerFile(nextManager)); err != nil {
-		return ReplacementResult{}, err
-	}
-	result, err := r.factory(ctx, CreateOptions{
-		CWD: nextManager.Cwd(), AgentDir: services.AgentDir, SessionManager: nextManager,
-		SessionStartEvent: startEvent(agent.SessionResume, previous),
-	})
-	if err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	if err := validateCreateResult(result, nextManager); err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	owned = false
-	r.apply(result)
-	if err := r.finishReplacement(ctx, options.WithSession); err != nil {
-		return ReplacementResult{}, err
-	}
-	return ReplacementResult{}, nil
+	return ReplacementResult{}, r.replace(ctx, nextManager, services, startEvent(agent.SessionResume, previous), nil, options.WithSession)
 }
 
 func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (ReplacementResult, error) {
@@ -427,41 +398,7 @@ func (r *Runtime) NewSession(ctx context.Context, options NewOptions) (Replaceme
 	if err != nil {
 		return ReplacementResult{}, err
 	}
-	owned := true
-	defer func() {
-		if owned {
-			_ = nextManager.Close()
-		}
-	}()
-	if err := r.teardownCurrent(ctx, agent.ShutdownNew, managerFile(nextManager)); err != nil {
-		return ReplacementResult{}, err
-	}
-	result, err := r.factory(ctx, CreateOptions{
-		CWD: nextManager.Cwd(), AgentDir: services.AgentDir, SessionManager: nextManager,
-		SessionStartEvent: startEvent(agent.SessionNew, previous),
-	})
-	if err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	if err := validateCreateResult(result, nextManager); err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	owned = false
-	r.apply(result)
-	if options.Setup != nil {
-		if err := options.Setup(ctx, result.Session.SessionManager()); err != nil {
-			return ReplacementResult{}, err
-		}
-		if err := result.Session.ReloadMessagesFromSession(); err != nil {
-			return ReplacementResult{}, err
-		}
-	}
-	if err := r.finishReplacement(ctx, options.WithSession); err != nil {
-		return ReplacementResult{}, err
-	}
-	return ReplacementResult{}, nil
+	return ReplacementResult{}, r.replace(ctx, nextManager, services, startEvent(agent.SessionNew, previous), options.Setup, options.WithSession)
 }
 
 func (r *Runtime) Fork(ctx context.Context, entryID string, options ForkOptions) (ForkResult, error) {
@@ -472,31 +409,7 @@ func (r *Runtime) Fork(ctx context.Context, entryID string, options ForkOptions)
 	if err != nil || prepared.result.Cancelled {
 		return prepared.result, err
 	}
-	nextManager, services, previous := prepared.manager, prepared.services, prepared.previous
-	owned := true
-	defer func() {
-		if owned {
-			_ = nextManager.Close()
-		}
-	}()
-	if err := r.teardownCurrent(ctx, agent.ShutdownFork, managerFile(nextManager)); err != nil {
-		return ForkResult{}, err
-	}
-	result, err := r.factory(ctx, CreateOptions{
-		CWD: nextManager.Cwd(), AgentDir: services.AgentDir, SessionManager: nextManager,
-		SessionStartEvent: startEvent(agent.SessionFork, previous),
-	})
-	if err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ForkResult{}, err
-	}
-	if err := validateCreateResult(result, nextManager); err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ForkResult{}, err
-	}
-	owned = false
-	r.apply(result)
-	if err := r.finishReplacement(ctx, options.WithSession); err != nil {
+	if err := r.replace(ctx, prepared.manager, prepared.services, startEvent(agent.SessionFork, prepared.previous), nil, options.WithSession); err != nil {
 		return ForkResult{}, err
 	}
 	return prepared.result, nil
@@ -690,36 +603,7 @@ func (r *Runtime) ImportFromJSONL(ctx context.Context, inputPath, cwdOverride st
 	if err != nil {
 		return ReplacementResult{}, err
 	}
-	owned := true
-	defer func() {
-		if owned {
-			_ = nextManager.Close()
-		}
-	}()
-	if err := AssertSessionWorkspaceExists(ctx, nextManager, services.Envs, services.CWD); err != nil {
-		return ReplacementResult{}, err
-	}
-	if err := r.teardownCurrent(ctx, agent.ShutdownResume, managerFile(nextManager)); err != nil {
-		return ReplacementResult{}, err
-	}
-	result, err := r.factory(ctx, CreateOptions{
-		CWD: nextManager.Cwd(), AgentDir: services.AgentDir, SessionManager: nextManager,
-		SessionStartEvent: startEvent(agent.SessionResume, previous),
-	})
-	if err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	if err := validateCreateResult(result, nextManager); err != nil {
-		cleanupInvalidCreateResult(result, nextManager)
-		return ReplacementResult{}, err
-	}
-	owned = false
-	r.apply(result)
-	if err := r.finishReplacement(ctx, nil); err != nil {
-		return ReplacementResult{}, err
-	}
-	return ReplacementResult{}, nil
+	return ReplacementResult{}, r.replace(ctx, nextManager, services, startEvent(agent.SessionResume, previous), nil, nil)
 }
 
 func (r *Runtime) Dispose(ctx context.Context) error {
@@ -744,12 +628,76 @@ func (r *Runtime) Dispose(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runtime) teardownCurrent(ctx context.Context, reason agent.SessionShutdownReason, target *string) error {
-	current := r.Session()
-	return current.Shutdown(ctx, agent.SessionShutdownOptions{
-		Event:            agent.SessionShutdownHookEvent{Reason: reason, TargetSessionFile: cloneString(target)},
-		BeforeInvalidate: r.beforeInvalidateCallback(),
+// replace owns next from entry. All fallible workspace checks precede the
+// old session's shutdown. After invalidation a failed factory or rebind must
+// leave no reference to the closed source or an unbound replacement.
+func (r *Runtime) replace(ctx context.Context, next *session.SessionManager, services *Services, start *agent.SessionStartHookEvent, setup func(context.Context, *session.SessionManager) error, with WithSession) error {
+	var result CreateResult
+	var invalidated, committed bool
+	defer func() {
+		if committed {
+			return
+		}
+		if invalidated {
+			r.mu.Lock()
+			r.session, r.services, r.disposed = nil, nil, true
+			r.mu.Unlock()
+		}
+		cleanupInvalidCreateResult(result, next)
+	}()
+	// Imported and resumed histories carry a stored workspace. New sessions
+	// and forks already resolved the target during preparation.
+	if start.Reason == agent.SessionResume {
+		if err := AssertSessionWorkspaceExists(ctx, next, services.Envs, services.CWD); err != nil {
+			return err
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	before := r.beforeInvalidateCallback()
+	err := r.Session().Shutdown(ctx, agent.SessionShutdownOptions{
+		Event: agent.SessionShutdownHookEvent{Reason: agent.SessionShutdownReason(start.Reason), TargetSessionFile: managerFile(next)},
+		BeforeInvalidate: func() {
+			invalidated = true
+			if before != nil {
+				before()
+			}
+		},
 	})
+	if err != nil {
+		return err
+	}
+	invalidated = true
+	result, err = r.factory(ctx, CreateOptions{CWD: next.Cwd(), AgentDir: services.AgentDir, SessionManager: next, SessionStartEvent: start})
+	if err != nil {
+		return err
+	}
+	if err = validateCreateResult(result, next); err != nil {
+		return err
+	}
+	if setup != nil {
+		if err = setup(ctx, next); err != nil {
+			return err
+		}
+		if err = result.Session.ReloadMessagesFromSession(); err != nil {
+			return err
+		}
+	}
+	r.apply(result)
+	r.mu.RLock()
+	rebind := r.rebindSession
+	r.mu.RUnlock()
+	if rebind != nil {
+		if err = rebind(ctx, result.Session); err != nil {
+			return err
+		}
+	}
+	committed = true
+	if with != nil {
+		return with(ctx, result.Session)
+	}
+	return nil
 }
 
 func (r *Runtime) apply(result CreateResult) {
@@ -759,21 +707,6 @@ func (r *Runtime) apply(result CreateResult) {
 	r.diagnostics = cloneDiagnostics(result.Diagnostics)
 	r.modelFallbackMessage = cloneString(result.ModelFallbackMessage)
 	r.mu.Unlock()
-}
-
-func (r *Runtime) finishReplacement(ctx context.Context, withSession WithSession) error {
-	r.mu.RLock()
-	current, rebind := r.session, r.rebindSession
-	r.mu.RUnlock()
-	if rebind != nil {
-		if err := rebind(ctx, current); err != nil {
-			return err
-		}
-	}
-	if withSession != nil {
-		return withSession(ctx, current)
-	}
-	return nil
 }
 
 func (r *Runtime) current() (*agent.AgentSession, *Services, error) {

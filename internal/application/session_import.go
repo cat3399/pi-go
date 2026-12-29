@@ -31,12 +31,16 @@ func (s *Service) ImportSession(
 	}
 	result, err := runtime.ImportFromJSONL(ctx, inputPath, strings.TrimSpace(cwdOverride))
 	if err != nil {
+		if runtime.Session() == nil {
+			s.retireSession(currentID, managed)
+		}
 		return SessionImportResult{}, err
 	}
 	if result.Cancelled {
 		return SessionImportResult{Cancelled: true}, nil
 	}
 	if err := s.reconcileIdentity(managed); err != nil {
+		s.retireSession(currentID, managed)
 		return SessionImportResult{}, err
 	}
 	state, err := managed.session.State()
@@ -45,4 +49,18 @@ func (s *Service) ImportSession(
 	}
 	s.events.publish(Event{SessionID: state.SessionID, Value: SessionCatalogEvent{Change: SessionCreated}})
 	return SessionImportResult{State: state}, nil
+}
+
+// Remove only the failed owner. The next request can open the original
+// durable session even if this import failed after invalidating its runtime.
+func (s *Service) retireSession(id string, managed *managedSession) {
+	s.mu.Lock()
+	if s.sessions[id] != managed || !managed.closing.CompareAndSwap(false, true) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.sessions, id)
+	s.mu.Unlock()
+	s.publishAvailability(managed, false)
+	_ = managed.dispose(context.Background())
 }
