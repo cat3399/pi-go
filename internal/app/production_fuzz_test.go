@@ -8,7 +8,7 @@ import (
 	"github.com/cat3399/pi-go/internal/auth"
 )
 
-func FuzzProductionConfigAdmissionNeverPanics(f *testing.F) {
+func FuzzCredentialResolutionNeverPanics(f *testing.F) {
 	for _, seed := range []string{
 		`{"providers":{"openai":{"baseUrl":"https://api.openai.com/v1","apiKey":"$OPENAI_API_KEY"}}}`,
 		"// comment\n{\"providers\": {\"openai\": {\"apiKey\": \"$$literal\",},},}",
@@ -23,8 +23,6 @@ func FuzzProductionConfigAdmissionNeverPanics(f *testing.F) {
 		if !utf8.Valid(input) {
 			return
 		}
-		normalized := normalizeJSONWithLineComments(input)
-		_, _ = decodeStrictJSON(normalized)
 		_, _ = auth.ResolveValue(
 			context.Background(),
 			string(input),

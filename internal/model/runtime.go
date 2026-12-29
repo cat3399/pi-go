@@ -807,7 +807,7 @@ func (r *Runtime) SetGlobalSettings(ctx context.Context, change func(*Settings) 
 		return err
 	}
 	defer release()
-	root, exists, err := readRawObject(path, false, "global settings.json")
+	root, exists, err := readRawObject(path, "global settings.json")
 	if err != nil {
 		return err
 	}
@@ -1386,10 +1386,14 @@ func applyModelOverride(model Model, override modelOverride) Model {
 }
 
 func loadModels(path string, builtins *builtinCatalog) (map[string]ProviderConfig, error) {
-	root, exists, err := readRawObject(path, true, "models.json")
-	if err != nil || !exists {
-		return map[string]ProviderConfig{}, err
+	root, err := readModelDocument(path, nil)
+	if err != nil {
+		return nil, err
 	}
+	return parseProviders(root, builtins)
+}
+
+func parseProviders(root ConfigDocument, builtins *builtinCatalog) (map[string]ProviderConfig, error) {
 	raw, ok := root["providers"]
 	if !ok {
 		return nil, Diagnostic{"models.json", "providers", "required object is missing"}
@@ -1744,7 +1748,7 @@ func mergeEffectiveSettings(global, project Settings, remote bool) Settings {
 }
 
 func loadSettings(path, label string) (Settings, error) {
-	root, exists, err := readRawObject(path, false, label)
+	root, exists, err := readRawObject(path, label)
 	if err != nil || !exists {
 		return Settings{}, err
 	}
@@ -2724,7 +2728,7 @@ func validateCompatBoolFields(object map[string]json.RawMessage, owner string, f
 	return nil
 }
 
-func readRawObject(path string, jsonc bool, label string) (map[string]json.RawMessage, bool, error) {
+func readJSONFile(path, label string) ([]byte, bool, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
@@ -2746,8 +2750,13 @@ func readRawObject(path string, jsonc bool, label string) (map[string]json.RawMe
 	if err != nil || len(data) > maxFileBytes || !utf8.Valid(data) {
 		return nil, false, Diagnostic{label, "root", "is unreadable or invalid UTF-8"}
 	}
-	if jsonc {
-		data = normalizeJSONC(data)
+	return data, true, nil
+}
+
+func readRawObject(path, label string) (map[string]json.RawMessage, bool, error) {
+	data, exists, err := readJSONFile(path, label)
+	if err != nil || !exists {
+		return nil, exists, err
 	}
 	root, err := decodeObject(data)
 	if err != nil {
@@ -2762,7 +2771,7 @@ func decodeObject(data []byte) (map[string]json.RawMessage, error) {
 	}
 	return root, nil
 }
-func normalizeJSONC(data []byte) []byte {
+func normalizeJSONC(data []byte, comments *bytes.Buffer) []byte {
 	out := append([]byte(nil), data...)
 	in, esc := false, false
 	for i := 0; i < len(out); i++ {
@@ -2782,11 +2791,16 @@ func normalizeJSONC(data []byte) []byte {
 			continue
 		}
 		if c == '/' && i+1 < len(out) && out[i+1] == '/' {
+			start := i
 			out[i], out[i+1] = ' ', ' '
 			i += 2
 			for i < len(out) && out[i] != '\n' && out[i] != '\r' {
 				out[i] = ' '
 				i++
+			}
+			if comments != nil {
+				comments.Write(data[start:i])
+				comments.WriteByte('\n')
 			}
 		}
 	}

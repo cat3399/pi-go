@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,14 +12,11 @@ import (
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/auth"
 	"github.com/cat3399/pi-go/internal/env"
-	"github.com/cat3399/pi-go/internal/filelock"
 	modelcatalog "github.com/cat3399/pi-go/internal/model"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/provider"
 	"github.com/cat3399/pi-go/internal/resource"
 )
-
-const maxModelsConfigBytes int64 = 4 << 20
 
 var (
 	ErrUnknownModelProvider    = errors.New("unknown model provider")
@@ -126,7 +122,7 @@ type ProviderModelInfo struct {
 	ImageInput    bool
 }
 
-type ModelsConfigDocument map[string]json.RawMessage
+type ModelsConfigDocument = modelcatalog.ConfigDocument
 
 func (s *Service) openModels(ctx context.Context, cwd string) (*modelcatalog.Runtime, error) {
 	if s == nil {
@@ -365,51 +361,11 @@ func (s *Service) SetBuiltinProviderEnabled(ctx context.Context, providerID stri
 	if update.Only && !update.Enabled {
 		return fmt.Errorf("%w: only requires enabled", ErrInvalidModelsConfig)
 	}
-	runtime, err := s.openModels(ctx, s.DefaultCWD())
-	if err != nil {
-		return err
-	}
-	return s.editModelProviders(ctx, func(providers map[string]json.RawMessage) error {
-		for _, candidate := range runtime.GetProviders() {
-			id := candidate.ID()
-			if !modelcatalog.IsBuiltinProvider(id) || id != providerID && !update.Only {
-				continue
-			}
-			config := make(map[string]json.RawMessage)
-			if raw, exists := providers[id]; exists && (json.Unmarshal(raw, &config) != nil || config == nil) {
-				return ErrInvalidModelsConfig
-			}
-			enabled := id == providerID && update.Enabled
-			config["enabled"], _ = json.Marshal(enabled)
-			providers[id], _ = json.Marshal(config)
-		}
-		return nil
-	})
+	return s.finishModelEdit(ctx, modelcatalog.SetBuiltinEnabled(normalizeContext(ctx), s.paths.AgentDir, providerID, update.Enabled, update.Only))
 }
 
-// WriteModelProvider updates one provider while retaining unrelated settings.
-// A nil definition removes a custom provider from models.json.
 func (s *Service) WriteModelProvider(ctx context.Context, providerID string, definition json.RawMessage) error {
-	if definition == nil && modelcatalog.IsBuiltinProvider(providerID) {
-		return fmt.Errorf("%w: cannot remove builtin provider", ErrInvalidModelsConfig)
-	}
-	if definition != nil {
-		runtime, err := s.openModels(ctx, s.DefaultCWD())
-		if err != nil {
-			return err
-		}
-		if _, _, err := runtime.ParseProviderDraft(providerID, definition); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidModelsConfig, err)
-		}
-	}
-	return s.editModelProviders(ctx, func(providers map[string]json.RawMessage) error {
-		if definition == nil {
-			delete(providers, providerID)
-		} else {
-			providers[providerID] = append(json.RawMessage(nil), definition...)
-		}
-		return nil
-	})
+	return s.finishModelEdit(ctx, modelcatalog.WriteProvider(normalizeContext(ctx), s.paths.AgentDir, providerID, definition))
 }
 
 func productionOAuthInfo(providerID string) (bool, string) {
@@ -481,97 +437,27 @@ func (s *Service) ReadModelsConfig(ctx context.Context) (ModelsConfigDocument, e
 	if cause := context.Cause(normalizeContext(ctx)); cause != nil {
 		return nil, cause
 	}
-	path := filepath.Join(s.paths.AgentDir, "models.json")
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return ModelsConfigDocument{"providers": json.RawMessage(`{}`)}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxModelsConfigBytes {
-		return nil, fmt.Errorf("%w: models.json exceeds %d bytes", ErrInvalidModelsConfig, maxModelsConfigBytes)
-	}
-	var document ModelsConfigDocument
-	if err := json.Unmarshal(data, &document); err != nil || document == nil {
-		return nil, fmt.Errorf("%w: models.json must contain a JSON object", ErrInvalidModelsConfig)
-	}
-	if _, exists := document["providers"]; !exists {
-		document["providers"] = json.RawMessage(`{}`)
-	}
-	return cloneModelsConfigDocument(document), nil
-}
-
-func (s *Service) editModelProviders(ctx context.Context, edit func(map[string]json.RawMessage) error) error {
-	return s.commitModelsConfig(ctx, func() (ModelsConfigDocument, error) {
-		document, err := s.ReadModelsConfig(ctx)
-		if err != nil {
-			return nil, err
-		}
-		var providers map[string]json.RawMessage
-		if json.Unmarshal(document["providers"], &providers) != nil || providers == nil {
-			return nil, ErrInvalidModelsConfig
-		}
-		if err := edit(providers); err != nil {
-			return nil, err
-		}
-		document["providers"], err = json.Marshal(providers)
-		return document, err
-	})
+	doc, err := modelcatalog.ReadConfigDocument(s.paths.AgentDir)
+	return doc, modelsConfigError(err)
 }
 
 func (s *Service) WriteModelsConfig(ctx context.Context, document ModelsConfigDocument) error {
-	return s.commitModelsConfig(ctx, func() (ModelsConfigDocument, error) { return document, nil })
+	return s.finishModelEdit(ctx, modelcatalog.WriteConfigDocument(normalizeContext(ctx), s.paths.AgentDir, document))
 }
 
-// A partial edit must read the current document under the same lock as its
-// write. Session reloads run after publication, without holding the file lock.
-func (s *Service) commitModelsConfig(ctx context.Context, build func() (ModelsConfigDocument, error)) error {
-	ctx = normalizeContext(ctx)
-	unlock, err := filelock.Acquire(ctx, filepath.Join(s.paths.AgentDir, "models.json.lock"))
-	if err != nil {
-		return err
+func modelsConfigError(err error) error {
+	var diagnostic modelcatalog.Diagnostic
+	if errors.As(err, &diagnostic) || errors.Is(err, modelcatalog.ErrInvalidConfig) {
+		return fmt.Errorf("%w: %w", ErrInvalidModelsConfig, err)
 	}
-	document, err := build()
-	if err == nil {
-		err = s.writeModelsConfigLocked(ctx, document)
-	}
-	unlock()
+	return err
+}
+
+func (s *Service) finishModelEdit(ctx context.Context, err error) error {
 	if err != nil {
-		return err
+		return modelsConfigError(err)
 	}
 	return s.refreshModelConfiguration(ctx)
-}
-
-func (s *Service) writeModelsConfigLocked(ctx context.Context, document ModelsConfigDocument) error {
-	if cause := context.Cause(normalizeContext(ctx)); cause != nil {
-		return cause
-	}
-	if document == nil {
-		return fmt.Errorf("%w: root must be an object", ErrInvalidModelsConfig)
-	}
-	providers, exists := document["providers"]
-	if !exists {
-		providers = json.RawMessage(`{}`)
-		document = cloneModelsConfigDocument(document)
-		document["providers"] = providers
-	}
-	var providerObject map[string]json.RawMessage
-	if json.Unmarshal(providers, &providerObject) != nil || providerObject == nil {
-		return fmt.Errorf("%w: providers must be an object", ErrInvalidModelsConfig)
-	}
-	encoded, err := json.MarshalIndent(document, "", "  ")
-	if err != nil {
-		return fmt.Errorf("%w: encode models.json", ErrInvalidModelsConfig)
-	}
-	encoded = append(encoded, '\n')
-	if int64(len(encoded)) > maxModelsConfigBytes {
-		return fmt.Errorf("%w: models.json exceeds %d bytes", ErrInvalidModelsConfig, maxModelsConfigBytes)
-	}
-	if err := os.MkdirAll(s.paths.AgentDir, 0o700); err != nil {
-		return err
-	}
-	return writeFileAtomic(filepath.Join(s.paths.AgentDir, "models.json"), encoded, 0o600)
 }
 
 // Refresh future selection only. AgentState keeps the current model, queues and
@@ -603,14 +489,6 @@ func cloneApplicationThinkingMap(values map[provider.ThinkingLevel]*string) map[
 		}
 		copy := *value
 		result[level] = &copy
-	}
-	return result
-}
-
-func cloneModelsConfigDocument(document ModelsConfigDocument) ModelsConfigDocument {
-	result := make(ModelsConfigDocument, len(document))
-	for key, value := range document {
-		result[key] = append(json.RawMessage(nil), value...)
 	}
 	return result
 }

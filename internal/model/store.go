@@ -89,7 +89,7 @@ func (s *Store) Read(ctx context.Context, providerID string) (CachedCatalog, boo
 		return CachedCatalog{}, false, err
 	}
 	defer release()
-	root, exists, err := readRawObject(s.path, false, "models-store.json")
+	root, exists, err := readRawObject(s.path, "models-store.json")
 	if err != nil || !exists {
 		return CachedCatalog{}, false, err
 	}
@@ -131,7 +131,7 @@ func (s *Store) Write(ctx context.Context, providerID string, entry CachedCatalo
 		return err
 	}
 	defer release()
-	root, exists, err := readRawObject(s.path, false, "models-store.json")
+	root, exists, err := readRawObject(s.path, "models-store.json")
 	if err != nil {
 		return err
 	}
@@ -181,7 +181,7 @@ func (s *Store) Delete(ctx context.Context, providerID string) error {
 		return err
 	}
 	defer release()
-	root, exists, err := readRawObject(s.path, false, "models-store.json")
+	root, exists, err := readRawObject(s.path, "models-store.json")
 	if err != nil || !exists {
 		return err
 	}
@@ -205,7 +205,7 @@ func (s *Store) Delete(ctx context.Context, providerID string) error {
 // retained on disk and becomes a selected-route error; it cannot poison an
 // unrelated provider's route.
 func loadStoreCatalogs(path string) (map[string]CachedCatalog, map[string]error, error) {
-	root, exists, err := readRawObject(path, false, "models-store.json")
+	root, exists, err := readRawObject(path, "models-store.json")
 	if err != nil || !exists {
 		return map[string]CachedCatalog{}, map[string]error{}, err
 	}

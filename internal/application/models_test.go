@@ -376,7 +376,7 @@ func TestModelsConfigRoundTripPreservesUnknownFields(t *testing.T) {
 	t.Cleanup(func() { _ = service.Close(context.Background()) })
 
 	document := ModelsConfigDocument{
-		"providers": json.RawMessage(`{"private-gateway":{"api":"openai-completions","models":[]}}`),
+		"providers": json.RawMessage(`{"private-gateway":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[]}}`),
 		"future":    json.RawMessage(`{"preserved":true}`),
 	}
 	if err := service.WriteModelsConfig(context.Background(), document); err != nil {
@@ -394,5 +394,39 @@ func TestModelsConfigRoundTripPreservesUnknownFields(t *testing.T) {
 		"providers": json.RawMessage(`[]`),
 	}); err == nil {
 		t.Fatal("non-object providers value was accepted")
+	}
+}
+
+func TestModelEditsUseRuntimeConfigRules(t *testing.T) {
+	dir, cwd := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "models.json")
+	input := `{
+		// keep this operator note
+		"future":{"keep":true},
+		"providers":{"gateway":{"api":"openai-completions","baseUrl":"https://example.test/v1","models":[{"id":"qa"}],"future":37,},},
+	}`
+	if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := projectTestService(t, cwd, dir)
+	if _, err := s.ReadModelsConfig(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetBuiltinProviderEnabled(t.Context(), "deepseek", BuiltinProviderUpdate{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(data, []byte("// keep this operator note")) || !bytes.Contains(data, []byte("https://example.test/v1")) || !bytes.Contains(data, []byte("37")) {
+		t.Fatalf("lost comment or unrelated values: %s, %v", data, err)
+	}
+	before := s.CurrentRevision()
+	for _, raw := range []string{`{"broken":42}`, `{"bad":{"models":[{"id":"x"}]}}`} {
+		if err := s.WriteModelsConfig(t.Context(), ModelsConfigDocument{"providers": json.RawMessage(raw)}); err == nil {
+			t.Fatal("saved invalid provider")
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, after) || s.CurrentRevision() != before {
+		t.Fatal("failed validation published a change")
 	}
 }

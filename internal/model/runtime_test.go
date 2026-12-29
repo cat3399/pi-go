@@ -1412,6 +1412,10 @@ func TestGlobalSettingsRequiresPreexistingDurableParent(t *testing.T) {
 }
 
 func FuzzLoadModelsDoesNotPanic(f *testing.F) {
+	f.Add([]byte(`// comment
+{"providers": {"openai": {"apiKey": "$$literal",},},}`))
+	f.Add([]byte(`{"duplicate":1,"duplicate":2}`))
+	f.Add([]byte(`{"providers":{"openai":{"baseUrl":"https://api.openai.com/v1","apiKey":"$OPENAI_API_KEY"}}}`))
 	f.Add([]byte(`{"providers":{"openai":{}}}`))
 	f.Add([]byte(`// comment\n{"providers":{}}`))
 	f.Fuzz(func(t *testing.T, data []byte) {

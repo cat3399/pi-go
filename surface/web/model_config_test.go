@@ -174,7 +174,7 @@ func TestModelsConfigHTTPContract(t *testing.T) {
 		t.Fatalf("initial config = %d %s", initial.Code, initial.Body.String())
 	}
 
-	config := []byte(`{"providers":{"local":{"api":"openai-completions","models":[]}},"future":{"keep":true}}`)
+	config := []byte(`{"providers":{"local":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","models":[]}},"future":{"keep":true}}`)
 	saved := serveModelRequest(t, server, http.MethodPut, "/api/v1/models-config", config)
 	if saved.Code != http.StatusOK {
 		t.Fatalf("save config = %d %s", saved.Code, saved.Body.String())
@@ -184,9 +184,15 @@ func TestModelsConfigHTTPContract(t *testing.T) {
 		t.Fatalf("loaded config = %d %s", loaded.Code, loaded.Body.String())
 	}
 
-	bad := serveModelRequest(t, server, http.MethodPut, "/api/v1/models-config", []byte(`{"providers":[]}`))
-	if bad.Code != http.StatusBadRequest {
-		t.Fatalf("invalid config = %d %s", bad.Code, bad.Body.String())
+	for _, invalid := range []string{`{"providers":[]}`, `{"providers":{"bad":42}}`, `{"providers":{"local":{"api":"openai-completions","models":[]}}}`} {
+		bad := serveModelRequest(t, server, http.MethodPut, "/api/v1/models-config", []byte(invalid))
+		if bad.Code != http.StatusBadRequest {
+			t.Fatalf("invalid config = %d %s", bad.Code, bad.Body.String())
+		}
+	}
+	after := serveModelRequest(t, server, http.MethodGet, "/api/v1/models-config", nil)
+	if after.Body.String() != loaded.Body.String() {
+		t.Fatal("invalid document replaced the working configuration")
 	}
 }
 

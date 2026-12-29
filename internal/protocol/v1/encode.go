@@ -40,25 +40,6 @@ func EncodeState(value application.State) map[string]any { return stateWire(valu
 // EncodeEvent converts one ordered application event to its public JSON shape.
 func EncodeEvent(value application.Event) (any, error) { return encodeApplicationEvent(value) }
 
-func successResponse(id *string, command string, data any) map[string]any {
-	response := map[string]any{"type": "response", "command": command, "success": true}
-	if id != nil {
-		response["id"] = *id
-	}
-	if _, omitted := data.(noData); !omitted {
-		response["data"] = data
-	}
-	return response
-}
-
-func errorResponse(id *string, command string, err error) map[string]any {
-	response := map[string]any{"type": "response", "command": command, "success": false, "error": err.Error()}
-	if id != nil {
-		response["id"] = *id
-	}
-	return response
-}
-
 func encodeResult(result application.CommandResult) (any, error) {
 	switch value := result.(type) {
 	case application.TerminalResult:
