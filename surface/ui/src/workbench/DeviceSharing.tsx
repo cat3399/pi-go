@@ -221,7 +221,7 @@ export function ShareManager({ shares, device, host }: { shares: Sharing; device
             启动应用时恢复已开启的共享
             <Switch label="启动应用时恢复已开启的共享" checked={draft.autoStart} onChange={autoStart => change({autoStart})} />
           </div>
-          {device.enabled && <p>修改工作目录、允许的根目录或 Shell 会重新连接，使用此环境的会话将暂停执行。</p>}
+          {device.enabled && <p>名称和描述将在下次连接时同步。修改工作目录、允许的根目录或 Shell 会重新连接并暂停相关会话。</p>}
           <div className="pi-env-switcher-actions">
             <button className="pi-share-unpair" disabled={busy} type="button" onClick={() => setConfirm("remote")}>解除配对</button>
             <button disabled={busy} type="button" onClick={back}>取消</button>

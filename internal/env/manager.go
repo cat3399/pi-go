@@ -359,7 +359,7 @@ func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info,
 	existingDrv, hasExistingDrv := m.drivers[next.ID]
 	m.mu.RUnlock()
 
-	if existed && (mode == registerWorker || mode == createWorker) {
+	if existed && (mode == createWorker || mode == registerWorker) {
 		return Info{}, nil, nil, ErrWorkerIDTaken
 	}
 	if existed && mode == upsertConfig {
@@ -395,7 +395,7 @@ func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info,
 		if existing.Worker != nil {
 			previousHash = existing.Worker.TokenHash
 		}
-		persistErr = writeConfigOnDisk(m.agentDir, next, mode, previousHash)
+		persistErr = writeConfigOnDisk(m.agentDir, &next, mode, previousHash)
 	}
 	if persistErr != nil {
 		if newDrv != nil {
@@ -416,15 +416,15 @@ func (m *Manager) saveConfigUnderPersistMu(next Config, mode configWrite) (Info,
 	var oldToClose Driver
 	var info Info
 	if updateWorkerInPlace != nil {
-		updateWorkerInPlace.pendingRegistration = false
 		updateWorkerInPlace.updateConfig(next)
 		info = updateWorkerInPlace.SnapshotInfo()
 	} else {
 		if hasExistingDrv {
 			oldToClose = existingDrv
 		}
-		if mode == registerWorker {
-			newDrv.(*WorkerDriver).pendingRegistration = true
+		if mode == updateWorkerToken {
+			// Other processes may have edited settings since this manager started.
+			newDrv.(*WorkerDriver).updateConfig(next)
 		}
 		m.installDriverLocked(next.ID, newDrv, !sameEndpoint(existing, next))
 		info = newDrv.SnapshotInfo()
@@ -477,19 +477,6 @@ func isDefaultLocalConfig(cfg Config) bool {
 // DeleteConfig deletes a configured environment. Deleting the built-in local
 // environment is forbidden.
 func (m *Manager) DeleteConfig(id string) error {
-	return m.deleteConfig(id, "")
-}
-
-// CancelWorkerRegistration is a server administrator operation. Unlike device
-// revocation it may only discard a fresh registration with the exact token.
-func (m *Manager) CancelWorkerRegistration(id, token string) error {
-	if token == "" {
-		return ErrAccessDenied
-	}
-	return m.deleteConfig(id, HashToken(token))
-}
-
-func (m *Manager) deleteConfig(id, registrationHash string) error {
 	id = NormalizeID(id)
 	if id == LocalID {
 		return fmt.Errorf("%w: cannot delete built-in %q environment", ErrInvalidConfig, LocalID)
@@ -502,22 +489,14 @@ func (m *Manager) deleteConfig(id, registrationHash string) error {
 		m.persistMu.Unlock()
 		return ErrOffline
 	}
-	current, ok := m.drivers[id]
-	cfg := m.configs[id]
+	_, ok := m.drivers[id]
 	m.mu.RUnlock()
 	if !ok {
 		m.persistMu.Unlock()
 		return fmt.Errorf("%w: environment %q", ErrNotFound, id)
 	}
 
-	if registrationHash != "" {
-		wd, ok := current.(*WorkerDriver)
-		if !ok || !wd.pendingRegistration || !matchesRegistration(cfg, registrationHash) {
-			m.persistMu.Unlock()
-			return ErrAccessDenied
-		}
-	}
-	if err := deleteConfigOnDisk(m.agentDir, id, registrationHash); err != nil {
+	if err := DeleteConfigOnDisk(m.agentDir, id); err != nil {
 		m.persistMu.Unlock()
 		return err
 	}
@@ -616,8 +595,7 @@ func (m *Manager) TestConfig(ctx context.Context, cfg Config) (Info, error) {
 	return tmp.Ping(ctx)
 }
 
-// RegisterWorker allocates a free ID. Only this automatic registration can
-// be cancelled if the desktop fails to store its credentials.
+// RegisterWorker allocates a free ID, adding a suffix on collision.
 func (m *Manager) RegisterWorker(preferredID string) (string, Info, error) {
 	return m.issueWorkerToken(Config{ID: preferredID}, registerWorker)
 }
@@ -627,9 +605,9 @@ func (m *Manager) CreateWorker(cfg Config) (string, Info, error) {
 	return m.issueWorkerToken(cfg, createWorker)
 }
 
-// RotateWorkerToken requires an existing worker and preserves omitted settings.
-func (m *Manager) RotateWorkerToken(cfg Config) (string, Info, error) {
-	return m.issueWorkerToken(cfg, rotateWorker)
+// RotateWorkerToken replaces only the credential of the named worker.
+func (m *Manager) RotateWorkerToken(id string) (string, Info, error) {
+	return m.issueWorkerToken(Config{ID: id}, updateWorkerToken)
 }
 
 func (m *Manager) issueWorkerToken(cfg Config, mode configWrite) (string, Info, error) {
@@ -650,7 +628,7 @@ func (m *Manager) issueWorkerToken(cfg Config, mode configWrite) (string, Info, 
 
 	m.persistMu.Lock()
 	next := cfg.Clone()
-	if mode == rotateWorker {
+	if mode == updateWorkerToken {
 		m.mu.RLock()
 		existing, ok := m.configs[cfg.ID]
 		m.mu.RUnlock()
@@ -663,7 +641,6 @@ func (m *Manager) issueWorkerToken(cfg Config, mode configWrite) (string, Info, 
 			return "", Info{}, fmt.Errorf("%w: environment %q uses driver %q", ErrInvalidConfig, cfg.ID, existing.Driver)
 		}
 		next = existing.Clone()
-		mergeWorkerPairingFields(&next, cfg)
 	}
 	if next.Worker == nil {
 		next.Worker = &WorkerConfig{}
@@ -676,7 +653,7 @@ func (m *Manager) issueWorkerToken(cfg Config, mode configWrite) (string, Info, 
 			suffix := fmt.Sprintf("-%d", n)
 			next.ID = base[:min(len(base), 64-len(suffix))] + suffix
 		}
-		if mode == registerWorker || strings.TrimSpace(next.Name) == "" {
+		if mode == registerWorker || (mode == createWorker && strings.TrimSpace(next.Name) == "") {
 			next.Name = next.ID
 		}
 		info, old, update, err := m.saveConfigUnderPersistMu(next, mode)
@@ -705,43 +682,13 @@ func (m *Manager) RevokeWorker(token string) error {
 	next := m.configs[id].Clone()
 	m.mu.RUnlock()
 	next.Worker.TokenHash = ""
-	info, old, update, err := m.saveConfigUnderPersistMu(next, revokeWorker)
+	info, old, update, err := m.saveConfigUnderPersistMu(next, updateWorkerToken)
 	m.persistMu.Unlock()
 	if err != nil {
 		return err
 	}
 	m.finishSaveSideEffects(info, old, update)
 	return nil
-}
-
-func mergeWorkerPairingFields(next *Config, cfg Config) {
-	if cfg.Name != "" {
-		next.Name = cfg.Name
-	}
-	if cfg.Description != "" {
-		next.Description = cfg.Description
-	}
-	if cfg.DefaultCWD != "" {
-		next.DefaultCWD = cfg.DefaultCWD
-	}
-	if cfg.ShellPath != "" {
-		next.ShellPath = cfg.ShellPath
-	}
-	if cfg.CommandPrefix != "" {
-		next.CommandPrefix = cfg.CommandPrefix
-	}
-	if cfg.Env != nil {
-		next.Env = make(map[string]string, len(cfg.Env))
-		for k, v := range cfg.Env {
-			next.Env[k] = v
-		}
-	}
-	if next.Worker == nil {
-		next.Worker = &WorkerConfig{}
-	}
-	if cfg.Worker != nil && cfg.Worker.AllowedRoots != nil {
-		next.Worker.AllowedRoots = append([]string(nil), cfg.Worker.AllowedRoots...)
-	}
 }
 
 // AcceptWorkerWebSocket authenticates a reverse-connecting WorkerClient via
@@ -790,21 +737,6 @@ func (m *Manager) AcceptWorkerWebSocket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	hello.ID = envID
-
-	// Claim only after a valid hello. Serialize with cancellation and token
-	// rotation, without holding locks over the handshake's network I/O.
-	m.persistMu.Lock()
-	m.mu.RLock()
-	current := !m.closed && m.drivers[envID] == wd
-	m.mu.RUnlock()
-	if current {
-		wd.pendingRegistration = false
-	}
-	m.persistMu.Unlock()
-	if !current {
-		_ = writeHandshakeAck(ws, workerHelloAck{OK: false, Error: "worker pairing changed"})
-		return
-	}
 
 	sentRoots := wd.configuredAllowedRoots()
 	if err := writeHandshakeAck(ws, workerHelloAck{

@@ -1643,22 +1643,39 @@ func TestWorkerRegistrationAvoidsStaleAndConcurrentIdentityCollisions(t *testing
 	if err != nil || second.ID != "lab-2" {
 		t.Fatalf("worker %s: %v", second.ID, err)
 	}
-	// A different process edited the automatically assigned record. A late
-	// cleanup must not remove it, even though its credential still matches.
-	edited := second.Config
-	edited.Description = "configured by another administrator"
-	if _, err := manager().SaveConfig(edited); err != nil {
+	// Both credential changes must preserve another process's newer settings,
+	// including in the live driver and the event returned by the manager.
+	rotator, editor := manager(), manager()
+	for _, info := range []Info{first, second} {
+		cfg := info.Config
+		cfg.Description = "edited elsewhere"
+		cfg.DefaultCWD = "/new"
+		cfg.Worker.AllowedRoots = []string{"/new"}
+		if _, err := editor.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newToken, rotated, err := rotator.RotateWorkerToken(first.ID)
+	if err != nil || rotated.Description != "edited elsewhere" || rotated.DefaultCWD != "/new" {
+		t.Fatalf("rotation lost settings: %+v, %v", rotated, err)
+	}
+	if err := b.RevokeWorker(secondToken); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.CancelWorkerRegistration(second.ID, secondToken); !errors.Is(err, ErrAccessDenied) {
-		t.Fatalf("rollback after external edit: %v", err)
-	}
-	newToken, _, err := manager().RotateWorkerToken(Config{ID: "lab"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.CancelWorkerRegistration(first.ID, old); !errors.Is(err, ErrAccessDenied) {
-		t.Fatalf("stale registration rollback: %v", err)
+	disk := manager()
+	for _, tc := range []struct {
+		mgr    *Manager
+		id     string
+		paired bool
+	}{
+		{rotator, first.ID, true}, {disk, first.ID, true},
+		{b, second.ID, false}, {disk, second.ID, false},
+	} {
+		info, ok := tc.mgr.GetInfo(tc.id)
+		if !ok || info.Description != "edited elsewhere" || info.DefaultCWD != "/new" || info.Config.HasToken() != tc.paired ||
+			len(info.Config.Worker.AllowedRoots) != 1 || info.Config.Worker.AllowedRoots[0] != "/new" {
+			t.Fatalf("credential change lost worker settings: %+v", info)
+		}
 	}
 	if err := a.RevokeWorker(old); !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("stale revocation: %v", err)

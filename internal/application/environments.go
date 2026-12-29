@@ -127,15 +127,7 @@ func (s *Service) RotateWorkerToken(ctx context.Context, id string) (string, env
 		return "", env.Info{}, err
 	}
 	defer s.envConfigMu.Unlock()
-	return s.envs.RotateWorkerToken(env.Config{ID: id})
-}
-
-func (s *Service) CancelWorkerRegistration(ctx context.Context, id, token string) error {
-	if err := s.lockEnvironmentConfig(ctx); err != nil {
-		return err
-	}
-	defer s.envConfigMu.Unlock()
-	return s.envs.CancelWorkerRegistration(id, token)
+	return s.envs.RotateWorkerToken(id)
 }
 
 func (s *Service) RegisterWorker(ctx context.Context, preferredID string) (string, env.Info, error) {

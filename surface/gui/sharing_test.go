@@ -114,7 +114,19 @@ func awaitWorkerMetadata(t *testing.T, server *application.Service, want ShareCo
 }
 
 func TestDesktopSharesIndependentServersAndSessionRecovery(t *testing.T) {
-	a, one := shareServer(t)
+	a, upstream := shareServer(t)
+	// Drop the first socket without stopping the desktop worker, forcing its
+	// existing reconnect loop to perform another handshake.
+	firstCtx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	var firstSocket sync.Once
+	one := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == web.WorkerWebSocketPath {
+			firstSocket.Do(func() { r = r.WithContext(firstCtx) })
+		}
+		upstream.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(one.Close)
 	b, two := shareServer(t)
 	dir := t.TempDir()
 	home, err := filepath.EvalSymlinks(t.TempDir())
@@ -128,15 +140,12 @@ func TestDesktopSharesIndependentServersAndSessionRecovery(t *testing.T) {
 	}
 	token, first, err := a.RegisterWorker(t.Context(), snap.PreferredID)
 	checkShare(t, err)
-	checkShare(t, s.Pair(one.URL, first.ID, token))
+	checkShare(t, s.PairRegistered(one.URL, first.ID, token))
 	other, second, err := b.CreateWorkerPairingToken(t.Context(), env.Config{ID: "manual"})
 	checkShare(t, err)
 	checkShare(t, s.Pair(two.URL, second.ID, other))
 	device := awaitShare(t, s, one.URL, "online")
 	awaitShare(t, s, two.URL, "online")
-	if err := a.CancelWorkerRegistration(t.Context(), first.ID, token); !errors.Is(err, env.ErrAccessDenied) {
-		t.Fatalf("rollback after successful handshake: %v", err)
-	}
 	info, err := a.TestEnvironment(t.Context(), first.ID)
 	checkShare(t, err)
 	if info.DefaultCWD != home || info.Name != "Desktop Lab" {
@@ -188,14 +197,20 @@ func TestDesktopSharesIndependentServersAndSessionRecovery(t *testing.T) {
 	device.Name = "Renamed"
 	device.Description = "Only a label changed"
 	checkShare(t, s.Update(device.ShareConfig))
-	awaitWorkerMetadata(t, a, device.ShareConfig)
-	if !binding.Valid() {
-		t.Fatal("editing labels invalidated the active session")
+	local := awaitShare(t, s, one.URL, "online")
+	info, err = a.TestEnvironment(t.Context(), first.ID)
+	checkShare(t, err)
+	if !binding.Valid() || local.Name != device.Name || local.Description != device.Description ||
+		info.Name != "Desktop Lab" || info.Description != "" {
+		t.Fatal("editing labels changed the current handshake or failed to save locally")
 	}
 	bash(true)
 	device.AutoStart = false
 	checkShare(t, s.Update(device.ShareConfig))
 	bash(true)
+	disconnect()
+	awaitWorkerMetadata(t, a, device.ShareConfig)
+	bash(false)
 	checkShare(t, s.SetEnabled(one.URL, false))
 	awaitShare(t, s, one.URL, "paused")
 	if _, err = b.TestEnvironment(t.Context(), second.ID); err != nil {
@@ -232,6 +247,8 @@ func TestDesktopSharesIndependentServersAndSessionRecovery(t *testing.T) {
 	}
 	manual.Description = ""
 	checkShare(t, s.Update(manual.ShareConfig))
+	checkShare(t, s.SetEnabled(two.URL, false))
+	checkShare(t, s.SetEnabled(two.URL, true))
 	awaitWorkerMetadata(t, b, manual.ShareConfig)
 	checkShare(t, s.Unpair(two.URL, false))
 	if err = b.RevokeWorker(t.Context(), other); !errors.Is(err, env.ErrAccessDenied) {
@@ -255,19 +272,25 @@ func TestDesktopShareCredentialFailuresAndLocalRemoval(t *testing.T) {
 	s := startSharing(t, t.TempDir(), t.TempDir(), v)
 	token, info, err := service.RegisterWorker(t.Context(), "box")
 	checkShare(t, err)
-	if s.Pair(h.URL, info.ID, token) == nil {
-		t.Fatal("expected vault error")
+	if err := s.PairRegistered(h.URL, info.ID, token); err == nil || !strings.Contains(err.Error(), "无法保存系统凭据") {
+		t.Fatalf("expected vault error: %v", err)
 	}
-	checkShare(t, service.CancelWorkerRegistration(t.Context(), info.ID, token))
-	if _, ok := service.GetEnvironment(info.ID); ok {
-		t.Fatal("unused registration retained")
+	if retained, ok := service.GetEnvironment(info.ID); !ok || retained.Config.HasToken() {
+		t.Fatal("failed registration should revoke the credential and retain the environment")
 	}
-	v.locked = false
-	token, info, err = service.CreateWorkerPairingToken(t.Context(), env.Config{ID: info.ID})
+	if err := service.RevokeWorker(t.Context(), token); !errors.Is(err, env.ErrAccessDenied) {
+		t.Fatalf("failed registration token still valid: %v", err)
+	}
+	token, info, err = service.RegisterWorker(t.Context(), "box")
 	checkShare(t, err)
-	if err := service.CancelWorkerRegistration(t.Context(), info.ID, token); !errors.Is(err, env.ErrAccessDenied) {
-		t.Fatalf("rollback of manual pairing: %v", err)
+	if info.ID != "box-2" {
+		t.Fatalf("registration reused the retained ID: %q", info.ID)
 	}
+	if s.Pair(h.URL, info.ID, token) == nil {
+		t.Fatal("manual pairing should also fail while the vault is locked")
+	}
+	// A pasted token must still be usable after the vault is unlocked.
+	v.locked = false
 	checkShare(t, s.Pair(h.URL, info.ID, token))
 	awaitShare(t, s, h.URL, "online")
 	_, _, err = service.RotateWorkerToken(t.Context(), info.ID)
@@ -311,12 +334,19 @@ func TestDesktopSharingIntentSurvivesCredentialErrors(t *testing.T) {
 	if snap.Enabled != 1 || snap.Online != 0 {
 		t.Fatalf("tray counts: %+v", snap)
 	}
+	v.locked = false
+	broken.Description = "after retry"
+	checkShare(t, s.Update(broken.ShareConfig))
+	if current, err := s.Snapshot(); err != nil || current.Devices[0].State != "error" {
+		t.Fatal("editing a label implicitly retried a failed worker")
+	}
+	checkShare(t, s.SetEnabled(webServer.URL, true))
+	awaitWorkerMetadata(t, server, broken.ShareConfig)
 	checkShare(t, s.SetEnabled(webServer.URL, false))
 	if awaitShare(t, s, webServer.URL, "paused").Enabled {
 		t.Fatal("pause was not published")
 	}
 	checkShare(t, s.ServiceShutdown())
-	v.locked = false
 	s = startSharing(t, dir, home, v)
 	if awaitShare(t, s, webServer.URL, "paused").Enabled {
 		t.Fatal("restart silently enabled a paused worker")

@@ -789,15 +789,12 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 			t.Fatalf("matchWorkerToken(tok1) = (%q, %v)", id, wd)
 		}
 
-		// Rotate token while updating Description only -> Name, Env, AllowedRoots MUST be preserved!
-		tok2, info2, err := mgr.RotateWorkerToken(Config{
-			ID:          "atomic-worker",
-			Description: "updated desc",
-		})
+		// Rotation changes only the credential.
+		tok2, info2, err := mgr.RotateWorkerToken("atomic-worker")
 		if err != nil || tok2 == "" || tok2 == tok1 {
 			t.Fatalf("RotateWorkerToken = (%q, %+v, %v)", tok2, info2, err)
 		}
-		if info2.Name != "Atomic Worker" || info2.Description != "updated desc" || info2.Config.Env["W_VAR"] != "v1" || len(info2.Config.Worker.AllowedRoots) != 1 || info2.Config.Worker.AllowedRoots[0] != "/data/a" {
+		if info2.Name != "Atomic Worker" || info2.Description != "initial desc" || info2.Config.Env["W_VAR"] != "v1" || len(info2.Config.Worker.AllowedRoots) != 1 || info2.Config.Worker.AllowedRoots[0] != "/data/a" {
 			t.Fatalf("rotate lost preserved worker fields: %+v", info2)
 		}
 		if id, _ := mgr.matchWorkerToken(tok1); id != "" {
@@ -808,13 +805,13 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 		}
 
 		// Reject local ID and non-worker driver.
-		if _, _, err := mgr.RotateWorkerToken(Config{ID: LocalID}); !errors.Is(err, ErrInvalidConfig) {
+		if _, _, err := mgr.RotateWorkerToken(LocalID); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("RotateWorkerToken(local) = %v, want ErrInvalidConfig", err)
 		}
 		if _, err := mgr.SaveConfig(Config{ID: "not-worker", Driver: DriverDocker, Docker: &DockerConfig{Container: "c1"}}); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := mgr.RotateWorkerToken(Config{ID: "not-worker"}); !errors.Is(err, ErrInvalidConfig) {
+		if _, _, err := mgr.RotateWorkerToken("not-worker"); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("RotateWorkerToken(docker) = %v, want ErrInvalidConfig", err)
 		}
 
@@ -826,7 +823,7 @@ func TestCrossProcessConfigMergeLockHygieneAndPairingToken(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < 5; j++ {
-					if _, _, err := mgr.RotateWorkerToken(Config{ID: "atomic-worker"}); err != nil {
+					if _, _, err := mgr.RotateWorkerToken("atomic-worker"); err != nil {
 						errCh <- err
 						return
 					}

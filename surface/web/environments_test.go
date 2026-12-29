@@ -996,22 +996,6 @@ func TestDesktopWorkerRegistrationAndRevocation(t *testing.T) {
 	if first.Env.ID != "laptop" || second.Env.ID != "laptop-2" || first.Token == second.Token || second.Env.Config.Worker.TokenHash != "" {
 		t.Fatal("registration did not isolate devices")
 	}
-	cancel := func(id, webToken, deviceToken string, want int) {
-		t.Helper()
-		resp, _ := doAuthedJSON(t, h.Client(), http.MethodDelete, h.URL+"/api/v1/environments/"+id+"/registration", webToken, map[string]string{"token": deviceToken})
-		if resp.StatusCode != want {
-			t.Fatalf("cancel %s = %d, want %d", id, resp.StatusCode, want)
-		}
-	}
-	cancel(first.Env.ID, first.Token, first.Token, 401)
-	cancel(first.Env.ID, login.Token, second.Token, 403)
-	cancel(first.Env.ID, login.Token, first.Token, 204)
-	if _, ok := s.GetEnvironment(first.Env.ID); ok {
-		t.Fatal("failed registration left a record")
-	}
-	if err := json.Unmarshal(post(register, login.Token, cfg, 200), &first); err != nil || first.Env.ID != cfg.ID {
-		t.Fatal("retry did not reclaim the original ID")
-	}
 	post(register, first.Token, cfg, 401)
 	post(revoke, "", nil, 401)
 	post(revoke, first.Token, map[string]string{"id": second.Env.ID}, http.StatusNoContent)
@@ -1026,8 +1010,10 @@ func TestDesktopWorkerRegistrationAndRevocation(t *testing.T) {
 	}
 	post("environments/worker-token", login.Token, env.Config{ID: second.Env.ID}, 409)
 	post("environments/worker-rotate", login.Token, env.Config{ID: "missing"}, 404)
-	post("environments/worker-rotate", login.Token, env.Config{ID: second.Env.ID}, 200)
-	cancel(second.Env.ID, login.Token, second.Token, 403)
+	post("environments/worker-rotate", login.Token, env.Config{ID: second.Env.ID, Description: "stale"}, 200)
+	if info, ok := s.GetEnvironment(second.Env.ID); !ok || info.Description != second.Env.Description {
+		t.Fatal("rotation overwrote the worker settings")
+	}
 	post(revoke, second.Token, nil, 401)
 }
 

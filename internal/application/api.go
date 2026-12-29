@@ -25,7 +25,6 @@ type API interface {
 	TestEnvironmentConfig(context.Context, env.Config) (env.Info, error)
 	CreateWorkerPairingToken(context.Context, env.Config) (string, env.Info, error)
 	RotateWorkerToken(context.Context, string) (string, env.Info, error)
-	CancelWorkerRegistration(context.Context, string, string) error
 	RegisterWorker(context.Context, string) (string, env.Info, error)
 	RevokeWorker(context.Context, string) error
 	ExecuteControl(context.Context, string, []string, string, func(string)) (string, error)

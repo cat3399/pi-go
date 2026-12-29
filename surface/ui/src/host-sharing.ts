@@ -1,5 +1,5 @@
 import { validRemoteEnvironmentId } from "./environments.ts";
-import { normalizeRemoteEndpoint, type RemoteApplicationClient } from "./http-client.ts";
+import { normalizeRemoteEndpoint } from "./http-client.ts";
 
 export interface ShareConfig {
   endpoint: string;
@@ -53,25 +53,5 @@ export function parseWorkerPairing(text: string): WorkerPairing | null {
     return {endpoint: normalizeRemoteEndpoint(endpoint), id, token};
   } catch {
     return null;
-  }
-}
-
-// Only an authenticated registration owns a new server record. Pasting an
-// existing pairing never grants permission to remove it.
-export async function registerAndPair(
-  client: RemoteApplicationClient,
-  preferredId: string,
-  pair: HostSharing["pair"],
-): Promise<void> {
-  const { environment: { id }, token } = await client.registerWorker(preferredId);
-  try {
-    await pair({ endpoint: client.endpoint, id, token });
-  } catch (error) {
-    try {
-      await client.cancelWorkerRegistration(id, token);
-    } catch {
-      throw new Error(`${error instanceof Error ? error.message : String(error)}。未能清理服务器上的注册记录 ${id}。`);
-    }
-    throw error;
   }
 }

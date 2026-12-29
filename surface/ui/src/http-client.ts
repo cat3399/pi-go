@@ -337,13 +337,6 @@ export class RemoteApplicationClient implements ApplicationClient {
     });
   }
 
-  cancelWorkerRegistration(id: string, token: string): Promise<void> {
-    return this.requestVoid(`/api/v1/environments/${encodeURIComponent(id)}/registration`, {
-      method: "DELETE",
-      body: JSON.stringify({ token }),
-    });
-  }
-
   rotateWorkerToken(id: string): Promise<WorkerPairingResult> {
     return this.request("/api/v1/environments/worker-rotate", {
       method: "POST",

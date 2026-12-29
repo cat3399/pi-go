@@ -800,29 +800,20 @@ test("desktop accepts only pairing data from the server", async () => {
   ]) assert.equal(parseWorkerPairing(input),null);
 });
 
-test("failed local pairing rolls back only the server identity just allocated", async () => {
-  const { registerAndPair } = await import("../src/host-sharing.ts");
+test("automatic registration, manual creation and ID-only rotation are distinct requests", async () => {
   const calls = [];
   const client = new RemoteApplicationClient("https://example.test/pi", {
     async request(endpoint, path, token, init) {
       calls.push([init.method, path, token, JSON.parse(init.body)]);
-      return init.method === "DELETE" ? {status: 204, body: ""} :
-        {status: 200, body: JSON.stringify({environment:{id:"studio-2"}, token:"piw_test"})};
+      return { status: 200, body: JSON.stringify({ environment: { id: "studio-2" }, token: "piw_test" }) };
     },
   }, "login");
-  await assert.rejects(registerAndPair(client, "studio", async value => {
-    assert.equal(value.id, "studio-2");
-    throw new Error("vault locked");
-  }), /vault locked/);
-  assert.deepEqual(calls, [
-    ["POST", "/api/v1/environments/worker-register", "login", {id:"studio"}],
-    ["DELETE", "/api/v1/environments/studio-2/registration", "login", {token:"piw_test"}],
-  ]);
-  calls.length = 0;
-  await registerAndPair(client, "studio", async () => {});
-  assert.equal(calls.length, 1);
-  await client.createWorkerPairingToken({id:"mac",driver:"worker"});
+  await client.registerWorker("studio");
+  await client.createWorkerPairingToken({ id: "mac", driver: "worker" });
   await client.rotateWorkerToken("mac");
-  assert.equal(calls[1][1], "/api/v1/environments/worker-token");
-  assert.equal(calls[2][1], "/api/v1/environments/worker-rotate");
+  assert.deepEqual(calls, [
+    ["POST", "/api/v1/environments/worker-register", "login", { id: "studio" }],
+    ["POST", "/api/v1/environments/worker-token", "login", { id: "mac", driver: "worker" }],
+    ["POST", "/api/v1/environments/worker-rotate", "login", { id: "mac" }],
+  ]);
 });

@@ -114,7 +114,7 @@ func (s *SharingService) ServiceStartup(ctx context.Context, _ wails.ServiceOpti
 	s.loadErr = err
 	for _, row := range rows {
 		row.Enabled = row.Enabled && row.AutoStart
-		s.install(row.Endpoint, row)
+		s.install(row.Endpoint, row, false)
 	}
 	s.notify()
 	return nil
@@ -205,16 +205,16 @@ func (s *SharingService) commit(ep string, next savedShare) error {
 		s.writeMu.Unlock()
 		return err
 	}
-	old := s.install(ep, next)
+	old := s.install(ep, next, false)
 	s.writeMu.Unlock()
 	s.notify()
 	old.stop()
 	return nil
 }
 
-// install is the sole owner of worker replacement. A label change goes over
-// the existing connection and cannot invalidate a session's execution binding.
-func (s *SharingService) install(ep string, next savedShare) *shareRun {
+// Only changes to execution settings replace a running worker. The next
+// handshake reads the current name and description from the saved share.
+func (s *SharingService) install(ep string, next savedShare, retry bool) *shareRun {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := s.devices[ep]
@@ -224,18 +224,24 @@ func (s *SharingService) install(ep string, next savedShare) *shareRun {
 	}
 	d := deviceShare{savedShare: next}
 	if next.Enabled {
-		if prev.Enabled && !next.executionChanged(prev.ShareConfig) && prev.run.status.Load().state != "error" {
+		if prev.Enabled && !retry && !next.executionChanged(prev.ShareConfig) {
 			d.run = prev.run
-			if next.Name != prev.Name || next.Description != prev.Description {
-				d.run.describe(next.ShareConfig)
-			}
 			prev.run = nil
 		} else {
-			d.run = startWorker(s.ctx, s.store, next.ShareConfig, prev.run, s.notify)
+			d.run = s.startWorker(next.ShareConfig, prev.run)
 		}
 	}
 	s.devices[ep] = d
 	return prev.run
+}
+
+// PairRegistered owns the newly issued token. A failed manual pairing must
+// never revoke a credential that may already be in use elsewhere.
+func (s *SharingService) PairRegistered(endpoint, id, token string) error {
+	if err := s.Pair(endpoint, id, token); err != nil {
+		return errors.Join(err, web.RevokeWorker(s.ctx, endpoint, token))
+	}
+	return nil
 }
 
 func (s *SharingService) Pair(endpoint, id, token string) error {
@@ -264,6 +270,12 @@ func (s *SharingService) SetEnabled(endpoint string, enabled bool) error {
 	return s.change(endpoint, func(d deviceShare) error {
 		if d.ID == "" {
 			return errors.New("尚未配对此服务器")
+		}
+		if d.Enabled == enabled {
+			if enabled && d.run.status.Load().state == "error" {
+				s.install(endpoint, d.savedShare, true).stop()
+			}
+			return nil
 		}
 		d.Enabled = enabled
 		return s.commit(endpoint, d.savedShare)

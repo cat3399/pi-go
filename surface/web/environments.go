@@ -27,7 +27,6 @@ func environmentRoutes(mux *http.ServeMux, api application.API, workerWS http.Ha
 	mux.HandleFunc("POST /api/v1/environments/worker-rotate", handleWorkerPairingToken(func(ctx context.Context, cfg env.Config) (string, env.Info, error) {
 		return api.RotateWorkerToken(ctx, cfg.ID)
 	}))
-	mux.HandleFunc("DELETE /api/v1/environments/{id}/registration", handleCancelWorkerRegistration(api))
 	mux.HandleFunc("POST "+workerRevokePath, handleWorkerRevoke(api))
 	mux.HandleFunc("GET "+WorkerWebSocketPath, handleWorkerWebSocket(api, workerWS))
 }
@@ -134,30 +133,6 @@ func handleWorkerPairingToken(issue func(context.Context, env.Config) (string, e
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"token": token, "environment": info})
-	}
-}
-
-// This route requires the same authenticated server client that registered the
-// device. The worker credential alone only authorizes revocation.
-func handleCancelWorkerRegistration(api application.API) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := readRequestBody(w, r)
-		if err != nil {
-			writeRequestBodyError(w, err)
-			return
-		}
-		var input struct {
-			Token string `json:"token"`
-		}
-		if json.Unmarshal(body, &input) != nil || input.Token == "" {
-			writeAPIError(w, http.StatusBadRequest, errors.New("missing registration token"))
-			return
-		}
-		if err := api.CancelWorkerRegistration(r.Context(), r.PathValue("id"), input.Token); err != nil {
-			writeEnvironmentError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

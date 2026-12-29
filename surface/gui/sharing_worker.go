@@ -13,10 +13,9 @@ type shareConnection struct{ state, message string }
 // One run per execution configuration. Callbacks belong to this run only,
 // so a late disconnect cannot change the status of its replacement.
 type shareRun struct {
-	cancel   context.CancelFunc
-	done     chan struct{}
-	status   atomic.Pointer[shareConnection]
-	metadata chan env.WorkerMetadata
+	cancel context.CancelFunc
+	done   chan struct{}
+	status atomic.Pointer[shareConnection]
 }
 
 func (r *shareRun) stop() {
@@ -26,21 +25,12 @@ func (r *shareRun) stop() {
 	}
 }
 
-// Only the newest label needs delivery, including during reconnect backoff.
-func (r *shareRun) describe(c ShareConfig) {
-	select {
-	case <-r.metadata:
-	default:
-	}
-	r.metadata <- env.WorkerMetadata{Name: c.Name, Description: c.Description}
-}
-
-func startWorker(parent context.Context, store shareStore, c ShareConfig, previous *shareRun, notify func()) *shareRun {
-	ctx, cancel := context.WithCancel(parent)
-	r := &shareRun{cancel: cancel, done: make(chan struct{}), metadata: make(chan env.WorkerMetadata, 1)}
+func (s *SharingService) startWorker(c ShareConfig, previous *shareRun) *shareRun {
+	ctx, cancel := context.WithCancel(s.ctx)
+	r := &shareRun{cancel: cancel, done: make(chan struct{})}
 	set := func(state, message string) {
 		r.status.Store(&shareConnection{state, message})
-		notify()
+		s.notify()
 	}
 	set("connecting", "")
 	go func() {
@@ -56,7 +46,7 @@ func startWorker(parent context.Context, store shareStore, c ShareConfig, previo
 			set("error", err.Error())
 			return
 		}
-		token, err := store.token(c)
+		token, err := s.store.token(c)
 		if err != nil {
 			set("error", err.Error())
 			return
@@ -68,7 +58,13 @@ func startWorker(parent context.Context, store shareStore, c ShareConfig, previo
 		}
 		err = env.RunWorkerClient(ctx, env.WorkerClientOptions{
 			HubURL: url, Token: token, HTTPClient: web.WorkerHTTPClient(),
-			ID: c.ID, Name: c.Name, Description: c.Description, MetadataUpdates: r.metadata,
+			ID: c.ID,
+			HandshakeLabels: func() (string, string) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				current := s.devices[c.Endpoint]
+				return current.Name, current.Description
+			},
 			DefaultCWD: c.CWD, AllowedRoots: c.Roots, ShellPath: c.ShellPath,
 			OnConnected: func() { set("online", "") },
 			OnDisconnected: func(error) {

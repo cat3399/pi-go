@@ -273,7 +273,7 @@ func encodeRawEnvironments(records []rawConfigRecord) ([]byte, error) {
 // the latest on-disk environments.json, applies ONLY cfg's upsert by ID (leaving
 // other IDs untouched), and atomically writes the merged file with 0600 mode.
 func UpsertConfigOnDisk(agentDir string, cfg Config) error {
-	return writeConfigOnDisk(agentDir, cfg, upsertConfig, "")
+	return writeConfigOnDisk(agentDir, &cfg, upsertConfig, "")
 }
 
 var ErrWorkerIDTaken = errors.New("worker id already registered")
@@ -284,19 +284,57 @@ const (
 	upsertConfig configWrite = iota
 	createWorker
 	registerWorker
-	rotateWorker
-	revokeWorker
+	updateWorkerToken
 )
 
-// Check the disk copy under the same lock as the write. Other processes may
-// have registered a device or rotated a token since this manager was opened.
-func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHash string) error {
+// A token change only updates the credential on the latest disk record.
+// Return that record to the caller so the live driver uses the same settings.
+func writeConfigOnDisk(agentDir string, cfg *Config, mode configWrite, previousHash string) error {
 	agentDir = strings.TrimSpace(agentDir)
 	if agentDir == "" {
 		return nil
 	}
 	c := cfg.Clone()
 	c.ID = strings.TrimSpace(c.ID)
+	unlock, err := acquireEnvironmentsLock(agentDir, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	records, _, err := readRawEnvironmentsLocked(agentDir)
+	if err != nil {
+		return err
+	}
+	merged := make([]rawConfigRecord, 0, len(records)+1)
+	found := false
+	for _, rec := range records {
+		if rec.id != c.ID {
+			merged = append(merged, rec)
+			continue
+		}
+		found = true
+		switch mode {
+		case createWorker, registerWorker:
+			return ErrWorkerIDTaken
+		case updateWorkerToken:
+			var current Config
+			if json.Unmarshal(rec.raw, &current) != nil || current.Driver != DriverWorker {
+				return ErrAccessDenied
+			}
+			if current.Worker == nil {
+				current.Worker = &WorkerConfig{}
+			}
+			if current.Worker.TokenHash != previousHash {
+				return ErrAccessDenied
+			}
+			current.ID = c.ID
+			current.Worker.TokenHash = c.Worker.TokenHash
+			c = current
+		}
+	}
+	if mode == updateWorkerToken && !found {
+		return ErrAccessDenied
+	}
 	clearDerivedSecretFlags(&c)
 	if err := c.Validate(); err != nil {
 		return err
@@ -305,76 +343,22 @@ func writeConfigOnDisk(agentDir string, cfg Config, mode configWrite, previousHa
 	if err != nil {
 		return fmt.Errorf("encode environment %q: %w", c.ID, err)
 	}
-
-	unlock, err := acquireEnvironmentsLock(agentDir, true)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	records, _, err := readRawEnvironmentsLocked(agentDir)
-	if err != nil {
-		return err
-	}
-	merged := make([]rawConfigRecord, 0, len(records)+1)
-	found := false
-	for _, rec := range records {
-		if rec.id == c.ID {
-			found = true
-			switch mode {
-			case createWorker, registerWorker:
-				return ErrWorkerIDTaken
-			case rotateWorker, revokeWorker:
-				var current Config
-				if json.Unmarshal(rec.raw, &current) != nil || current.Driver != DriverWorker {
-					return ErrAccessDenied
-				}
-				if current.Worker == nil {
-					current.Worker = &WorkerConfig{}
-				}
-				if current.Worker.TokenHash != previousHash {
-					return ErrAccessDenied
-				}
-				if mode == rotateWorker {
-					continue
-				}
-				current.Worker.TokenHash = ""
-				clearDerivedSecretFlags(&current)
-				encoded, err = json.Marshal(current)
-				if err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		merged = append(merged, rec)
-	}
-	if (mode == revokeWorker || mode == rotateWorker) && !found {
-		return ErrAccessDenied
-	}
 	merged = append(merged, rawConfigRecord{id: c.ID, raw: encoded})
-
 	payload, err := encodeRawEnvironments(merged)
 	if err != nil {
 		return err
 	}
-	return fileio.WritePrivate(EnvironmentsConfigPath(agentDir), payload)
+	if err := fileio.WritePrivate(EnvironmentsConfigPath(agentDir), payload); err != nil {
+		return err
+	}
+	*cfg = c
+	return nil
 }
 
 // DeleteConfigOnDisk acquires the cross-process environments file lock, reloads
 // the latest on-disk environments.json, removes ONLY entries matching id
 // (leaving other IDs untouched), and atomically writes the merged file.
 func DeleteConfigOnDisk(agentDir, id string) error {
-	return deleteConfigOnDisk(agentDir, id, "")
-}
-
-func matchesRegistration(c Config, hash string) bool {
-	return c.Driver == DriverWorker && c.Worker != nil && c.Worker.TokenHash == hash &&
-		c.Name == c.ID && c.Description == "" && c.DefaultCWD == "" && len(c.Worker.AllowedRoots) == 0 &&
-		c.ShellPath == "" && c.CommandPrefix == "" && len(c.Env) == 0
-}
-
-func deleteConfigOnDisk(agentDir, id, registrationHash string) error {
 	agentDir = strings.TrimSpace(agentDir)
 	id = strings.TrimSpace(id)
 	if agentDir == "" || id == "" {
@@ -403,12 +387,6 @@ func deleteConfigOnDisk(agentDir, id, registrationHash string) error {
 	removed := false
 	for _, rec := range records {
 		if rec.id == id {
-			if registrationHash != "" {
-				var current Config
-				if json.Unmarshal(rec.raw, &current) != nil || !matchesRegistration(current, registrationHash) {
-					return ErrAccessDenied
-				}
-			}
 			removed = true
 			continue
 		}
