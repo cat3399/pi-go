@@ -77,7 +77,7 @@ func (s *Store) SetAPIKey(ctx context.Context, provider, key string, environment
 	if err != nil {
 		return failure(KindInvalid, "set credential", provider, err)
 	}
-	return s.mutate(ctx, "set credential", provider, func(root map[string]json.RawMessage) { root[provider] = encoded })
+	return s.mutate(ctx, "set credential", provider, func(root map[string]json.RawMessage) (bool, error) { root[provider] = encoded; return true, nil })
 }
 
 // SetOAuth stores an already validated OpenAI Codex credential. It is used by
@@ -91,7 +91,7 @@ func (s *Store) SetOAuth(ctx context.Context, provider string, credential OAuthC
 	if err != nil {
 		return err
 	}
-	return s.mutate(ctx, "set OAuth credential", provider, func(root map[string]json.RawMessage) { root[provider] = encoded })
+	return s.mutate(ctx, "set OAuth credential", provider, func(root map[string]json.RawMessage) (bool, error) { root[provider] = encoded; return true, nil })
 }
 
 // ModifyOAuth runs fn while holding both auth-store locks. A returned persist
@@ -172,13 +172,38 @@ func mergeOAuthExtra(current, next map[string]json.RawMessage) map[string]json.R
 }
 
 func (s *Store) Delete(ctx context.Context, provider string) error {
-	if !validProviderID(provider) {
-		return failure(KindInvalid, "delete credential", provider, nil)
-	}
-	return s.mutate(ctx, "delete credential", provider, func(root map[string]json.RawMessage) { delete(root, provider) })
+	_, err := s.DeleteIfType(ctx, provider, "")
+	return err
 }
 
-func (s *Store) mutate(ctx context.Context, operation, provider string, change func(map[string]json.RawMessage)) error {
+// DeleteIfType checks and removes the same stored credential under one lock.
+func (s *Store) DeleteIfType(ctx context.Context, provider, expected string) (bool, error) {
+	if !validProviderID(provider) {
+		return false, failure(KindInvalid, "delete credential", provider, nil)
+	}
+	deleted := false
+	err := s.mutate(ctx, "delete credential", provider, func(root map[string]json.RawMessage) (bool, error) {
+		raw, ok := root[provider]
+		if !ok {
+			return false, nil
+		}
+		if expected != "" {
+			current, err := parseCredential(raw, provider)
+			if err != nil {
+				return false, err
+			}
+			if current.Type != expected {
+				return false, ErrCredentialType
+			}
+		}
+		delete(root, provider)
+		deleted = true
+		return true, nil
+	})
+	return deleted && err == nil, err
+}
+
+func (s *Store) mutate(ctx context.Context, operation, provider string, change func(map[string]json.RawMessage) (bool, error)) error {
 	if cause := context.Cause(ctx); cause != nil {
 		return failure(KindCancelled, operation, provider, cause)
 	}
@@ -202,7 +227,9 @@ func (s *Store) mutate(ctx context.Context, operation, provider string, change f
 	if !exists {
 		root = make(map[string]json.RawMessage)
 	}
-	change(root)
+	if changed, err := change(root); err != nil || !changed {
+		return err
+	}
 	encoded, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return failure(KindIO, operation, provider, err)

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/cat3399/pi-go/internal/filelock"
 	"github.com/cat3399/pi-go/internal/model/catalog"
 	"github.com/cat3399/pi-go/internal/provider"
 )
@@ -215,15 +216,6 @@ func SyncBuiltinCatalog(ctx context.Context, target string, options catalog.Sync
 	if err != nil {
 		return catalog.SyncResult{}, err
 	}
-	previous, err := catalog.Read(target)
-	if errors.Is(err, os.ErrNotExist) {
-		previous = baseline
-	} else if err != nil {
-		return catalog.SyncResult{}, err
-	}
-	if _, err := projectBuiltinCatalog(previous); err != nil {
-		return catalog.SyncResult{}, err
-	}
 	policy, err := catalog.DecodePolicy(embeddedCatalogPolicyJSON)
 	if err != nil {
 		return catalog.SyncResult{}, err
@@ -233,6 +225,21 @@ func SyncBuiltinCatalog(ctx context.Context, target string, options catalog.Sync
 		return catalog.SyncResult{}, err
 	}
 	if _, err := projectBuiltinCatalog(updated); err != nil {
+		return catalog.SyncResult{}, err
+	}
+	// Compare against the latest installation only after downloading.
+	unlock, err := filelock.Acquire(ctx, target+".lock")
+	if err != nil {
+		return catalog.SyncResult{}, err
+	}
+	defer unlock()
+	previous, err := catalog.Read(target)
+	if errors.Is(err, os.ErrNotExist) {
+		previous = baseline
+	} else if err != nil {
+		return catalog.SyncResult{}, err
+	}
+	if _, err := projectBuiltinCatalog(previous); err != nil {
 		return catalog.SyncResult{}, err
 	}
 	result, err := catalog.Compare(previous, updated).Report()

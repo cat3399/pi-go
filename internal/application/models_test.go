@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/auth"
@@ -429,4 +430,33 @@ func TestModelEditsUseRuntimeConfigRules(t *testing.T) {
 	if err != nil || !bytes.Equal(data, after) || s.CurrentRevision() != before {
 		t.Fatal("failed validation published a change")
 	}
+}
+
+func TestSlowCatalogDoesNotBlockCredentialChanges(t *testing.T) {
+	s := projectTestService(t, t.TempDir(), testenv.AgentDir(t))
+	entered, release := make(chan struct{}), make(chan struct{})
+	s.modelHTTP = modelSyncHTTPFunc(func(*http.Request) (*http.Response, error) {
+		close(entered)
+		<-release
+		return nil, io.ErrUnexpectedEOF
+	})
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = s.SyncBuiltinModels(t.Context()) }()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("sync did not start")
+	}
+	deleted := make(chan error, 1)
+	go func() { deleted <- s.DeleteProviderCredential(t.Context(), "deepseek", "api_key") }()
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("credential change blocked on catalog download")
+	}
+	close(release)
+	<-done
 }

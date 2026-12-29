@@ -2011,3 +2011,23 @@ func TestOpenFileLocalReturnsReadSeekerAndConcurrentPairingTokens(t *testing.T) 
 		t.Fatalf("race-worker final info = (%#v, %v)", info, ok)
 	}
 }
+
+func TestResourceWritesAreScopedAndWaitingIsCancellable(t *testing.T) {
+	cwd := t.TempDir()
+	s := projectTestService(t, cwd, t.TempDir())
+	release, err := s.lockResources(t.Context(), "remote")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := s.SaveUploads(ctx, env.LocalID, cwd, []UploadFile{{Name: "independent", Data: []byte("ok")}}, UploadConflictError); err != nil {
+		t.Fatal(err)
+	}
+	wait, stop := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer stop()
+	if _, err := s.lockResources(wait, "remote"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same-environment waiter: %v", err)
+	}
+}

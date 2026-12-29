@@ -94,8 +94,6 @@ type ProviderAuthInfo struct {
 type ModelSyncResult = catalog.SyncResult
 
 func (s *Service) SyncBuiltinModels(ctx context.Context) (ModelSyncResult, error) {
-	s.modelMu.Lock()
-	defer s.modelMu.Unlock()
 	result, err := modelcatalog.SyncBuiltinCatalog(normalizeContext(ctx), filepath.Join(s.paths.AgentDir, catalog.Filename), catalog.SyncOptions{Client: s.modelHTTP})
 	if err != nil && !result.Published {
 		return result, err
@@ -399,8 +397,6 @@ func (s *Service) SetProviderAPIKey(ctx context.Context, providerID, apiKey stri
 	if err != nil {
 		return err
 	}
-	s.modelMu.Lock()
-	defer s.modelMu.Unlock()
 	err = store.SetAPIKey(normalizeContext(ctx), providerID, apiKey, nil)
 	if err == nil {
 		s.publishConfiguration("", true, false)
@@ -417,17 +413,11 @@ func (s *Service) DeleteProviderCredential(ctx context.Context, providerID, expe
 	if err != nil {
 		return err
 	}
-	s.modelMu.Lock()
-	defer s.modelMu.Unlock()
-	credential, exists, err := store.Read(normalizeContext(ctx), providerID)
-	if err != nil || !exists {
-		return err
+	deleted, err := store.DeleteIfType(normalizeContext(ctx), providerID, expectedType)
+	if errors.Is(err, auth.ErrCredentialType) {
+		return fmt.Errorf("%w: %s", ErrCredentialTypeMismatch, providerID)
 	}
-	if expectedType != "" && credential.Type != expectedType {
-		return fmt.Errorf("%w: %s is authenticated with %s", ErrCredentialTypeMismatch, providerID, credential.Type)
-	}
-	err = store.Delete(normalizeContext(ctx), providerID)
-	if err == nil {
+	if err == nil && deleted {
 		s.publishConfiguration("", true, false)
 	}
 	return err

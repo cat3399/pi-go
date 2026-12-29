@@ -195,8 +195,11 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 	if err != nil {
 		return err
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
+	unlock, err := s.lockResources(ctx, normID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	snapshot, driver, resolved, style, err := s.loadResourceSnapshot(ctx, normID, cwd)
 	if err != nil {
 		return err
@@ -308,6 +311,14 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 		return errors.Join(fmt.Errorf("verify updated skill: %w", verifyErr), rollbackErr)
 	}
 
+	// A remote project may select a user skill stored on the core host.
+	if normID != env.LocalID {
+		unlockLocal, err := s.lockResources(ctx, env.LocalID)
+		if err != nil {
+			return err
+		}
+		defer unlockLocal()
+	}
 	info, err := os.Stat(localRequested)
 	if err != nil || !info.Mode().IsRegular() {
 		return os.ErrNotExist

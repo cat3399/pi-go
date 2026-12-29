@@ -291,8 +291,11 @@ func (s *Service) DeleteFile(ctx context.Context, envID, target string) error {
 		return err
 	}
 
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
+	unlock, err := s.lockResources(ctx, normID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	_, resolvedParent, err := s.authorizeResourcePathInEnv(ctx, normID, parent, true)
 	if err != nil {
 		return err
@@ -398,8 +401,11 @@ func (s *Service) SaveUploads(ctx context.Context, envID, directory string, file
 		return UploadResult{}, err
 	}
 
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
+	unlock, err := s.lockResources(ctx, normID)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	defer unlock()
 	driver, resolved, err := s.authorizeResourcePathInEnv(ctx, normID, directory, true)
 	if err != nil {
 		return UploadResult{}, err

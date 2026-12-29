@@ -421,3 +421,19 @@ func TestRuntimeOverlayDoesNotPersistAndDeleteClearsBoth(t *testing.T) {
 		t.Fatalf("post delete = %t, %v", exists, err)
 	}
 }
+
+func TestDeleteIfTypeKeepsAReplacementCredential(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.SetAPIKey(t.Context(), "test", "sample", nil); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := s.DeleteIfType(t.Context(), "test", "oauth"); changed || !errors.Is(err, ErrCredentialType) {
+		t.Fatalf("stale delete: %t %v", changed, err)
+	}
+	if changed, err := s.DeleteIfType(t.Context(), "test", "api_key"); !changed || err != nil {
+		t.Fatalf("delete: %t %v", changed, err)
+	}
+	if changed, err := s.DeleteIfType(t.Context(), "test", "api_key"); changed || err != nil {
+		t.Fatalf("repeat delete: %t %v", changed, err)
+	}
+}

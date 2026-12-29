@@ -21,6 +21,26 @@ type ProjectTrustStatus struct {
 	Trusted       bool
 }
 
+// File, trust and skill mutations in one environment may touch the same
+// paths. A slow remote operation must not block a different environment.
+func (s *Service) lockResources(ctx context.Context, envID string) (func(), error) {
+	done := make(chan struct{})
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		active, loaded := s.resourceWrites.LoadOrStore(envID, done)
+		if !loaded {
+			return func() { s.resourceWrites.Delete(envID); close(done) }, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-active.(chan struct{}):
+		}
+	}
+}
+
 func (s *Service) ProjectTrust(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
 	ctx = normalizeContext(ctx)
 	normID, err := validateOptionalEnvID(envID)
@@ -65,8 +85,11 @@ func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectT
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
+	unlock, err := s.lockResources(ctx, normID)
+	if err != nil {
+		return ProjectTrustStatus{}, err
+	}
+	defer unlock()
 	status, err := s.ProjectTrust(ctx, normID, resolved)
 	if err != nil {
 		return ProjectTrustStatus{}, err

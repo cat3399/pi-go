@@ -166,8 +166,7 @@ type Service struct {
 	attachExternal      func(target SessionControlTarget) (map[string]string, io.Closer, error)
 	mutationMu          sync.Mutex
 	envConfigMu         sync.Mutex
-	resourceMu          sync.Mutex
-	modelMu             sync.Mutex
+	resourceWrites      sync.Map // normalized environment ID -> completion channel
 	modelHTTP           HTTPDoer
 	modelCatalogURL     string
 	modelCatalogMu      sync.Mutex

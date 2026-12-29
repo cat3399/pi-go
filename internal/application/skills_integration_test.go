@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cat3399/pi-go/internal/app"
 )
@@ -89,6 +90,7 @@ func TestNativeProjectSkillSearchInstallCheckAndUpdate(t *testing.T) {
 		description string
 	}
 	state := &registryState{hash: firstHash, description: "Review code safely"}
+	downloading, release := make(chan struct{}), make(chan struct{})
 	registry := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		state.RLock()
 		hash, description := state.hash, state.description
@@ -100,6 +102,10 @@ func TestNativeProjectSkillSearchInstallCheckAndUpdate(t *testing.T) {
 				{"id": "acme/skills/tiny", "name": "tiny", "source": "acme/skills", "installs": 3},
 			}})
 		case request.URL.Path == "/repos/acme/skills/zipball/HEAD":
+			if hash == secondHash {
+				close(downloading)
+				<-release
+			}
 			writer.Header().Set("Content-Type", "application/zip")
 			_, _ = writer.Write(skillArchive(t, description))
 		case request.URL.Path == "/repos/acme/skills/git/trees/HEAD":
@@ -196,9 +202,34 @@ func TestNativeProjectSkillSearchInstallCheckAndUpdate(t *testing.T) {
 	if len(updates) != 1 || updates[0].State != SkillUpdateAvailable || updates[0].LatestVersion != secondHash {
 		t.Fatalf("available update = %#v", updates)
 	}
-	updated, err := service.UpdateSkill(context.Background(), SkillUpdateRequest{
-		CWD: cwd, Package: "acme/skills@review", Scope: SkillScopeProject,
-	})
+	var updated SkillInfo
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		updated, err = service.UpdateSkill(t.Context(), SkillUpdateRequest{
+			CWD: cwd, Package: "acme/skills@review", Scope: SkillScopeProject,
+		})
+	}()
+	select {
+	case <-downloading:
+	case <-done:
+		t.Fatalf("update finished early: %v", err)
+	}
+	uploaded := make(chan error, 1)
+	go func() {
+		_, uploadErr := service.SaveUploads(t.Context(), "", cwd, []UploadFile{{Name: "independent.txt", Data: []byte("data")}}, UploadConflictError)
+		uploaded <- uploadErr
+	}()
+	select {
+	case e := <-uploaded:
+		if e != nil {
+			t.Error(e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("upload blocked on skill download")
+	}
+	close(release)
+	<-done
 	if err != nil {
 		t.Fatal(err)
 	}

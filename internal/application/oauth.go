@@ -126,9 +126,7 @@ func (s *Service) StartProviderOAuth(ctx context.Context, providerID string) (*P
 			if storeErr != nil {
 				waitErr = storeErr
 			} else {
-				s.modelMu.Lock()
 				waitErr = store.SetOAuth(transactionContext, providerID, credential)
-				s.modelMu.Unlock()
 			}
 		}
 		if waitErr == nil {

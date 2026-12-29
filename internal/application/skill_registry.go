@@ -193,8 +193,11 @@ func (s *Service) InstallSkill(ctx context.Context, request SkillInstallRequest)
 	if err != nil {
 		return SkillInfo{}, err
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
+	unlock, err := s.lockResources(ctx, env.LocalID)
+	if err != nil {
+		return SkillInfo{}, err
+	}
+	defer unlock()
 	if request.Scope == SkillScopeProject {
 		status, statusErr := s.ProjectTrust(ctx, env.LocalID, cwd)
 		if statusErr != nil {
@@ -264,22 +267,9 @@ func (s *Service) UpdateSkill(ctx context.Context, request SkillUpdateRequest) (
 	if err != nil {
 		return SkillInfo{}, err
 	}
-	s.resourceMu.Lock()
-	defer s.resourceMu.Unlock()
-	snapshot, err := s.ListSkills(ctx, env.LocalID, cwd)
+	selected, err := s.installedSkill(ctx, cwd, request.Package, request.Scope)
 	if err != nil {
 		return SkillInfo{}, err
-	}
-	var selected *SkillInfo
-	for index := range snapshot.Skills {
-		install := snapshot.Skills[index].Install
-		if install != nil && install.Package == request.Package && install.Scope == request.Scope {
-			selected = &snapshot.Skills[index]
-			break
-		}
-	}
-	if selected == nil || selected.Install == nil {
-		return SkillInfo{}, ErrInstalledSkillMissing
 	}
 	if !selected.Install.CanCheckForUpdates {
 		return SkillInfo{}, ErrSkillUpdateUnsupported
@@ -289,6 +279,19 @@ func (s *Service) UpdateSkill(ctx context.Context, request SkillUpdateRequest) (
 	if err != nil {
 		return SkillInfo{}, err
 	}
+	unlock, err := s.lockResources(ctx, env.LocalID)
+	if err != nil {
+		return SkillInfo{}, err
+	}
+	defer unlock()
+	// The selected installation may have been replaced during download.
+	current, err := s.installedSkill(ctx, cwd, request.Package, request.Scope)
+	if err != nil {
+		return SkillInfo{}, err
+	}
+	if current.FilePath != selected.FilePath || *current.Install != *selected.Install {
+		return SkillInfo{}, fmt.Errorf("%w: installation changed during download", ErrInvalidSkillRequest)
+	}
 	if err := s.publishSkill(ctx, cwd, request.Scope, remote, true); err != nil {
 		return SkillInfo{}, err
 	}
@@ -296,15 +299,23 @@ func (s *Service) UpdateSkill(ctx context.Context, request SkillUpdateRequest) (
 	return s.findInstalledSkill(ctx, cwd, request.Scope, request.Package)
 }
 
-func (s *Service) findInstalledSkill(ctx context.Context, cwd string, scope SkillInstallScope, pkg string) (SkillInfo, error) {
+func (s *Service) installedSkill(ctx context.Context, cwd, pkg string, scope SkillInstallScope) (SkillInfo, error) {
 	snapshot, err := s.ListSkills(ctx, env.LocalID, cwd)
 	if err != nil {
 		return SkillInfo{}, err
 	}
 	for _, skill := range snapshot.Skills {
-		if skill.Install != nil && skill.Install.Scope == scope && skill.Install.Package == pkg {
+		if install := skill.Install; install != nil && install.Package == pkg && install.Scope == scope {
 			return skill, nil
 		}
+	}
+	return SkillInfo{}, ErrInstalledSkillMissing
+}
+
+func (s *Service) findInstalledSkill(ctx context.Context, cwd string, scope SkillInstallScope, pkg string) (SkillInfo, error) {
+	skill, err := s.installedSkill(ctx, cwd, pkg, scope)
+	if !errors.Is(err, ErrInstalledSkillMissing) {
+		return skill, err
 	}
 	parsed, parseErr := parseSkillPackage(pkg)
 	if parseErr != nil {
