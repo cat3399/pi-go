@@ -1,27 +1,35 @@
 package fileio
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 )
 
-// WritePrivate atomically replaces a local file. The owner controls creation
-// of the parent directory and serialization of read-modify-write operations.
+// WritePrivate publishes owner-only settings and cache files.
 func WritePrivate(target string, payload []byte) error {
+	return WriteAtomic(target, payload, 0o600)
+}
+
+// WriteAtomic replaces a local file after syncing its contents. The caller
+// owns parent-directory creation and serialization of read-modify-write.
+func WriteAtomic(target string, payload []byte, mode os.FileMode) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
+	name := tmp.Name()
 	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
+		if tmp != nil {
+			err = errors.Join(err, tmp.Close())
+		}
+		if err != nil {
+			if cleanup := os.Remove(name); cleanup != nil && !errors.Is(cleanup, os.ErrNotExist) {
+				err = errors.Join(err, cleanup)
+			}
 		}
 	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(mode.Perm()); err != nil {
 		return err
 	}
 	if _, err := tmp.Write(payload); err != nil {
@@ -30,12 +38,10 @@ func WritePrivate(target string, payload []byte) error {
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	err = tmp.Close()
+	tmp = nil
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.Rename(name, target)
 }

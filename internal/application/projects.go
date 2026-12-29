@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/filelock"
 )
 
@@ -277,7 +278,7 @@ func (s *Service) writeProjectCatalogLocked(catalog projectCatalogFile) error {
 	if err := os.MkdirAll(s.paths.AgentDir, 0o700); err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(s.paths.AgentDir, "projects.json"), data, 0o600)
+	return fileio.WritePrivate(filepath.Join(s.paths.AgentDir, "projects.json"), data)
 }
 
 func encodeHiddenProject(envID, path string) string {

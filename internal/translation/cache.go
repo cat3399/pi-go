@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 const (
@@ -145,5 +147,5 @@ func (c *Cache) Put(key, value string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return
 	}
-	_ = writeFileAtomic(path, data, 0600)
+	_ = fileio.WritePrivate(path, data)
 }

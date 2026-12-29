@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/auth"
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 const (
@@ -536,7 +537,7 @@ func SaveSettings(agentDir string, settings Settings) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, 0600)
+	return fileio.WritePrivate(path, data)
 }
 
 // Translator executes translation requests using persisted settings and bounded caching.
@@ -1086,36 +1087,4 @@ func AlreadyInTargetLanguage(text, targetLang string) bool {
 	default:
 		return false
 	}
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".pi-go-translation-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if tmp != nil {
-			err = errors.Join(err, tmp.Close())
-		}
-		if removeErr := os.Remove(tmpPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			err = errors.Join(err, removeErr)
-		}
-	}()
-	if err := tmp.Chmod(mode); err != nil {
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		tmp = nil
-		return err
-	}
-	tmp = nil
-	return os.Rename(tmpPath, path)
 }

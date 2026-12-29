@@ -17,6 +17,7 @@ import (
 	"github.com/cat3399/pi-go/internal/agent"
 	"github.com/cat3399/pi-go/internal/app"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/filelock"
 	"github.com/cat3399/pi-go/internal/llm"
 	"github.com/cat3399/pi-go/internal/product"
@@ -583,7 +584,7 @@ func (x *externalSession) load(ctx context.Context, b backendBinding) error {
 			_ = history.manager.Close()
 			return err
 		}
-		if err = writeFileAtomic(promptFile, []byte(appendPrompt), 0600); err != nil {
+		if err = fileio.WritePrivate(promptFile, []byte(appendPrompt)); err != nil {
 			if control != nil {
 				_ = control.Close()
 			}

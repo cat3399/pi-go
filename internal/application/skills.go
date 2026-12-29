@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/resource"
 )
@@ -337,7 +338,7 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 	if bytes.Equal(updated, data) {
 		return nil
 	}
-	if err := writeFileAtomic(localRequested, updated, info.Mode().Perm()); err != nil {
+	if err := fileio.WriteAtomic(localRequested, updated, info.Mode().Perm()); err != nil {
 		return err
 	}
 	scope := resolved
@@ -358,7 +359,7 @@ func (s *Service) SetSkillModelInvocation(ctx context.Context, envID, cwd, fileP
 		}
 		verifyErr = errors.New("updated skill was not discoverable")
 	}
-	rollbackErr := writeFileAtomic(localRequested, data, info.Mode().Perm())
+	rollbackErr := fileio.WriteAtomic(localRequested, data, info.Mode().Perm())
 	return errors.Join(fmt.Errorf("verify updated skill: %w", verifyErr), rollbackErr)
 }
 
@@ -442,37 +443,6 @@ func rewriteSkillInvocation(data []byte, disabled bool) ([]byte, error) {
 	}
 	result = append(result, data[frontEnd:]...)
 	return result, nil
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
-	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".pi-go-write-*")
-	if err != nil {
-		return err
-	}
-	temporaryPath := temporary.Name()
-	defer func() {
-		if temporary != nil {
-			err = errors.Join(err, temporary.Close())
-		}
-		if cleanupErr := os.Remove(temporaryPath); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
-			err = errors.Join(err, cleanupErr)
-		}
-	}()
-	if err := temporary.Chmod(mode); err != nil {
-		return err
-	}
-	if _, err := temporary.Write(data); err != nil {
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	temporary = nil
-	return os.Rename(temporaryPath, path)
 }
 
 func canonicalExistingPath(path string) (string, error) {

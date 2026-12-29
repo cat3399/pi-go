@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/filelock"
 )
 
@@ -184,7 +185,7 @@ func (s *Service) WriteDraftText(ctx context.Context, key string, update DraftTe
 	if err := ctx.Err(); err != nil {
 		return DraftTextWriteResult{}, err
 	}
-	if err := writeFileAtomic(path, encoded, 0o600); err != nil {
+	if err := fileio.WritePrivate(path, encoded); err != nil {
 		return DraftTextWriteResult{}, err
 	}
 	return DraftTextWriteResult{Saved: true, Draft: next}, nil

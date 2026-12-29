@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 	"github.com/cat3399/pi-go/internal/product"
 	"github.com/cat3399/pi-go/internal/resource"
 	yaml "go.yaml.in/yaml/v3"
@@ -679,7 +680,7 @@ func writeSkillLock(lockPath string, skills map[string]skillLockEntry, version i
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return writeFileAtomic(lockPath, encoded, 0o600)
+	return fileio.WritePrivate(lockPath, encoded)
 }
 
 func (s *Service) gitTreeHash(ctx context.Context, source, ref, folder string) (string, error) {

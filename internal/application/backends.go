@@ -12,6 +12,7 @@ import (
 
 	"github.com/cat3399/pi-go/internal/acp"
 	"github.com/cat3399/pi-go/internal/env"
+	"github.com/cat3399/pi-go/internal/fileio"
 )
 
 // BackendSettings belong to the host user. Defaults apply only at creation.
@@ -131,7 +132,7 @@ func saveBackendJSON(path string, v any) error {
 	if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, 0600)
+	return fileio.WritePrivate(path, data)
 }
 
 // ProbeBackend never opens a conversation or sends a prompt. Account login
