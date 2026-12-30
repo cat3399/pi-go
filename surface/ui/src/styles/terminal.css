@@ -1,0 +1,101 @@
+.pi-terminal-actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  margin-bottom: 3px;
+  --wails-draggable: no-drag;
+}
+
+.pi-terminal-actions .pi-icon-button {
+  width: 27px;
+  height: 27px;
+}
+
+.pi-terminal-panel,
+.pi-terminal-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.pi-terminal-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 18px;
+  color: var(--pi-text-tertiary);
+}
+
+.pi-terminal-empty button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pi-terminal-screen {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 10px 4px 14px;
+}
+
+.pi-terminal-screen .xterm {
+  height: 100%;
+}
+
+/* Keep touch drags on xterm's scrollbar instead of handing them to page panning. */
+.pi-terminal-screen .xterm .scrollbar {
+  touch-action: none;
+}
+
+.pi-terminal-screen.is-readonly,
+.pi-terminal-screen.is-readonly .xterm,
+.pi-terminal-screen.is-readonly .xterm * {
+  cursor: not-allowed;
+}
+
+.pi-terminal-status {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  min-height: 29px;
+  padding: 2px 12px;
+  border-top: 1px solid var(--pi-border-subtle);
+  color: var(--pi-text-tertiary);
+  font-size: 10px;
+}
+
+.pi-terminal-status > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pi-terminal-state {
+  width: 5px;
+  height: 5px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--pi-text-placeholder);
+}
+
+.pi-terminal-state.is-running { background: #43865a; }
+
+.pi-terminal-error {
+  padding: 8px 12px;
+  color: var(--pi-error);
+  font-size: 12px;
+}
+
+.pi-terminal-env-badge {
+  max-width: 110px;
+  margin-right: 4px;
+}

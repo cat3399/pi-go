@@ -1,0 +1,148 @@
+.pi-skills-topbar {
+  margin-bottom: 20px;
+}
+
+.pi-skills-settings .pi-clean-details {
+  margin-top: 18px;
+}
+
+.pi-resource-viewer,
+.pi-resource-editor {
+  margin-bottom: 20px;
+}
+
+.pi-resource-path {
+  display: block;
+  margin-top: 2px;
+  color: var(--pi-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: var(--pi-font-regular);
+  overflow-wrap: anywhere;
+}
+
+.pi-resource-code-view {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--pi-border);
+  border-radius: 10px;
+  background: var(--pi-bg);
+  color: var(--pi-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.pi-resource-item-block + .pi-resource-item-block,
+.pi-resource-row + .pi-resource-row {
+  border-top: 1px solid var(--pi-border-subtle);
+}
+
+.pi-resource-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 18px;
+}
+
+.pi-resource-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pi-resource-title-line strong {
+  font-size: 13.5px;
+  font-weight: var(--pi-font-medium);
+}
+
+.pi-resource-title-line code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  font-weight: var(--pi-font-semibold);
+}
+
+.pi-template-arg {
+  color: var(--pi-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.pi-resource-row .pi-settings-row-info small {
+  color: var(--pi-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.pi-empty-resource-card {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 28px 20px;
+  text-align: center;
+}
+
+.pi-empty-resource-card p {
+  margin: 0;
+  color: var(--pi-text-secondary);
+  font-size: 13.5px;
+}
+
+.pi-empty-inline-row {
+  padding: 16px 18px;
+  color: var(--pi-text-tertiary);
+  font-size: 13px;
+}
+
+.pi-path-chip-list {
+  display: grid;
+  gap: 6px;
+}
+
+.pi-path-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 4px 11px;
+  border: 1px solid var(--pi-border);
+  border-radius: 9px;
+  background: var(--pi-panel);
+}
+
+.pi-path-chip code {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.pi-market-install-card {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.pi-market-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: var(--pi-font-medium);
+}
+
+.pi-market-search-bar {
+  margin-bottom: 16px;
+}
