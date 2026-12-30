@@ -379,7 +379,7 @@ function ToolDataSection(props: {
 
   return (
     <div className={`pi-tool-section pi-overlay-scroll-host is-${props.kind}`} data-entry-id={props.entryId}>
-      <div ref={viewportRef} className="pi-tool-section-content pi-overlay-scroll-viewport">{props.children}</div>
+      <div ref={viewportRef} className="pi-output-viewport pi-overlay-scroll-viewport">{props.children}</div>
       <button
         className="pi-tool-section-copy"
         type="button"
@@ -502,7 +502,7 @@ const ToolCall = memo(function ToolCall({
           {output && (!hasFileChange || failed) && (
             <ToolDataSection kind="output" value={output} entryId={resultEntryId}>
               {presentation.markdownOutput ? <MarkdownBody loadImages={false}>{output}</MarkdownBody> : (
-                <pre className="pi-tool-output">{matchSegments(output, query).map((part, index) => (
+                <pre className="pi-output-text">{matchSegments(output, query).map((part, index) => (
                   <span key={index}>{index > 0 && <mark>{query}</mark>}{part}</span>
                 ))}</pre>
               )}
@@ -952,7 +952,7 @@ const Message = memo(function Message({
     }
     const output = resultText(message);
     return <article className="pi-message" data-entry-id={entryId}>
-      {output && <ToolDataSection kind="output" value={output}><pre className="pi-tool-output">{output}</pre></ToolDataSection>}
+      {output && <ToolDataSection kind="output" value={output}><pre className="pi-output-text">{output}</pre></ToolDataSection>}
       {blocks.map((image, index) => image.type === "image" ? <MessageImage key={imageBlockKey(image, index)} block={image} alt={`工具结果图片 ${index + 1}`} /> : null)}
     </article>;
   }

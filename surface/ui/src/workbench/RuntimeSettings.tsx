@@ -153,9 +153,9 @@ export function RuntimeSettings({
   return (
     <>
       <h1>运行参数</h1>
-      <section className="pi-settings-content-section pi-runtime-settings">
-        <div className="pi-model-group">
-          <div className="pi-model-section-title">
+      <section className="pi-settings-content-section pi-settings-fields pi-runtime-settings">
+        <div className="pi-settings-group">
+          <div className="pi-settings-section-title">
             <h2>任务运行中发送方式</h2>
           </div>
           <div className="pi-settings-card" role="radiogroup" aria-label="任务运行时的消息处理方式">
@@ -219,7 +219,7 @@ export function RuntimeSettings({
                   </button>
                 )}
               </div>
-              <div className="pi-model-actions">
+              <div className="pi-settings-actions">
                 {status && <span className="pi-save-status" role="status">{status}</span>}
                 {scope === "project" && snapshot?.projectTrusted && (
                   <button
@@ -272,8 +272,8 @@ export function RuntimeSettings({
               <LoaderCircle className="pi-loading-spinner" size={18} aria-label="加载参数" />
             ) : (
               <fieldset className="pi-runtime-fieldset" disabled={saving || projectLocked}>
-                <div className="pi-model-group">
-                  <div className="pi-model-section-title">
+                <div className="pi-settings-group">
+                  <div className="pi-settings-section-title">
                     <h2>队列、传输与界面</h2>
                   </div>
                   <div className="pi-settings-card pi-setting-rows">
@@ -371,8 +371,8 @@ export function RuntimeSettings({
                   </div>
                 </div>
 
-                <div className="pi-model-group">
-                  <div className="pi-model-section-title">
+                <div className="pi-settings-group">
+                  <div className="pi-settings-section-title">
                     <h2>上下文与自动压缩</h2>
                   </div>
                   <div className="pi-settings-card pi-setting-rows">
@@ -390,7 +390,7 @@ export function RuntimeSettings({
                       />
                     </div>
                     <div className="pi-setting-grid-block">
-                      <div className="pi-model-form-grid">
+                      <div className="pi-settings-field-grid">
                         <label>
                           <span>保留输出余量 (Tokens)</span>
                           <input
@@ -500,12 +500,12 @@ export function RuntimeSettings({
                   </div>
                 </div>
 
-                <div className="pi-model-group">
-                  <div className="pi-model-section-title">
+                <div className="pi-settings-group">
+                  <div className="pi-settings-section-title">
                     <h2>思考预算 (Thinking Budgets)</h2>
                   </div>
                   <div className="pi-settings-card pi-settings-padded-card">
-                    <div className="pi-model-form-grid pi-cost-grid">
+                    <div className="pi-settings-field-grid pi-cost-grid">
                       <label>
                         <span>极低 (minimal)</span>
                         <input
@@ -582,8 +582,8 @@ export function RuntimeSettings({
                   </div>
                 </div>
 
-                <div className="pi-model-group">
-                  <div className="pi-model-section-title">
+                <div className="pi-settings-group">
+                  <div className="pi-settings-section-title">
                     <h2>重试与连接超时</h2>
                   </div>
                   <div className="pi-settings-card pi-setting-rows">
@@ -601,7 +601,7 @@ export function RuntimeSettings({
                       />
                     </div>
                     <div className="pi-setting-grid-block">
-                      <div className="pi-model-form-grid">
+                      <div className="pi-settings-field-grid">
                         <label>
                           <span>最大重试次数</span>
                           <input
@@ -668,12 +668,12 @@ export function RuntimeSettings({
                 </div>
 
                 {scope === "global" && (
-                  <div className="pi-model-group">
-                    <div className="pi-model-section-title">
+                  <div className="pi-settings-group">
+                    <div className="pi-settings-section-title">
                       <h2>本机 Shell</h2>
                     </div>
                     <div className="pi-settings-card pi-settings-padded-card">
-                      <div className="pi-model-form-grid">
+                      <div className="pi-settings-field-grid">
                         <label>
                           <span>Shell 路径</span>
                           <input

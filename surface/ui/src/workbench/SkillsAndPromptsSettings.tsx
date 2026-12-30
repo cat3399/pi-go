@@ -138,7 +138,7 @@ function ExtraPathsDetails({
         {paths.length > 0 ? ` (${paths.length})` : ""}
       </summary>
       <div className="pi-clean-details-body">
-        <form className="pi-model-key-form" onSubmit={(e) => void addPath(e)}>
+        <form className="pi-settings-inline-form" onSubmit={(e) => void addPath(e)}>
           <input
             type="text"
             value={input}
@@ -512,7 +512,7 @@ export function SkillsAndPromptsSettings({
   return (
     <>
       <h1>技能与指令</h1>
-      <section className="pi-settings-content-section pi-skills-settings">
+      <section className="pi-settings-content-section pi-settings-fields pi-skills-settings">
         {cwd && trust?.requiresTrust && (
           <div className={`pi-trust-callout ${trust.trusted ? "is-trusted" : ""}`}>
             <div className="pi-trust-callout-info">
@@ -629,8 +629,8 @@ export function SkillsAndPromptsSettings({
           <>
             <DiagnosticsBanner diagnostics={skillsView?.diagnostics ?? []} />
 
-            <div className="pi-model-toolbar">
-              <div className="pi-model-search">
+            <div className="pi-settings-toolbar">
+              <div className="pi-settings-search">
                 <Search size={15} />
                 <input
                   aria-label="搜索已加载技能"
@@ -639,7 +639,7 @@ export function SkillsAndPromptsSettings({
                   onChange={(e) => setSkillSearch(e.target.value)}
                 />
               </div>
-              <div className="pi-model-actions">
+              <div className="pi-settings-actions">
                 {client.checkSkillUpdates && hasUpdatableSkills && (
                   <button
                     type="button"
@@ -683,7 +683,7 @@ export function SkillsAndPromptsSettings({
                     <X size={14} />
                   </button>
                 </div>
-                <div className="pi-model-form-grid">
+                <div className="pi-settings-field-grid">
                   <label>
                     <span>存放位置</span>
                     <select
@@ -716,7 +716,7 @@ export function SkillsAndPromptsSettings({
                       }
                     />
                   </label>
-                  <label className="pi-model-form-wide">
+                  <label className="pi-settings-field-wide">
                     <span>触发时机与用途描述</span>
                     <input
                       required
@@ -728,7 +728,7 @@ export function SkillsAndPromptsSettings({
                       }
                     />
                   </label>
-                  <label className="pi-model-check pi-model-form-wide">
+                  <label className="pi-settings-check pi-settings-field-wide">
                     <Switch
                       label="允许模型自动调用"
                       checked={skillEditor.allowModelInvocation}
@@ -738,7 +738,7 @@ export function SkillsAndPromptsSettings({
                     />
                     <span>允许模型按需自动加载（关闭后仅支持 `/skill:名称` 手动调用）</span>
                   </label>
-                  <label className="pi-model-form-wide">
+                  <label className="pi-settings-field-wide">
                     <span>技能指令正文 (Markdown)</span>
                     <textarea
                       rows={8}
@@ -751,7 +751,7 @@ export function SkillsAndPromptsSettings({
                     />
                   </label>
                 </div>
-                <div className="pi-model-actions pi-model-save-actions">
+                <div className="pi-settings-actions pi-settings-save-actions">
                   <button type="button" disabled={savingSkill} onClick={() => setSkillEditor(null)}>
                     取消
                   </button>
@@ -768,8 +768,8 @@ export function SkillsAndPromptsSettings({
             ].map((section) => {
               if (section.items.length === 0) return null;
               return (
-                <div className="pi-model-group" key={section.key}>
-                  <div className="pi-model-section-title">
+                <div className="pi-settings-group" key={section.key}>
+                  <div className="pi-settings-section-title">
                     <h2>{section.title}</h2>
                   </div>
                   <div className="pi-settings-card">
@@ -785,7 +785,7 @@ export function SkillsAndPromptsSettings({
                       return (
                         <div className="pi-resource-item-block" key={skill.filePath}>
                           <div className="pi-resource-row">
-                            <div className="pi-resource-info">
+                            <div className="pi-settings-row-info">
                               <div className="pi-resource-title-line">
                                 <strong>{skill.name}</strong>
                                 <span className="pi-badge-tag">
@@ -800,7 +800,7 @@ export function SkillsAndPromptsSettings({
                               </div>
                               <small>{skill.description}</small>
                             </div>
-                            <div className="pi-provider-model-controls">
+                            <div className="pi-settings-row-controls">
                               {updateInfo?.state === "update-available" && skill.install && (
                                 <button
                                   type="button"
@@ -854,7 +854,7 @@ export function SkillsAndPromptsSettings({
                           </div>
                           {removingSkillPath === skill.filePath && (
                             <InlineConfirmation
-                              className="pi-model-remove-confirm"
+                              className="pi-settings-remove-confirm"
                               message={`移除技能 ${skill.name}？`}
                               working={removingThisSkill}
                               onCancel={() => setRemovingSkillPath("")}
@@ -881,7 +881,7 @@ export function SkillsAndPromptsSettings({
               <div className="pi-settings-card pi-empty-resource-card">
                 <p>{skillSearch.trim() ? "没有匹配的技能" : "当前未加载任何技能"}</p>
                 {!skillSearch.trim() && (
-                  <div className="pi-model-actions">
+                  <div className="pi-settings-actions">
                     {client.searchSkills && (
                       <button type="button" onClick={() => setTab("market")}>
                         浏览技能市场
@@ -957,7 +957,7 @@ export function SkillsAndPromptsSettings({
               </div>
               {client.installSkill && (
                 <form
-                  className="pi-model-key-form"
+                  className="pi-settings-inline-form"
                   onSubmit={(e) => {
                     e.preventDefault();
                     void installFromPackage(directPkg);
@@ -982,8 +982,8 @@ export function SkillsAndPromptsSettings({
               )}
             </div>
 
-            <form className="pi-model-toolbar pi-market-search-bar" onSubmit={(e) => void searchMarket(e)}>
-              <div className="pi-model-search">
+            <form className="pi-settings-toolbar pi-market-search-bar" onSubmit={(e) => void searchMarket(e)}>
+              <div className="pi-settings-search">
                 <Search size={15} />
                 <input
                   aria-label="搜索技能市场"
@@ -992,7 +992,7 @@ export function SkillsAndPromptsSettings({
                   onChange={(e) => setMarketQuery(e.target.value)}
                 />
               </div>
-              <div className="pi-model-actions">
+              <div className="pi-settings-actions">
                 <button
                   type="submit"
                   className="is-primary"
@@ -1010,14 +1010,14 @@ export function SkillsAndPromptsSettings({
                   const working = installingPkg === item.package;
                   return (
                     <div className="pi-resource-row" key={item.package}>
-                      <div className="pi-resource-info">
+                      <div className="pi-settings-row-info">
                         <div className="pi-resource-title-line">
                           <Package size={14} />
                           <strong>{item.package}</strong>
                           {item.installs && <span className="pi-badge-tag">{item.installs} 安装</span>}
                         </div>
                       </div>
-                      <div className="pi-provider-model-controls">
+                      <div className="pi-settings-row-controls">
                         {item.url && (
                           <a
                             href={item.url}
@@ -1042,15 +1042,15 @@ export function SkillsAndPromptsSettings({
                 })}
               </div>
             ) : marketSearched && !marketSearching ? (
-              <p className="pi-model-empty">未找到匹配的社区技能</p>
+              <p className="pi-settings-empty">未找到匹配的社区技能</p>
             ) : null}
           </>
         ) : (
           <>
             <DiagnosticsBanner diagnostics={promptsView?.diagnostics ?? []} />
 
-            <div className="pi-model-group">
-              <div className="pi-model-section-title">
+            <div className="pi-settings-group">
+              <div className="pi-settings-section-title">
                 <h2>系统提示词与项目规则</h2>
               </div>
               <div className="pi-settings-card">
@@ -1058,7 +1058,7 @@ export function SkillsAndPromptsSettings({
                   .filter((item) => item.exists)
                   .map((sys) => (
                     <div className="pi-resource-row" key={sys.filePath}>
-                      <div className="pi-resource-info">
+                      <div className="pi-settings-row-info">
                         <div className="pi-resource-title-line">
                           <FileCode2 size={14} />
                           <strong>{fileBaseName(sys.filePath)}</strong>
@@ -1071,7 +1071,7 @@ export function SkillsAndPromptsSettings({
                         <small>{sys.filePath}</small>
                       </div>
                       {client.readPromptResource && (
-                        <div className="pi-provider-model-controls">
+                        <div className="pi-settings-row-controls">
                           <button
                             type="button"
                             className="pi-mini-action-btn"
@@ -1085,7 +1085,7 @@ export function SkillsAndPromptsSettings({
                   ))}
                 {(promptsView?.instructions ?? []).map((ins) => (
                   <div className="pi-resource-row" key={ins.filePath}>
-                    <div className="pi-resource-info">
+                    <div className="pi-settings-row-info">
                       <div className="pi-resource-title-line">
                         <FileCode2 size={14} />
                         <strong>{fileBaseName(ins.filePath)}</strong>
@@ -1095,7 +1095,7 @@ export function SkillsAndPromptsSettings({
                       <small>{ins.filePath}</small>
                     </div>
                     {client.readPromptResource && (
-                      <div className="pi-provider-model-controls">
+                      <div className="pi-settings-row-controls">
                         <button
                           type="button"
                           className="pi-mini-action-btn"
@@ -1116,11 +1116,11 @@ export function SkillsAndPromptsSettings({
               </div>
             </div>
 
-            <div className="pi-model-group">
-              <div className="pi-model-section-title">
+            <div className="pi-settings-group">
+              <div className="pi-settings-section-title">
                 <h2>斜杠提示词模板</h2>
                 {client.savePromptTemplate && (
-                  <div className="pi-model-actions">
+                  <div className="pi-settings-actions">
                     <button
                       type="button"
                       className="is-primary"
@@ -1155,7 +1155,7 @@ export function SkillsAndPromptsSettings({
                       <X size={14} />
                     </button>
                   </div>
-                  <div className="pi-model-form-grid">
+                  <div className="pi-settings-field-grid">
                     <label>
                       <span>存放位置</span>
                       <select
@@ -1209,7 +1209,7 @@ export function SkillsAndPromptsSettings({
                         }
                       />
                     </label>
-                    <label className="pi-model-form-wide">
+                    <label className="pi-settings-field-wide">
                       <span>模板内容（支持 $ARGUMENTS、$1 等占位符）</span>
                       <textarea
                         required
@@ -1223,7 +1223,7 @@ export function SkillsAndPromptsSettings({
                       />
                     </label>
                   </div>
-                  <div className="pi-model-actions pi-model-save-actions">
+                  <div className="pi-settings-actions pi-settings-save-actions">
                     <button type="button" disabled={savingTemplate} onClick={() => setTemplateEditor(null)}>
                       取消
                     </button>
@@ -1240,7 +1240,7 @@ export function SkillsAndPromptsSettings({
                   return (
                     <div className="pi-resource-item-block" key={tpl.filePath}>
                       <div className="pi-resource-row">
-                        <div className="pi-resource-info">
+                        <div className="pi-settings-row-info">
                           <div className="pi-resource-title-line">
                             <code>/{tpl.name}</code>
                             {tpl.argumentHint && <span className="pi-template-arg">{tpl.argumentHint}</span>}
@@ -1248,7 +1248,7 @@ export function SkillsAndPromptsSettings({
                           </div>
                           <small>{tpl.description || tpl.filePath}</small>
                         </div>
-                        <div className="pi-provider-model-controls">
+                        <div className="pi-settings-row-controls">
                           {tpl.editable && client.savePromptTemplate ? (
                             <button
                               type="button"
@@ -1283,7 +1283,7 @@ export function SkillsAndPromptsSettings({
                       </div>
                       {removingTemplatePath === tpl.filePath && (
                         <InlineConfirmation
-                          className="pi-model-remove-confirm"
+                          className="pi-settings-remove-confirm"
                           message={`移除提示词模板 /${tpl.name}？`}
                           working={removingThisTpl}
                           onCancel={() => setRemovingTemplatePath("")}

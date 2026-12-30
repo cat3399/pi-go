@@ -190,7 +190,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
     <>
       <button
         ref={triggerRef}
-        className={`pi-model-config-trigger ${open ? "is-open" : ""}`}
+        className={`pi-composer-config-trigger ${open ? "is-open" : ""}`}
         type="button"
         aria-label={`模型配置：${fullLabel}`}
         title={fullLabel}
@@ -223,7 +223,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
           first?.focus({ preventScroll: true });
         }}
       >
-        <span className="pi-model-config-summary">
+        <span className="pi-composer-config-summary">
           {backend ? (
             <span className="pi-agent-model">
               <BackendIcon backend={backend} size={13} className="pi-agent-model-icon" />
@@ -235,14 +235,14 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
             <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>
           )}
         </span>
-        <ChevronDown className="pi-model-config-chevron" size={13} strokeWidth={1.7} />
+        <ChevronDown className="pi-composer-config-chevron" size={13} strokeWidth={1.7} />
       </button>
       <AnchoredPopover
         ref={popoverRef}
         anchorRef={triggerRef}
         open={open}
         id={popoverId}
-        className={`pi-model-config-popover is-${page}`}
+        className={`pi-composer-config-popover is-${page}`}
         role="menu"
         aria-label="模型配置"
         tabIndex={-1}

@@ -190,7 +190,7 @@ export function ShareManager({ shares, device, host }: { shares: Sharing; device
     <>
       <h1>共享本机</h1>
       <section className="pi-settings-content-section">
-        <button type="button" className="pi-model-editor-back" onClick={back}><ArrowLeft size={15} />返回连接</button>
+        <button type="button" className="pi-settings-back-link" onClick={back}><ArrowLeft size={15} />返回连接</button>
         <form className="pi-settings-card pi-share-form" onSubmit={event => {
           event.preventDefault();
           void perform(() => host.update({

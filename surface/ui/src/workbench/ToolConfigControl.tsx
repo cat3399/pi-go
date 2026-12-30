@@ -77,7 +77,7 @@ export const ToolConfigControl = memo(function ToolConfigControl(props: ToolConf
       <button
         ref={triggerRef}
         type="button"
-        className={`pi-model-config-trigger pi-tool-config-trigger ${open ? "is-open" : ""}`}
+        className={`pi-composer-config-trigger pi-tool-config-trigger ${open ? "is-open" : ""}`}
         aria-label={`工具配置：${summaryLabel}`}
         title={`可用工具：${summaryLabel}`}
         aria-haspopup="dialog"
@@ -86,18 +86,18 @@ export const ToolConfigControl = memo(function ToolConfigControl(props: ToolConf
         disabled={props.disabled}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="pi-model-config-summary">
+        <span className="pi-composer-config-summary">
           <Wrench size={12} strokeWidth={1.8} />
           <span className="pi-tool-config-label">{summaryLabel}</span>
         </span>
-        <ChevronDown className="pi-model-config-chevron" size={13} strokeWidth={1.7} />
+        <ChevronDown className="pi-composer-config-chevron" size={13} strokeWidth={1.7} />
       </button>
       <AnchoredPopover
         ref={popoverRef}
         anchorRef={triggerRef}
         open={open}
         id={popoverId}
-        className="pi-model-config-popover pi-tool-config-popover"
+        className="pi-composer-config-popover pi-tool-config-popover"
         role="dialog"
         aria-label="可用工具"
         placement="above"

@@ -250,16 +250,16 @@ export function TranslationSettings({
   return (
     <>
       <h1>翻译</h1>
-      <section className="pi-settings-content-section pi-model-management pi-agent-settings">
+      <section className="pi-settings-content-section pi-settings-fields pi-settings-stack">
         <p>启用后，长按（桌面端右键）模型思考段即可按需翻译当前段或整轮可视范围内的思考内容。译文仅替换界面显示，不会修改原始思考记录与模型上下文。</p>
         {loading ? (
-          <div className="pi-settings-card pi-agent-card"><span role="status">正在加载翻译设置…</span></div>
+          <div className="pi-settings-card pi-settings-form-card"><span role="status">正在加载翻译设置…</span></div>
         ) : view && currentDraft ? (
           <>
-            <fieldset className="pi-settings-card pi-agent-card" aria-label="思考翻译基础设置" disabled={!!busy}>
-              <div className="pi-model-section-title">
+            <fieldset className="pi-settings-card pi-settings-form-card" aria-label="思考翻译基础设置" disabled={!!busy}>
+              <div className="pi-settings-section-title">
                 <strong>思考翻译</strong>
-                <label className="pi-agent-check">
+                <label className="pi-settings-form-check">
                   <input
                     type="checkbox"
                     aria-label="启用思考翻译"
@@ -327,7 +327,7 @@ export function TranslationSettings({
               </div>
             </fieldset>
 
-            <fieldset className="pi-settings-card pi-agent-card" aria-label="翻译渠道配置" disabled={!!busy}>
+            <fieldset className="pi-settings-card pi-settings-form-card" aria-label="翻译渠道配置" disabled={!!busy}>
               {mode === "machine" ? (
                 <>
                   <label>
@@ -390,7 +390,7 @@ export function TranslationSettings({
                     />
                   </label>
                   {savedMachine?.hasApiKey && !currentDraft.clearApiKey && (
-                    <div className="pi-model-actions">
+                    <div className="pi-settings-actions">
                       <small>已保存密钥：{savedMachine.apiKeyHint || "••••"}</small>
                       <button type="button" onClick={() => updateMachineDraft({ apiKey: "", clearApiKey: true })}>
                         清除已存 Key
@@ -477,20 +477,20 @@ export function TranslationSettings({
                 </>
               )}
 
-              <div className="pi-model-actions pi-translation-actions">
+              <div className="pi-settings-actions pi-settings-submit-actions">
                 {status && <span role="status" className="pi-translation-status">{status}</span>}
                 <button type="button" onClick={() => void runTest()}>
                   <RotateCw size={14} className={busy === "test" ? "pi-loading-spinner" : undefined} />
                   {busy === "test" ? "正在测试…" : "测试翻译"}
                 </button>
-                <button type="button" className="pi-translation-save" onClick={() => void save()}>
+                <button type="button" className="pi-settings-submit" onClick={() => void save()}>
                   {status === "已保存" ? <Check size={14} /> : null}
                   {busy === "save" ? "正在保存…" : "保存设置"}
                 </button>
               </div>
               {error && <span role="alert" className="pi-settings-error">{error}</span>}
               {testResult && (
-                <div className="pi-translation-preview" role="status">
+                <div className="pi-settings-preview" role="status">
                   <small>测试成功 · {testResult.latencyMs} ms</small>
                   <p>{testResult.text}</p>
                 </div>

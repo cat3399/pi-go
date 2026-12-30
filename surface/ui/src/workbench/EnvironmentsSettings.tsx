@@ -491,7 +491,7 @@ export function EnvironmentsSettings({
   return (
     <>
       <h1>执行环境</h1>
-      <section className="pi-settings-content-section pi-model-management pi-agent-settings pi-env-settings">
+      <section className="pi-settings-content-section pi-settings-fields pi-settings-stack pi-env-settings">
         <p>管理 Agent 可以使用的设备和容器。{!isLocalStandalone && "Local 指当前服务器。"}</p>
 
         <div className="pi-env-toolbar">
@@ -528,8 +528,8 @@ export function EnvironmentsSettings({
         {error && <span role="alert" className="pi-settings-error">{error}</span>}
 
         {pairing && !isLocalStandalone && (
-          <div className="pi-settings-card pi-agent-card pi-env-pairing-card" role="status">
-            <div className="pi-model-section-title">
+          <div className="pi-settings-card pi-settings-form-card pi-env-pairing-card" role="status">
+            <div className="pi-settings-section-title">
               <strong>Worker 配对 · {pairing.environment.name || pairing.environment.id}</strong>
               <button type="button" onClick={() => setPairing(null)}>关闭</button>
             </div>
@@ -567,8 +567,8 @@ export function EnvironmentsSettings({
         )}
 
         {formOpen && (
-          <form className="pi-settings-card pi-agent-card pi-env-form" onSubmit={(event) => void submitForm(event)}>
-            <div className="pi-model-section-title">
+          <form className="pi-settings-card pi-settings-form-card pi-env-form" onSubmit={(event) => void submitForm(event)}>
+            <div className="pi-settings-section-title">
               <strong>{draft.editingId ? `编辑环境 · ${draft.editingId}` : "新增执行环境"}</strong>
               <button type="button" disabled={Boolean(formBusy)} onClick={closeForm}>取消</button>
             </div>
@@ -710,7 +710,7 @@ export function EnvironmentsSettings({
                   />
                 </label>
                 <div className="pi-env-checkbox-row">
-                  <label className="pi-agent-check">
+                  <label className="pi-settings-form-check">
                     <input
                       type="checkbox"
                       disabled={Boolean(formBusy)}
@@ -719,7 +719,7 @@ export function EnvironmentsSettings({
                     />
                     <span>读取 ~/.ssh/config</span>
                   </label>
-                  <label className="pi-agent-check">
+                  <label className="pi-settings-form-check">
                     <input
                       type="checkbox"
                       disabled={Boolean(formBusy)}
@@ -848,14 +848,14 @@ export function EnvironmentsSettings({
               </label>
             </details>
 
-            <div className="pi-model-actions pi-translation-actions">
+            <div className="pi-settings-actions pi-settings-submit-actions">
               {draft.driver !== "worker" && client.testEnvironmentConfig && (
                 <button type="button" disabled={Boolean(formBusy)} onClick={() => void runTestDraft()}>
                   <RotateCw size={14} className={formBusy === "test" ? "pi-loading-spinner" : undefined} />
                   <span>{formBusy === "test" ? "正在测试…" : "测试配置"}</span>
                 </button>
               )}
-              <button type="submit" className="pi-translation-save" disabled={Boolean(formBusy)}>
+              <button type="submit" className="pi-settings-submit" disabled={Boolean(formBusy)}>
                 {draft.driver === "worker"
                   ? (formBusy === "pair" ? "正在处理…" : (draft.editingId ? "保存配置" : "生成配对信息"))
                   : (formBusy === "save" ? "正在保存…" : "保存环境")}
@@ -864,7 +864,7 @@ export function EnvironmentsSettings({
 
             {formError && <span role="alert" className="pi-settings-error">{formError}</span>}
             {testFeedback && (
-              <div className="pi-translation-preview" role="status">
+              <div className="pi-settings-preview" role="status">
                 <small>
                   测试结果：{environmentStatusLabel(testFeedback.status)}
                   {testFeedback.os || testFeedback.arch ? ` · ${[testFeedback.os, testFeedback.arch].filter(Boolean).join("/")}` : ""}
@@ -877,7 +877,7 @@ export function EnvironmentsSettings({
         )}
 
         {loading && items.length === 0 ? (
-          <div className="pi-settings-card pi-agent-card"><span role="status">正在加载执行环境…</span></div>
+          <div className="pi-settings-card pi-settings-form-card"><span role="status">正在加载执行环境…</span></div>
         ) : (
           <div className="pi-env-list">
             {items.map((item) => {
@@ -885,7 +885,7 @@ export function EnvironmentsSettings({
               const summary = environmentSummary(item);
               const busy = testingId === item.id;
               return (
-                <article className="pi-settings-card pi-agent-card pi-env-card" key={item.id}>
+                <article className="pi-settings-card pi-settings-form-card pi-env-card" key={item.id}>
                   <div className="pi-env-card-header">
                     <div className="pi-env-card-title">
                       <span className={`pi-env-dot is-${item.status}`} aria-hidden="true" />

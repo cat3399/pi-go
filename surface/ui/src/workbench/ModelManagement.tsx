@@ -203,12 +203,12 @@ function DefaultModelCard({
   };
 
   return (
-    <div className="pi-model-group">
-      <div className="pi-model-section-title">
+    <div className="pi-settings-group">
+      <div className="pi-settings-section-title">
         <h2>新会话默认</h2>
       </div>
       <div className="pi-settings-card pi-settings-padded-card">
-        <div className="pi-model-form-grid">
+        <div className="pi-settings-field-grid">
           <label className="pi-field-label">
             <span>默认模型</span>
             <select
@@ -334,8 +334,8 @@ function BuiltinGatewayEditor({
           <X size={14} />
         </button>
       </div>
-      <div className="pi-model-form-grid">
-        <label className={showWebsockets ? "" : "pi-model-form-wide"}>
+      <div className="pi-settings-field-grid">
+        <label className={showWebsockets ? "" : "pi-settings-field-wide"}>
           <span>自定义 API 地址</span>
           <input
             type="url"
@@ -402,7 +402,7 @@ function BuiltinGatewayEditor({
         ))}
       </div>
       {error && <p className="pi-settings-error" role="alert">{error}</p>}
-      <div className="pi-model-actions pi-model-save-actions">
+      <div className="pi-settings-actions pi-settings-save-actions">
         {(isCustomBase || (provider.headers && Object.keys(provider.headers).length > 0) || provider.supportsWebsockets !== undefined) && (
           <button type="button" disabled={busy} onClick={() => void save(true)}>
             <RotateCcw size={13} /> 恢复默认
@@ -516,7 +516,7 @@ function BuiltinModelOverrideEditor({
           <X size={14} />
         </button>
       </div>
-      <div className="pi-model-form-grid">
+      <div className="pi-settings-field-grid">
         <label>
           <span>上下文长度</span>
           <input
@@ -537,11 +537,11 @@ function BuiltinModelOverrideEditor({
             onChange={(e) => setMaxTokens(e.target.value)}
           />
         </label>
-        <label className="pi-model-check">
+        <label className="pi-settings-check">
           <Switch label="支持推理" checked={reasoning} onChange={setReasoning} />
           <span>支持推理</span>
         </label>
-        <label className="pi-model-check">
+        <label className="pi-settings-check">
           <Switch label="支持图片" checked={imageInput} onChange={setImageInput} />
           <span>支持图片</span>
         </label>
@@ -581,7 +581,7 @@ function BuiltinModelOverrideEditor({
           </select>
         </label>
       </div>
-      <div className="pi-model-form-grid pi-cost-grid">
+      <div className="pi-settings-field-grid pi-cost-grid">
         <label>
           <span>输入单价 ($/1M)</span>
           <input type="number" min="0" step="any" value={costInput} disabled={busy} onChange={(e) => setCostInput(e.target.value)} />
@@ -600,7 +600,7 @@ function BuiltinModelOverrideEditor({
         </label>
       </div>
       {error && <p className="pi-settings-error" role="alert">{error}</p>}
-      <div className="pi-model-actions pi-model-save-actions">
+      <div className="pi-settings-actions pi-settings-save-actions">
         {model.overridden && (
           <button type="button" disabled={busy} onClick={() => void save(true)}>
             <RotateCcw size={13} /> 恢复内置默认
@@ -712,7 +712,7 @@ function OAuthLoginPanel({
               <ExternalLink size={13} /> 打开授权页
             </a>
           </div>
-          <form className="pi-model-key-form" onSubmit={(e) => void submitManual(e)}>
+          <form className="pi-settings-inline-form" onSubmit={(e) => void submitManual(e)}>
             <input
               type="text"
               value={code}
@@ -907,7 +907,7 @@ function ProviderDetails({
 
   return (
     <div className="pi-provider-details">
-      <div className="pi-model-actions">
+      <div className="pi-settings-actions">
         {provider.supportsOAuth && client.beginProviderOAuth && (
           <button type="button" onClick={() => setShowOAuth((v) => !v)}>
             <KeyRound size={13} />
@@ -988,7 +988,7 @@ function ProviderDetails({
       )}
 
       {provider.supportsApiKey && (
-        <form className="pi-model-key-form" onSubmit={submitKey}>
+        <form className="pi-settings-inline-form" onSubmit={submitKey}>
           <input
             type="password"
             aria-label={`${provider.name} API Key`}
@@ -1005,7 +1005,7 @@ function ProviderDetails({
       )}
 
       <div className="pi-provider-models-bar">
-        <div className="pi-model-search">
+        <div className="pi-settings-search">
           <Search size={15} />
           <input
             aria-label={`搜索 ${provider.name} 模型`}
@@ -1035,7 +1035,7 @@ function ProviderDetails({
           </button>
         </div>
         {client.setProviderEnabledModels && models.length > 0 && (
-          <div className="pi-model-actions">
+          <div className="pi-settings-actions">
             {visible.some((m) => !m.enabled) && (
               <button type="button" onClick={batchEnableVisible}>
                 {search.trim() ? `启用筛选 (${visible.length})` : "全部启用"}
@@ -1063,7 +1063,7 @@ function ProviderDetails({
             return (
               <div className="pi-provider-model-block" key={model.id}>
                 <div className="pi-provider-model">
-                  <span className="pi-provider-model-info">
+                  <span className="pi-settings-row-info">
                     <strong>
                       {model.name || model.id}
                       {model.overridden && <em className="pi-badge-tag">已覆写</em>}
@@ -1087,7 +1087,7 @@ function ProviderDetails({
                       </small>
                     )}
                   </span>
-                  <div className="pi-provider-model-controls">
+                  <div className="pi-settings-row-controls">
                     {client.testModel && provider.configured && (
                       <button
                         type="button"
@@ -1135,7 +1135,7 @@ function ProviderDetails({
             );
           })}
           {!visible.length && (
-            <p className="pi-model-empty">
+            <p className="pi-settings-empty">
               {filterMode === "enabled"
                 ? "当前渠道尚未启用模型，切换到「全部」勾选需要使用的模型。"
                 : search.trim()
@@ -1423,7 +1423,7 @@ function ProviderEditor({
   return (
     <form onSubmit={(event) => void submit(event)}>
       <fieldset className="pi-model-form" disabled={busy || matching !== null}>
-        <div className="pi-model-form-grid">
+        <div className="pi-settings-field-grid">
           <label>
             <span>渠道 ID</span>
             <input
@@ -1442,7 +1442,7 @@ function ProviderEditor({
               placeholder="可选"
             />
           </label>
-          <label className="pi-model-form-wide">
+          <label className="pi-settings-field-wide">
             <span>API 地址</span>
             <input
               required={!drafts.some(({ model }) => typeof model.baseUrl === "string")}
@@ -1486,7 +1486,7 @@ function ProviderEditor({
         <details className="pi-clean-details">
           <summary>请求头与协议兼容项</summary>
           <div className="pi-clean-details-body">
-            <div className="pi-model-form-grid">
+            <div className="pi-settings-field-grid">
               <label>
                 <span>Max Tokens 字段（Chat Completions）</span>
                 <select
@@ -1604,9 +1604,9 @@ function ProviderEditor({
           </div>
         </details>
 
-        <div className="pi-model-section-title">
+        <div className="pi-settings-section-title">
           <h2>模型 ({drafts.length})</h2>
-          <div className="pi-model-actions">
+          <div className="pi-settings-actions">
             <button
               type="button"
               disabled={busy || discovering || !id.trim() || !config.baseUrl?.trim()}
@@ -1643,7 +1643,7 @@ function ProviderEditor({
               </button>
             </div>
             <div className="pi-provider-models-bar">
-              <div className="pi-model-search">
+              <div className="pi-settings-search">
                 <Search size={14} />
                 <input
                   placeholder="筛选需要导入的模型…"
@@ -1651,7 +1651,7 @@ function ProviderEditor({
                   onChange={(e) => setDiscoveryFilter(e.target.value)}
                 />
               </div>
-              <div className="pi-model-actions">
+              <div className="pi-settings-actions">
                 <button
                   type="button"
                   onClick={() => {
@@ -1706,7 +1706,7 @@ function ProviderEditor({
                   </label>
                 );
               })}
-              {filteredDiscovery.length === 0 && <p className="pi-model-empty">无匹配模型</p>}
+              {filteredDiscovery.length === 0 && <p className="pi-settings-empty">无匹配模型</p>}
             </div>
           </div>
         )}
@@ -1724,7 +1724,7 @@ function ProviderEditor({
                 <X size={14} />
               </button>
             </div>
-            <div className="pi-model-key-form">
+            <div className="pi-settings-inline-form">
               <input
                 placeholder="输入模型名称或 ID（如 claude-sonnet、deepseek-v3、qwen3）"
                 value={catalogQuery}
@@ -1819,7 +1819,7 @@ function ProviderEditor({
 
                 <div className="pi-model-parameter-title">
                   <strong>能力与参数</strong>
-                  <div className="pi-model-actions">
+                  <div className="pi-settings-actions">
                     {preset && (
                       <small role="status">
                         {preset.reasoning !== undefined ? "已补全预设" : "无精确内置预设"}
@@ -1855,7 +1855,7 @@ function ProviderEditor({
                   </p>
                 )}
 
-                <div className="pi-model-form-grid">
+                <div className="pi-settings-field-grid">
                   <label>
                     <span>上下文长度</span>
                     <input
@@ -1884,7 +1884,7 @@ function ProviderEditor({
                       }
                     />
                   </label>
-                  <label className="pi-model-check">
+                  <label className="pi-settings-check">
                     <Switch
                       label="支持推理"
                       checked={Boolean(model.reasoning)}
@@ -1892,7 +1892,7 @@ function ProviderEditor({
                     />
                     <span>支持推理</span>
                   </label>
-                  <label className="pi-model-check">
+                  <label className="pi-settings-check">
                     <Switch
                       label="支持图片"
                       checked={model.input?.includes("image") ?? false}
@@ -1952,7 +1952,7 @@ function ProviderEditor({
                   <summary>
                     计费单价{formatPriceBadge(model.cost) ? ` (${formatPriceBadge(model.cost)} / 1M)` : "（可选）"}
                   </summary>
-                  <div className="pi-clean-details-body pi-model-form-grid pi-cost-grid">
+                  <div className="pi-clean-details-body pi-settings-field-grid pi-cost-grid">
                     <label>
                       <span>输入 ($/1M)</span>
                       <input
@@ -2019,12 +2019,12 @@ function ProviderEditor({
             );
           })}
           {drafts.length === 0 && (
-            <p className="pi-model-empty">暂未添加模型，可从服务批量导入或手动添加。</p>
+            <p className="pi-settings-empty">暂未添加模型，可从服务批量导入或手动添加。</p>
           )}
         </div>
 
         {error && <p className="pi-settings-error" role="alert">{error}</p>}
-        <div className="pi-model-actions pi-model-save-actions">
+        <div className="pi-settings-actions pi-settings-save-actions">
           <button type="button" disabled={busy} onClick={onCancel}>
             取消
           </button>
@@ -2202,11 +2202,11 @@ export function ModelManagement({
   return (
     <>
       <h1>模型</h1>
-      <section className="pi-settings-content-section pi-model-management">
+      <section className="pi-settings-content-section pi-settings-fields pi-model-management">
         {editor ? (
           <>
-            <div className="pi-model-section-title">
-              <button className="pi-model-editor-back" type="button" onClick={() => setEditor(null)}>
+            <div className="pi-settings-section-title">
+              <button className="pi-settings-back-link" type="button" onClick={() => setEditor(null)}>
                 <ArrowLeft size={16} />
                 {editor.id ? "编辑自定义渠道" : "添加自定义渠道"}
               </button>
@@ -2237,8 +2237,8 @@ export function ModelManagement({
               onChanged={onChanged}
             />
 
-            <div className="pi-model-toolbar">
-              <div className="pi-model-search">
+            <div className="pi-settings-toolbar">
+              <div className="pi-settings-search">
                 <Search size={15} />
                 <input
                   aria-label="搜索渠道"
@@ -2248,7 +2248,7 @@ export function ModelManagement({
                 />
               </div>
               <button
-                className="pi-model-add"
+                className="pi-settings-button"
                 type="button"
                 disabled={syncing}
                 onClick={() =>
@@ -2269,11 +2269,11 @@ export function ModelManagement({
                 const group = visible.filter((provider) => provider.builtin === builtin);
                 if (!group.length && (!builtin || query)) return null;
                 return (
-                  <div className="pi-model-group" key={String(builtin)}>
-                    <div className="pi-model-section-title">
+                  <div className="pi-settings-group" key={String(builtin)}>
+                    <div className="pi-settings-section-title">
                       <h2>{builtin ? "内置渠道" : "自定义渠道"}</h2>
                       {builtin && (
-                        <div className="pi-model-actions">
+                        <div className="pi-settings-actions">
                           <button
                             type="button"
                             disabled={syncing}
@@ -2299,8 +2299,8 @@ export function ModelManagement({
                         {syncResult.published && (
                           <details>
                             <summary>查看变更</summary>
-                            <div className="pi-tool-section-content">
-                              <pre className="pi-tool-output">{syncResult.summary}</pre>
+                            <div className="pi-output-viewport">
+                              <pre className="pi-output-text">{syncResult.summary}</pre>
                             </div>
                           </details>
                         )}
@@ -2356,7 +2356,7 @@ export function ModelManagement({
                               </div>
                               {removing === provider.id && (
                                 <InlineConfirmation
-                                  className="pi-model-remove-confirm"
+                                  className="pi-settings-remove-confirm"
                                   message={`移除自定义渠道 ${provider.name || provider.id}？`}
                                   working={removingThis}
                                   onCancel={() => setRemoving("")}
@@ -2399,7 +2399,7 @@ export function ModelManagement({
               })
             )}
             {hydrated && !error && !visible.length && (
-              <p className="pi-model-empty">没有匹配的渠道</p>
+              <p className="pi-settings-empty">没有匹配的渠道</p>
             )}
           </>
         )}
