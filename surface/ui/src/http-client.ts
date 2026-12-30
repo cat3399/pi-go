@@ -24,12 +24,15 @@ import type {
   GitFileDiff,
   GitStatus,
   ModelsView, ModelSyncResult,
-  ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
+  ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDefinition, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
+  BuiltinProviderConfigUpdate, OAuthLoginBegin, OAuthLoginWaitResult, ModelCatalogResult, ModelProbeResult,
+  RuntimeSettingsScope, RuntimeSettingsView, RuntimeSettingsSnapshot,
   ProjectInfo,
   ProjectTrustStatus,
   SessionView,
   SessionResources,
-  SkillsView,
+  SkillsView, SkillInfo, SkillSearchResult, SkillUpdateResult, CustomSkillSaveRequest,
+  PromptResourcesView, PromptTemplateInfo, PromptTemplateSaveRequest,
   ResourceResponse,
   ReadResourceRequest,
   AgentMessage,
@@ -374,6 +377,16 @@ export class RemoteApplicationClient implements ApplicationClient {
     });
   }
 
+  untrustProject(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd };
+    return this.request("/api/v1/system/project-trust", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    });
+  }
+
   skills(cwd: string, environmentId?: string): Promise<SkillsView> {
     const query = new URLSearchParams({ cwd });
     appendEnvParam(query, environmentId);
@@ -400,6 +413,98 @@ export class RemoteApplicationClient implements ApplicationClient {
         };
     await this.request("/api/v1/skills", {
       method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async searchSkills(query: string, limit = 30): Promise<SkillSearchResult[]> {
+    const response = await this.request<{ results?: SkillSearchResult[] }>("/api/v1/skills/search", {
+      method: "POST",
+      body: JSON.stringify({ query, limit }),
+    });
+    return response.results ?? [];
+  }
+
+  async installSkill(pkg: string, scope: "global" | "project", cwd = ""): Promise<SkillInfo> {
+    const response = await this.request<{ skill: SkillInfo }>("/api/v1/skills/install", {
+      method: "POST",
+      body: JSON.stringify({ package: pkg, scope, cwd }),
+    });
+    return response.skill;
+  }
+
+  async checkSkillUpdates(cwd: string, pkg = "", scope?: "global" | "project"): Promise<SkillUpdateResult[]> {
+    const payload: Record<string, unknown> = { cwd };
+    if (pkg && scope) {
+      payload.package = pkg;
+      payload.scope = scope;
+    }
+    const response = await this.request<{ updates?: SkillUpdateResult[] }>("/api/v1/skills/check", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return response.updates ?? [];
+  }
+
+  async updateSkill(cwd: string, pkg: string, scope: "global" | "project"): Promise<SkillInfo> {
+    const response = await this.request<{ skill: SkillInfo }>("/api/v1/skills/update", {
+      method: "POST",
+      body: JSON.stringify({ cwd, package: pkg, scope }),
+    });
+    return response.skill;
+  }
+
+  async saveCustomSkill(request: CustomSkillSaveRequest): Promise<SkillInfo> {
+    const payload = isRemoteEnvironment(request.environmentId)
+      ? { ...request, environmentId: normalizeEnvironmentId(request.environmentId) }
+      : { ...request, environmentId: undefined };
+    const response = await this.request<{ skill: SkillInfo }>("/api/v1/skills/custom", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return response.skill;
+  }
+
+  async uninstallSkill(cwd: string, filePath: string, environmentId?: string): Promise<void> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, filePath, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd, filePath };
+    await this.request("/api/v1/skills", {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  promptResources(cwd: string, environmentId?: string): Promise<PromptResourcesView> {
+    const query = new URLSearchParams({ cwd });
+    appendEnvParam(query, environmentId);
+    return this.request(`/api/v1/prompt-resources?${query.toString()}`);
+  }
+
+  async readPromptResource(cwd: string, filePath: string, environmentId?: string): Promise<string> {
+    const query = new URLSearchParams({ cwd, filePath });
+    appendEnvParam(query, environmentId);
+    const response = await this.request<{ content: string }>(`/api/v1/prompt-resources/content?${query.toString()}`);
+    return response.content;
+  }
+
+  async savePromptTemplate(request: PromptTemplateSaveRequest): Promise<PromptTemplateInfo> {
+    const payload = isRemoteEnvironment(request.environmentId)
+      ? { ...request, environmentId: normalizeEnvironmentId(request.environmentId) }
+      : { ...request, environmentId: undefined };
+    const response = await this.request<{ template: PromptTemplateInfo }>("/api/v1/prompt-templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return response.template;
+  }
+
+  async deletePromptTemplate(cwd: string, filePath: string, environmentId?: string): Promise<void> {
+    const payload = isRemoteEnvironment(environmentId)
+      ? { cwd, filePath, environmentId: normalizeEnvironmentId(environmentId) }
+      : { cwd, filePath };
+    await this.request("/api/v1/prompt-templates", {
+      method: "DELETE",
       body: JSON.stringify(payload),
     });
   }
@@ -483,6 +588,29 @@ export class RemoteApplicationClient implements ApplicationClient {
     return this.request(`/api/v1/models?${query.toString()}`);
   }
 
+  runtimeSettings(cwd: string, environmentId?: string): Promise<RuntimeSettingsSnapshot> {
+    const query = new URLSearchParams();
+    if (cwd) query.set("cwd", cwd);
+    appendEnvParam(query, environmentId);
+    const suffix = query.toString();
+    return this.request(`/api/v1/settings${suffix ? `?${suffix}` : ""}`);
+  }
+
+  saveRuntimeSettings(
+    scope: RuntimeSettingsScope,
+    settings: RuntimeSettingsView,
+    cwd = "",
+    environmentId?: string,
+  ): Promise<RuntimeSettingsSnapshot> {
+    const payload: Record<string, unknown> = { scope, settings };
+    if (cwd) payload.cwd = cwd;
+    if (isRemoteEnvironment(environmentId)) payload.environmentId = normalizeEnvironmentId(environmentId);
+    return this.request("/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
   syncBuiltinModels(): Promise<ModelSyncResult> {
     return this.request("/api/v1/models/update", { method: "POST", body: "{}" });
   }
@@ -496,7 +624,37 @@ export class RemoteApplicationClient implements ApplicationClient {
   }
 
   async setBuiltinProviderEnabled(providerId: string, enabled: boolean, only = false): Promise<void> {
+    await this.setProviderEnabled(providerId, enabled, only);
+  }
+
+  async setProviderEnabled(providerId: string, enabled: boolean, only = false): Promise<void> {
     await this.request(`/api/v1/model-providers/${encodeURIComponent(providerId)}`, { method: "PATCH", body: JSON.stringify({ enabled, only }) });
+  }
+
+  async setProviderModelEnabled(providerId: string, modelId: string, enabled: boolean): Promise<void> {
+    await this.request(`/api/v1/model-providers/${encodeURIComponent(providerId)}/models`, {
+      method: "PATCH",
+      body: JSON.stringify({ modelId, enabled }),
+    });
+  }
+
+  async setProviderEnabledModels(providerId: string, modelIds: string[]): Promise<void> {
+    await this.request(`/api/v1/model-providers/${encodeURIComponent(providerId)}/models`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabledModels: modelIds }),
+    });
+  }
+
+  async patchBuiltinProvider(providerId: string, update: BuiltinProviderConfigUpdate): Promise<void> {
+    await this.request(`/api/v1/model-providers/${encodeURIComponent(providerId)}/builtin-config`, {
+      method: "PUT",
+      body: JSON.stringify(update),
+    });
+  }
+
+  async writeModelOverride(providerId: string, modelId: string, override: ModelDefinition | null): Promise<void> {
+    const url = `/api/v1/model-providers/${encodeURIComponent(providerId)}/model-overrides/${encodeURIComponent(modelId)}`;
+    await this.request(url, override ? { method: "PUT", body: JSON.stringify(override) } : { method: "DELETE" });
   }
 
   readModelsConfig(): Promise<ModelsConfig> { return this.request("/api/v1/models-config"); }
@@ -521,6 +679,48 @@ export class RemoteApplicationClient implements ApplicationClient {
 
   discoverModels(providerId: string, definition: ModelProviderConfig): Promise<ModelDiscovery> {
     return this.request("/api/v1/models-config/discover", { method: "POST", body: JSON.stringify({ providerName: providerId, provider: definition }) });
+  }
+
+  queryModelCatalog(query: string, providerHint = "", baseUrl = "", limit = 40): Promise<ModelCatalogResult> {
+    const params = new URLSearchParams({ q: query, limit: String(limit) });
+    if (providerHint) params.set("provider", providerHint);
+    if (baseUrl) params.set("baseUrl", baseUrl);
+    return this.request(`/api/v1/models-config/catalog?${params.toString()}`);
+  }
+
+  testModel(providerId: string, provider: Record<string, unknown>, model: Record<string, unknown>): Promise<ModelProbeResult> {
+    return this.request("/api/v1/models-config/test", {
+      method: "POST",
+      body: JSON.stringify({ providerName: providerId, provider, model }),
+    });
+  }
+
+  beginProviderOAuth(providerId: string): Promise<OAuthLoginBegin> {
+    return this.request(`/api/v1/auth/oauth/${encodeURIComponent(providerId)}/begin`, {
+      method: "POST",
+      body: "{}",
+    });
+  }
+
+  waitProviderOAuth(providerId: string, token: string): Promise<OAuthLoginWaitResult> {
+    return this.request(`/api/v1/auth/oauth/${encodeURIComponent(providerId)}/wait`, {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async submitProviderOAuth(providerId: string, token: string, code: string): Promise<void> {
+    await this.request(`/api/v1/auth/oauth/${encodeURIComponent(providerId)}/submit`, {
+      method: "POST",
+      body: JSON.stringify({ token, code }),
+    });
+  }
+
+  async cancelProviderOAuth(providerId: string, token: string): Promise<void> {
+    await this.request(`/api/v1/auth/oauth/${encodeURIComponent(providerId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
   }
 
   browseDirectories(path = "", environmentId?: string): Promise<DirectoryView> {

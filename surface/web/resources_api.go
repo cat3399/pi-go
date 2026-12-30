@@ -43,6 +43,14 @@ func handleProjectTrust(api application.API) http.HandlerFunc {
 }
 
 func handleTrustProject(api application.API) http.HandlerFunc {
+	return handleUpdateProjectTrust(api, true)
+}
+
+func handleUntrustProject(api application.API) http.HandlerFunc {
+	return handleUpdateProjectTrust(api, false)
+}
+
+func handleUpdateProjectTrust(api application.API, trusted bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		body, err := readRequestBody(writer, request)
 		if err != nil {
@@ -77,7 +85,12 @@ func handleTrustProject(api application.API) http.HandlerFunc {
 			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
 			return
 		}
-		status, err := api.TrustProject(request.Context(), envID, cwd)
+		var status application.ProjectTrustStatus
+		if trusted {
+			status, err = api.TrustProject(request.Context(), envID, cwd)
+		} else {
+			status, err = api.UntrustProject(request.Context(), envID, cwd)
+		}
 		if err != nil {
 			if errors.Is(err, application.ErrProjectTrustNotRequired) || errors.Is(err, application.ErrProjectBusy) {
 				writeAPIError(writer, http.StatusConflict, err)
@@ -385,6 +398,7 @@ func skillWire(skill application.SkillInfo) map[string]any {
 	value := map[string]any{
 		"name": skill.Name, "description": skill.Description, "filePath": skill.FilePath,
 		"baseDir": skill.BaseDir, "disableModelInvocation": skill.DisableModelInvocation,
+		"editable": skill.Editable, "removable": skill.Removable,
 		"sourceInfo": map[string]any{"source": skill.SourceInfo.Source, "scope": skill.SourceInfo.Scope},
 	}
 	if skill.Install != nil {
@@ -432,4 +446,99 @@ func skillUpdateWire(update application.SkillUpdateResult) map[string]any {
 		value["message"] = update.Message
 	}
 	return value
+}
+
+func handleCustomSkillSave(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var input application.CustomSkillSaveRequest
+		if json.Unmarshal(body, &input) != nil {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("invalid skill save request"))
+			return
+		}
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		input.EnvironmentID = envID
+		if envID == env.LocalID && strings.TrimSpace(input.CWD) != "" {
+			input.CWD, err = normalizeUserCWD(input.CWD)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
+				return
+			}
+		}
+		skill, err := api.SaveCustomSkill(request.Context(), input)
+		if err != nil {
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
+			writeSkillMutationError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"success": true, "skill": skillWire(skill)})
+	}
+}
+
+func handleSkillUninstall(api application.API) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		body, err := readRequestBody(writer, request)
+		if err != nil {
+			writeRequestBodyError(writer, err)
+			return
+		}
+		var input struct {
+			CWD           string `json:"cwd"`
+			FilePath      string `json:"filePath"`
+			EnvironmentID string `json:"environmentId,omitempty"`
+		}
+		if json.Unmarshal(body, &input) != nil || strings.TrimSpace(input.FilePath) == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("filePath is required"))
+			return
+		}
+		rawEnv := strings.TrimSpace(input.EnvironmentID)
+		if rawEnv == "" {
+			rawEnv = queryEnvID(request)
+		}
+		envID, err := resolveEnvID(rawEnv)
+		if err != nil {
+			writeAPIError(writer, http.StatusBadRequest, err)
+			return
+		}
+		cwd := strings.TrimSpace(input.CWD)
+		if envID == env.LocalID {
+			cwd, err = normalizeUserCWD(cwd)
+			if err != nil {
+				writeAPIError(writer, http.StatusBadRequest, err)
+				return
+			}
+		} else if cwd == "" {
+			writeAPIError(writer, http.StatusBadRequest, errors.New("cwd is required"))
+			return
+		}
+		if err := api.UninstallSkill(request.Context(), envID, cwd, input.FilePath); err != nil {
+			if writeEnvironmentErrorIfMatched(writer, err) {
+				return
+			}
+			switch {
+			case errors.Is(err, os.ErrPermission):
+				writeAPIError(writer, http.StatusForbidden, errors.New("access denied"))
+			case errors.Is(err, os.ErrNotExist):
+				writeAPIError(writer, http.StatusNotFound, errors.New("skill not found"))
+			default:
+				writeApplicationError(writer, err)
+			}
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"success": true})
+	}
 }

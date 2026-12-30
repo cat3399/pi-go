@@ -35,6 +35,10 @@ type AvailableModel struct {
 	ProviderName         string
 	ID                   string
 	Name                 string
+	ContextWindow        uint64
+	MaxTokens            uint64
+	Reasoning            bool
+	ImageInput           bool
 	ThinkingLevels       []provider.ThinkingLevel
 	DefaultThinkingLevel provider.ThinkingLevel // Effective new-session level after scope and capability clamping.
 	ThinkingLevelMap     map[provider.ThinkingLevel]*string
@@ -78,17 +82,22 @@ func (s *Service) SetTheme(ctx context.Context, cwd, theme string) (UISettings, 
 }
 
 type ProviderAuthInfo struct {
-	ID             string
-	Name           string
-	Configured     bool
-	Source         string
-	CredentialType string
-	ModelCount     int
-	SupportsAPIKey bool
-	SupportsOAuth  bool
-	OAuthName      string
-	Builtin        bool
-	Enabled        bool
+	ID                 string
+	Name               string
+	Configured         bool
+	Source             string
+	CredentialType     string
+	ModelCount         int
+	EnabledModelCount  int
+	SupportsAPIKey     bool
+	SupportsOAuth      bool
+	OAuthName          string
+	Builtin            bool
+	Enabled            bool
+	BaseURL            string
+	DefaultBaseURL     string
+	Headers            map[string]string
+	SupportsWebsockets *bool
 }
 
 type ModelSyncResult = catalog.SyncResult
@@ -110,14 +119,28 @@ type BuiltinProviderUpdate struct {
 	Only    bool
 }
 
+type BuiltinProviderConfigUpdate struct {
+	BaseURL            *string           `json:"baseUrl,omitempty"`
+	Headers            map[string]string `json:"headers,omitempty"`
+	HeadersSet         bool              `json:"headersSet,omitempty"`
+	SupportsWebsockets *bool             `json:"supportsWebsockets,omitempty"`
+	ClearWebsockets    bool              `json:"clearWebsockets,omitempty"`
+}
+
 type ProviderModelInfo struct {
-	ID            string
-	Name          string
-	API           string
-	ContextWindow uint64
-	MaxTokens     uint64
-	Reasoning     bool
-	ImageInput    bool
+	ID                   string
+	Name                 string
+	API                  string
+	ContextWindow        uint64
+	MaxTokens            uint64
+	Reasoning            bool
+	ImageInput           bool
+	Enabled              bool
+	Custom               bool
+	Overridden           bool
+	DefaultThinkingLevel provider.ThinkingLevel
+	ThinkingLevelMap     map[provider.ThinkingLevel]*string
+	Cost                 provider.CostRates
 }
 
 type ModelsConfigDocument = modelcatalog.ConfigDocument
@@ -254,9 +277,18 @@ func projectModels(ctx context.Context, runtime *modelcatalog.Runtime) (ModelsSn
 		result.Diagnostic = runtimeError.Error()
 	}
 	for _, candidate := range visible {
+		imageInput := false
+		for _, kind := range candidate.Input {
+			if kind == provider.InputImage {
+				imageInput = true
+				break
+			}
+		}
 		entry := AvailableModel{
 			Provider: candidate.Provider, ProviderName: providerNames[candidate.Provider],
 			ID: candidate.ID, Name: candidate.Name,
+			ContextWindow: candidate.ContextWindow, MaxTokens: candidate.MaxTokens,
+			Reasoning: candidate.Reasoning, ImageInput: imageInput,
 			ThinkingLevelMap: cloneApplicationThinkingMap(candidate.ThinkingLevelMap),
 		}
 		if ref, refErr := candidate.Ref(); refErr == nil {
@@ -313,13 +345,41 @@ func (s *Service) ListModelProviders(ctx context.Context, cwd string) ([]Provide
 			check = nil
 		}
 		configured, _ := runtime.Provider(entry.ID())
+		baseline, hasBaseline := runtime.BuiltinProviderBaseline(entry.ID())
 		supportsOAuth, oauthName := productionOAuthInfo(entry.ID())
+		models := entry.GetModels()
+		enabledCount := 0
+		for _, m := range models {
+			if runtime.ModelConfiguredEnabled(entry.ID(), m.ID) {
+				enabledCount++
+			}
+		}
+		var supportsWS *bool
+		if configured.Compat.OpenAIResponses != nil && configured.Compat.OpenAIResponses.SupportsWebsockets != nil {
+			val := *configured.Compat.OpenAIResponses.SupportsWebsockets
+			supportsWS = &val
+		}
+		var headers map[string]string
+		if len(configured.Headers) > 0 {
+			headers = make(map[string]string, len(configured.Headers))
+			for k, v := range configured.Headers {
+				headers[k] = v
+			}
+		}
+		defaultBaseURL := ""
+		if hasBaseline {
+			defaultBaseURL = baseline.BaseURL
+		}
 		info := ProviderAuthInfo{
 			ID: entry.ID(), Name: entry.Name(), Configured: check != nil,
-			CredentialType: credentialTypes[entry.ID()], ModelCount: len(entry.GetModels()),
+			CredentialType: credentialTypes[entry.ID()], ModelCount: len(models), EnabledModelCount: enabledCount,
 			SupportsAPIKey: !configured.Keyless, SupportsOAuth: supportsOAuth, OAuthName: oauthName,
-			Builtin: modelcatalog.IsBuiltinProvider(entry.ID()),
-			Enabled: runtime.ProviderSelectionEnabled(entry.ID()),
+			Builtin:            modelcatalog.IsBuiltinProvider(entry.ID()),
+			Enabled:            runtime.ProviderSelectionEnabled(entry.ID()),
+			BaseURL:            configured.BaseURL,
+			DefaultBaseURL:     defaultBaseURL,
+			Headers:            headers,
+			SupportsWebsockets: supportsWS,
 		}
 		if check != nil {
 			info.Source = check.Source
@@ -340,8 +400,16 @@ func (s *Service) ListProviderModels(ctx context.Context, cwd, providerID string
 	}
 	result := make([]ProviderModelInfo, 0)
 	for _, candidate := range entry.GetModels() {
-		info := ProviderModelInfo{ID: candidate.ID, Name: candidate.Name, API: candidate.API,
-			ContextWindow: candidate.ContextWindow, MaxTokens: candidate.MaxTokens, Reasoning: candidate.Reasoning}
+		info := ProviderModelInfo{
+			ID: candidate.ID, Name: candidate.Name, API: candidate.API,
+			ContextWindow: candidate.ContextWindow, MaxTokens: candidate.MaxTokens, Reasoning: candidate.Reasoning,
+			Enabled:              runtime.ModelConfiguredEnabled(providerID, candidate.ID),
+			Custom:               candidate.IsInline(),
+			Overridden:           candidate.IsOverridden(),
+			DefaultThinkingLevel: candidate.DefaultThinkingLevel,
+			ThinkingLevelMap:     cloneApplicationThinkingMap(candidate.ThinkingLevelMap),
+			Cost:                 candidate.Cost,
+		}
 		for _, input := range candidate.Input {
 			if input == provider.InputImage {
 				info.ImageInput = true
@@ -360,6 +428,69 @@ func (s *Service) SetBuiltinProviderEnabled(ctx context.Context, providerID stri
 		return fmt.Errorf("%w: only requires enabled", ErrInvalidModelsConfig)
 	}
 	return s.finishModelEdit(ctx, modelcatalog.SetBuiltinEnabled(normalizeContext(ctx), s.paths.AgentDir, providerID, update.Enabled, update.Only))
+}
+
+func (s *Service) SetProviderEnabled(ctx context.Context, providerID string, update BuiltinProviderUpdate) error {
+	if update.Only && (!modelcatalog.IsBuiltinProvider(providerID) || !update.Enabled) {
+		if !modelcatalog.IsBuiltinProvider(providerID) {
+			return fmt.Errorf("%w: %s is not builtin", ErrUnknownModelProvider, providerID)
+		}
+		return fmt.Errorf("%w: only requires enabled", ErrInvalidModelsConfig)
+	}
+	err := modelcatalog.SetProviderEnabled(normalizeContext(ctx), s.paths.AgentDir, providerID, update.Enabled, update.Only)
+	if err != nil && strings.Contains(err.Error(), "unknown custom provider") {
+		return fmt.Errorf("%w: %s", ErrUnknownModelProvider, providerID)
+	}
+	return s.finishModelEdit(ctx, err)
+}
+
+func (s *Service) SetProviderModelEnabled(ctx context.Context, providerID, modelID string, enabled bool) error {
+	err := modelcatalog.SetProviderModelEnabled(normalizeContext(ctx), s.paths.AgentDir, providerID, modelID, enabled)
+	if err != nil && strings.Contains(err.Error(), "unknown custom provider") {
+		return fmt.Errorf("%w: %s", ErrUnknownModelProvider, providerID)
+	}
+	return s.finishModelEdit(ctx, err)
+}
+
+func (s *Service) SetProviderEnabledModels(ctx context.Context, providerID string, modelIDs []string) error {
+	err := modelcatalog.SetProviderEnabledModels(normalizeContext(ctx), s.paths.AgentDir, providerID, modelIDs)
+	if err != nil && strings.Contains(err.Error(), "unknown custom provider") {
+		return fmt.Errorf("%w: %s", ErrUnknownModelProvider, providerID)
+	}
+	return s.finishModelEdit(ctx, err)
+}
+
+func (s *Service) PatchBuiltinProvider(ctx context.Context, providerID string, update BuiltinProviderConfigUpdate) error {
+	if !modelcatalog.IsBuiltinProvider(providerID) {
+		return fmt.Errorf("%w: %s is not builtin", ErrUnknownModelProvider, providerID)
+	}
+	var baseURL *string
+	if update.BaseURL != nil {
+		trimmed := strings.TrimSpace(*update.BaseURL)
+		baseURL = &trimmed
+	}
+	headers := map[string]string{}
+	for k, v := range update.Headers {
+		key := strings.TrimSpace(k)
+		if key != "" {
+			headers[key] = v
+		}
+	}
+	return s.finishModelEdit(ctx, modelcatalog.PatchBuiltinProvider(normalizeContext(ctx), s.paths.AgentDir, providerID, modelcatalog.BuiltinProviderPatch{
+		BaseURL:            baseURL,
+		Headers:            headers,
+		HeadersSet:         update.HeadersSet,
+		SupportsWebsockets: update.SupportsWebsockets,
+		ClearWebsockets:    update.ClearWebsockets,
+	}))
+}
+
+func (s *Service) WriteModelOverride(ctx context.Context, providerID, modelID string, override json.RawMessage) error {
+	err := modelcatalog.WriteModelOverride(normalizeContext(ctx), s.paths.AgentDir, providerID, modelID, override)
+	if err != nil && strings.Contains(err.Error(), "unknown custom provider") {
+		return fmt.Errorf("%w: %s", ErrUnknownModelProvider, providerID)
+	}
+	return s.finishModelEdit(ctx, err)
 }
 
 func (s *Service) WriteModelProvider(ctx context.Context, providerID string, definition json.RawMessage) error {

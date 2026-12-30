@@ -15,7 +15,12 @@ function AgentSettings({ client, item }: { client: ApplicationClient; item: Back
     : loginStatus === "authenticated" ? "已登录"
     : loginStatus === "used" ? "最近任务已完成" : "登录状态待验证";
   const run = async (settings?: BackendSettings, check = false, login?: string) => {
-    setBusy(login ? "正在登录" : check ? "正在检测" : "正在保存");
+    if (settings) {
+      setInfo((cur) => ({ ...cur, settings }));
+    }
+    if (check || login) {
+      setBusy(login ? "正在登录" : "正在检测");
+    }
     setError("");
     try {
       if (settings) {

@@ -71,6 +71,7 @@ type Model struct {
 	Cost                 provider.CostRates                 `json:"cost"`
 	ContextWindow        uint64                             `json:"contextWindow"`
 	MaxTokens            uint64                             `json:"maxTokens"`
+	Enabled              *bool                              `json:"enabled,omitempty"`
 	Compat               provider.ModelCompat               `json:"-"`
 	// UnsupportedFields and UnknownFields are parser diagnostics attached to a
 	// runtime projection. They are not model metadata and are intentionally not
@@ -78,7 +79,12 @@ type Model struct {
 	UnsupportedFields []string `json:"-"`
 	UnknownFields     []string `json:"-"`
 	compatRaw         json.RawMessage
+	inlineDefined     bool
+	overridden        bool
 }
+
+func (m Model) IsInline() bool     { return m.inlineDefined }
+func (m Model) IsOverridden() bool { return m.overridden }
 
 func (m Model) Ref() (provider.Model, error) {
 	return provider.NewModel(provider.ModelSpec{
@@ -92,10 +98,12 @@ type ProviderConfig struct {
 	ID, Name, API, BaseURL string
 	// Enabled controls model selection. Existing session models and explicit
 	// provider calls keep their normal auth and route semantics.
-	Enabled    *bool
-	Headers    map[string]string
-	Compat     provider.ModelCompat
-	AuthHeader *bool
+	Enabled              *bool
+	EnabledModels        []string
+	enabledModelsPresent bool
+	Headers              map[string]string
+	Compat               provider.ModelCompat
+	AuthHeader           *bool
 	// ConfiguredAPIKey is returned only to the in-process assembly that passes it
 	// to auth. It is never put in diagnostics or persisted by this package.
 	ConfiguredAPIKey *string
@@ -116,6 +124,7 @@ type ProviderConfig struct {
 // modelOverride keeps presence separate from a zero value so config overlays do
 // not accidentally erase builtin metadata.
 type modelOverride struct {
+	Enabled              *bool
 	Name                 *string
 	Reasoning            *bool
 	ThinkingLevelMap     map[provider.ThinkingLevel]*string
@@ -562,6 +571,60 @@ func (r *Runtime) modelSourceErrorLocked() error {
 	}
 	return errors.Join(values...)
 }
+func (p ProviderConfig) HasEnabledModels() bool { return p.enabledModelsPresent }
+
+type SettingsLayers struct {
+	Global         Settings
+	Project        Settings
+	Effective      Settings
+	ProjectTrusted bool
+	GlobalError    error
+	ProjectError   error
+}
+
+func (r *Runtime) SettingsLayers() SettingsLayers {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return SettingsLayers{
+		Global:         cloneSettings(r.globalSettings),
+		Project:        cloneSettings(r.projectSettings),
+		Effective:      cloneSettings(r.snapshot.Settings),
+		ProjectTrusted: r.options.ProjectTrusted,
+		GlobalError:    r.globalSettingsError,
+		ProjectError:   r.projectSettingsError,
+	}
+}
+
+func (r *Runtime) BuiltinProviderBaseline(id string) (ProviderConfig, bool) {
+	r.mu.RLock()
+	builtins := r.builtins
+	r.mu.RUnlock()
+	if builtins == nil {
+		return ProviderConfig{}, false
+	}
+	for _, candidate := range builtins.providers {
+		if candidate.ID == id {
+			return cloneProvider(candidate), true
+		}
+	}
+	return ProviderConfig{}, false
+}
+
+func (r *Runtime) BuiltinModelBaseline(providerID, modelID string) (Model, bool) {
+	r.mu.RLock()
+	builtins := r.builtins
+	r.mu.RUnlock()
+	if builtins == nil {
+		return Model{}, false
+	}
+	for _, candidate := range builtins.models {
+		if candidate.Provider == providerID && candidate.ID == modelID {
+			return cloneModel(candidate), true
+		}
+	}
+	return Model{}, false
+}
+
 func (r *Runtime) Provider(id string) (ProviderConfig, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -742,8 +805,9 @@ func validateConfiguredProvider(config ProviderConfig, baseline []Model) error {
 		return Diagnostic{"models.json", path + ".baseUrl", "is required when oauth is set"}
 	}
 	if config.BaseURL == "" && config.Headers == nil && !config.compatPresent && len(config.overrides) == 0 &&
-		len(config.Models) == 0 && config.ConfiguredAPIKey == nil && !config.oauthRadius && config.AuthHeader == nil && config.Enabled == nil {
-		return Diagnostic{"models.json", path, "must configure baseUrl, headers, compat, modelOverrides, models, apiKey, oauth, authHeader, or enabled"}
+		len(config.Models) == 0 && config.ConfiguredAPIKey == nil && !config.oauthRadius && config.AuthHeader == nil &&
+		config.Enabled == nil && !config.enabledModelsPresent {
+		return Diagnostic{"models.json", path, "must configure baseUrl, headers, compat, modelOverrides, models, apiKey, oauth, authHeader, enabled, or enabledModels"}
 	}
 	byID := make(map[string]Model, len(baseline))
 	for _, candidate := range baseline {
@@ -922,6 +986,173 @@ func (r *Runtime) SetGlobalSettings(ctx context.Context, change func(*Settings) 
 	if envResolveErr == nil {
 		r.remoteEnv = remoteEnv
 	}
+	r.mu.Unlock()
+	return writeErr
+}
+
+// SetProjectSettings safely merges known settings into <workingDir>/.pi-go/settings.json
+// when the project is trusted, preserving unknown JSON fields across both local
+// and remote execution environments.
+func (r *Runtime) SetProjectSettings(ctx context.Context, change func(*Settings) error) error {
+	if change == nil {
+		return fmt.Errorf("%w: nil settings change", ErrInvalidConfig)
+	}
+	if !r.options.ProjectTrusted {
+		return fmt.Errorf("%w: project must be trusted before writing project settings", ErrPersistence)
+	}
+	releaseLocal, err := acquireLocal(ctx, r.local)
+	if err != nil {
+		return err
+	}
+	defer releaseLocal()
+	envDriver, remoteEnv, envResolveErr := r.resolveProjectEnv(ctx)
+	if envResolveErr != nil {
+		return envResolveErr
+	}
+	workingDir := effectiveProjectWorkingDir(envDriver, r.options.WorkingDir)
+
+	var root map[string]json.RawMessage
+	var localPath, remotePath string
+	var unlockFile func()
+	if !remoteEnv {
+		dir := filepath.Join(workingDir, product.DirectoryName)
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return fmt.Errorf("%w: create project settings directory: %v", ErrPersistence, mkErr)
+		}
+		localPath = filepath.Join(dir, "settings.json")
+		unlockFile, err = acquireFileLock(ctx, localPath)
+		if err != nil {
+			return err
+		}
+		defer unlockFile()
+		var exists bool
+		root, exists, err = readRawObject(localPath, "project settings.json")
+		if err != nil {
+			return err
+		}
+		if !exists {
+			root = map[string]json.RawMessage{}
+		}
+	} else {
+		fio := envDriver.FileIO()
+		if fio == nil {
+			return fmt.Errorf("%w: project environment file I/O unavailable", ErrPersistence)
+		}
+		style := envDriver.PathStyle()
+		dir := env.JoinPath(style, workingDir, product.DirectoryName)
+		if mkErr := fio.MkdirAll(ctx, dir, 0o700); mkErr != nil {
+			return fmt.Errorf("%w: create remote project settings directory: %v", ErrPersistence, mkErr)
+		}
+		remotePath = env.JoinPath(style, dir, "settings.json")
+		var exists bool
+		root, exists, err = readRawObjectFromEnv(ctx, fio, remotePath, "project settings.json")
+		if err != nil {
+			return err
+		}
+		if !exists {
+			root = map[string]json.RawMessage{}
+		}
+	}
+
+	migratedQueueMode := migrateLegacyQueueMode(root)
+	current, err := settingsFromRaw(root, "project settings.json")
+	if err != nil {
+		return err
+	}
+	previousTransport := current.Transport
+	if err := change(&current); err != nil {
+		return err
+	}
+	if current.Transport == "" && previousTransport != "" {
+		current.transportPresent = false
+	} else if current.Transport != "" {
+		current.transportPresent = true
+	}
+	if err := validateSettings(current, "project settings.json"); err != nil {
+		return err
+	}
+
+	putString(root, "defaultProvider", current.DefaultProvider)
+	putString(root, "defaultModel", current.DefaultModel)
+	putString(root, "defaultThinkingLevel", string(current.DefaultThinkingLevel))
+	putString(root, "theme", current.Theme)
+	putString(root, "transport", string(current.Transport))
+	putString(root, "steeringMode", current.SteeringMode)
+	putString(root, "followUpMode", current.FollowUpMode)
+	putString(root, "shellPath", current.ShellPath)
+	putString(root, "shellCommandPrefix", current.ShellCommandPrefix)
+	if migratedQueueMode {
+		delete(root, "queueMode")
+	}
+	if current.EnabledModels == nil {
+		delete(root, "enabledModels")
+	} else {
+		b, _ := json.Marshal(current.EnabledModels)
+		root["enabledModels"] = b
+	}
+	putOptionalSettingsObject(root, "compaction", map[string]json.RawMessage{
+		"enabled": optionalBoolJSON(current.Compaction.Enabled), "reserveTokens": optionalUint64JSON(current.Compaction.ReserveTokens),
+		"reminderAtTokens": optionalUint64JSON(current.Compaction.ReminderAtTokens), "handoffAtTokens": optionalUint64JSON(current.Compaction.HandoffAtTokens),
+		"keepRecentTokens": optionalUint64JSON(current.Compaction.KeepRecentTokens),
+	})
+	putOptionalSettingsObject(root, "branchSummary", map[string]json.RawMessage{
+		"reserveTokens": optionalUint64JSON(current.BranchSummary.ReserveTokens), "skipPrompt": optionalBoolJSON(current.BranchSummary.SkipPrompt),
+	})
+	putImageSettings(root, current.Images, current.imagesPresence)
+	putSettingsStringArray(root, "skills", current.Skills, current.skillsPresence)
+	putSettingsStringArray(root, "prompts", current.Prompts, current.promptsPresence)
+	putThinkingBudgets(root, current.ThinkingBudgets)
+	putRetrySettings(root, current.Retry)
+	if current.HTTPIdleTimeoutMS == nil {
+		delete(root, "httpIdleTimeoutMs")
+	} else {
+		root["httpIdleTimeoutMs"] = optionalUint64JSON(current.HTTPIdleTimeoutMS)
+	}
+	if current.WebsocketConnectTimeoutMS == nil {
+		delete(root, "websocketConnectTimeoutMs")
+	} else {
+		root["websocketConnectTimeoutMs"] = optionalUint64JSON(current.WebsocketConnectTimeoutMS)
+	}
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%w: encode project settings", ErrInvalidConfig)
+	}
+	payload := append(encoded, '\n')
+	var writeErr error
+	if !remoteEnv {
+		writeErr = atomicWrite(ctx, localPath, payload, "project settings.json", r.faults)
+		if writeErr != nil && !errors.Is(writeErr, ErrCommitUnknown) {
+			return writeErr
+		}
+	} else {
+		if err := envDriver.FileIO().WriteAtomic(ctx, remotePath, bytes.NewReader(payload), 0o600, env.WriteReplace); err != nil {
+			return err
+		}
+	}
+
+	r.mu.RLock()
+	globalSettings := cloneSettings(r.globalSettings)
+	r.mu.RUnlock()
+	if loadedGlobal, globalErr := loadSettings(filepath.Join(r.options.AgentDir, "settings.json"), "global settings.json"); globalErr == nil {
+		globalSettings = loadedGlobal
+	}
+	cached, storeErrors, storeError := loadStoreCatalogs(r.options.ModelsStorePath)
+	if storeError != nil {
+		cached = map[string]CachedCatalog{}
+		storeErrors = map[string]error{}
+	}
+	settings := mergeEffectiveSettings(globalSettings, current, remoteEnv)
+
+	r.mu.Lock()
+	generation := r.snapshot.Generation + 1
+	r.snapshot = buildSnapshot(r.providers, cached, settings, r.builtins)
+	r.snapshot.Generation = generation
+	r.storeErrors = storeErrors
+	r.storeError = storeError
+	r.globalSettings = cloneSettings(globalSettings)
+	r.projectSettings = cloneSettings(current)
+	r.projectSettingsError = nil
+	r.remoteEnv = remoteEnv
 	r.mu.Unlock()
 	return writeErr
 }
@@ -1284,6 +1515,7 @@ func buildSnapshot(providers map[string]ProviderConfig, cached map[string]Cached
 			}
 			m.Compat = mergeCompat(providerCompat, m.Compat)
 			m.Provider = p.ID
+			m.inlineDefined = true
 			byKey[key] = m
 			if firstProviderModel.Provider == "" {
 				firstProviderModel = m
@@ -1299,6 +1531,7 @@ func buildSnapshot(providers map[string]ProviderConfig, cached map[string]Cached
 				override.Compat, _ = decodeCompat(override.compatRaw, p.ID+"/"+modelID, m.API)
 			}
 			m = applyModelOverride(m, override)
+			m.overridden = true
 			// This mirrors rawModelHeaders(): an explicit custom model's header
 			// wins over modelOverrides for the same name; otherwise the override
 			// supplies the request-only header.
@@ -1329,6 +1562,9 @@ func firstNonEmpty(values ...string) string {
 }
 
 func applyModelOverride(model Model, override modelOverride) Model {
+	if override.Enabled != nil {
+		model.Enabled = cloneBoolPointer(override.Enabled)
+	}
 	if override.Name != nil {
 		model.Name = *override.Name
 	}
@@ -1433,6 +1669,25 @@ func parseProvider(id string, raw json.RawMessage, builtins *builtinCatalog) (Pr
 	} else if present {
 		p.Enabled = &value
 	}
+	if rawList, present := o["enabledModels"]; present {
+		var list []string
+		if err := json.Unmarshal(rawList, &list); err != nil || list == nil {
+			return p, Diagnostic{"models.json", "providers." + id + ".enabledModels", "must be an array of strings"}
+		}
+		seen := make(map[string]struct{}, len(list))
+		cleaned := make([]string, 0, len(list))
+		for _, item := range list {
+			if !validValue(item) {
+				return p, Diagnostic{"models.json", "providers." + id + ".enabledModels", "contains invalid model id"}
+			}
+			if _, dup := seen[item]; !dup {
+				seen[item] = struct{}{}
+				cleaned = append(cleaned, item)
+			}
+		}
+		p.EnabledModels = cleaned
+		p.enabledModelsPresent = true
+	}
 	if p.Name, err = optionalString(o, "name", id); err != nil {
 		return p, err
 	}
@@ -1520,7 +1775,7 @@ func parseProvider(id string, raw json.RawMessage, builtins *builtinCatalog) (Pr
 	}
 	for key := range o {
 		switch key {
-		case "name", "baseUrl", "apiKey", "api", "headers", "models", "modelOverrides", "compat", "oauth", "authHeader", "enabled":
+		case "name", "baseUrl", "apiKey", "api", "headers", "models", "modelOverrides", "compat", "oauth", "authHeader", "enabled", "enabledModels":
 		default:
 			p.UnknownFields = append(p.UnknownFields, key)
 		}
@@ -1535,6 +1790,11 @@ func parseOverride(providerID, modelID, api string, raw json.RawMessage) (modelO
 		return modelOverride{}, Diagnostic{"models.json", "providers." + providerID + ".modelOverrides." + modelID, "must be an object"}
 	}
 	result := modelOverride{}
+	if value, present, err := optionalBool(o, "enabled", providerID); err != nil {
+		return result, err
+	} else if present {
+		result.Enabled = &value
+	}
 	if value, present, err := requiredString(o, "name", providerID); err != nil {
 		return result, err
 	} else if present {
@@ -1600,7 +1860,7 @@ func parseOverride(providerID, modelID, api string, raw json.RawMessage) (modelO
 	}
 	for key := range o {
 		switch key {
-		case "name", "reasoning", "thinkingLevelMap", "defaultThinkingLevel", "input", "cost", "contextWindow", "maxTokens", "headers", "compat":
+		case "enabled", "name", "reasoning", "thinkingLevelMap", "defaultThinkingLevel", "input", "cost", "contextWindow", "maxTokens", "headers", "compat":
 		default:
 			result.UnknownFields = append(result.UnknownFields, key)
 		}
@@ -1633,6 +1893,11 @@ func parseModel(providerID, providerAPI string, index int, raw json.RawMessage) 
 	m.BaseURL, err = optionalString(o, "baseUrl", providerID)
 	if err != nil {
 		return m, err
+	}
+	if value, present, parseErr := optionalBool(o, "enabled", providerID); parseErr != nil {
+		return m, parseErr
+	} else if present {
+		m.Enabled = &value
 	}
 	if value, present, parseErr := optionalBool(o, "reasoning", providerID); parseErr != nil {
 		return m, parseErr
@@ -1674,7 +1939,7 @@ func parseModel(providerID, providerAPI string, index int, raw json.RawMessage) 
 	}
 	for key := range o {
 		switch key {
-		case "id", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "defaultThinkingLevel", "input", "cost", "contextWindow", "maxTokens", "headers", "compat":
+		case "id", "enabled", "name", "api", "baseUrl", "reasoning", "thinkingLevelMap", "defaultThinkingLevel", "input", "cost", "contextWindow", "maxTokens", "headers", "compat":
 		default:
 			m.UnknownFields = append(m.UnknownFields, key)
 		}
@@ -3193,6 +3458,7 @@ func mergeCompatRaw(base, override json.RawMessage) json.RawMessage {
 	return merged
 }
 func cloneModel(m Model) Model {
+	m.Enabled = cloneBoolPointer(m.Enabled)
 	m.Headers = cloneHeaders(m.Headers)
 	m.Input = cloneInputKinds(m.Input)
 	m.ThinkingLevelMap = cloneThinkingMap(m.ThinkingLevelMap)
@@ -3208,6 +3474,9 @@ func cloneProvider(p ProviderConfig) ProviderConfig {
 		value := *p.Enabled
 		p.Enabled = &value
 	}
+	if p.EnabledModels != nil {
+		p.EnabledModels = append([]string(nil), p.EnabledModels...)
+	}
 	p.Headers = cloneHeaders(p.Headers)
 	p.Compat = cloneCompat(p.Compat)
 	p.AuthHeader = cloneBoolPointer(p.AuthHeader)
@@ -3220,6 +3489,7 @@ func cloneProvider(p ProviderConfig) ProviderConfig {
 		sourceOverrides := p.overrides
 		p.overrides = make(map[string]modelOverride, len(sourceOverrides))
 		for k, v := range sourceOverrides {
+			v.Enabled = cloneBoolPointer(v.Enabled)
 			if v.Name != nil {
 				x := *v.Name
 				v.Name = &x

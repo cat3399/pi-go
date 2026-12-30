@@ -25,7 +25,7 @@ import { MessageList } from "./MessageList";
 import { SessionPointPicker } from "./SessionPointPicker";
 import { SessionStatsPanel } from "./SessionStatsPanel";
 import { externalCommand } from "./backend-models";
-import { SettingsDrawer } from "./SettingsDrawer";
+import { SettingsDrawer, type SettingsPage } from "./SettingsDrawer";
 import type { HostSharing } from "../host-sharing";
 import type { HostUpdater } from "../host-update";
 import { Sidebar } from "./Sidebar";
@@ -194,6 +194,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const [forkTargetSession, setForkTargetSession] = useState<SessionInfo | null>(null);
   const [pointPicker, setPointPicker] = useState<"tree" | "fork" | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(hostKind === "mobile" && !initialRemote);
+  const [requestedSettingsPage, setRequestedSettingsPage] = useState<{ page: SettingsPage; nonce: number } | null>(null);
   const [streamingInputBehavior, setStreamingInputBehavior] = useState(readStreamingInputBehavior);
   const [translationSettings, setTranslationSettings] = useState<TranslationSettingsView | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
@@ -351,7 +352,16 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   }, [mobile]);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
   const openProjectPicker = useCallback(() => setProjectPickerOpen(true), []);
-  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const openSettingsPage = useCallback((page?: SettingsPage) => {
+    if (page) setRequestedSettingsPage({ page, nonce: Date.now() + Math.random() });
+    setSettingsOpen(true);
+  }, []);
+  const openSettings = useCallback(() => openSettingsPage(), [openSettingsPage]);
+  const openModelSettings = useCallback(() => openSettingsPage("models"), [openSettingsPage]);
+  const openSkillsSettings = useCallback(() => openSettingsPage("skills"), [openSettingsPage]);
+  const onSettingsChanged = useCallback(() => {
+    void navigationActions.current.reloadConfiguration();
+  }, []);
   const previewPathRef = useRef(previewPath);
   previewPathRef.current = previewPath;
   const previewEnvIdRef = useRef(previewEnvId);
@@ -495,7 +505,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         await controller.setThinkingLevel(argument);
         return;
       case "tools":
-        if (argument !== "none" && argument !== "default" && argument !== "full") {
+        if (argument !== "none" && argument !== "readonly" && argument !== "default" && argument !== "full") {
           composerRef.current?.setDraft("/tools ");
           return;
         }
@@ -560,8 +570,10 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const settings = (
     <SettingsDrawer
       open={settingsOpen}
+      requestedPage={requestedSettingsPage}
       client={client}
       cwd={settingsCwd}
+      environmentId={activeEnvId}
       kind={client.kind}
       endpoint={remoteEndpoint}
       hubEndpoint={client.kind === "remote" ? client.endpoint : ""}
@@ -582,6 +594,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
       onStreamingInputBehaviorChange={changeStreamingInputBehavior}
       onTranslationSettingsChange={setTranslationSettings}
       onRefreshEnvironments={controller.refreshEnvironments}
+      onSettingsChanged={onSettingsChanged}
     />
   );
 
@@ -593,7 +606,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
           title={`连接 ${remoteConnections.nodes.find((node) => node.endpoint === client.endpoint)?.name || client.endpoint}`}
           error={controller.error}
           onLogin={controller.login}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => openSettingsPage("connection")}
         />
         {settings}
       </div>
@@ -616,7 +629,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
                 type="button"
                 onClick={() => {
                   controller.cancelConnection();
-                  setSettingsOpen(true);
+                  openSettingsPage("connection");
                 }}
               >
                 {mobile ? "切换节点" : "连接设置"}
@@ -633,7 +646,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     return (
       <div className={workbenchClass} style={workbenchStyle}>
         <main className="pi-entry" aria-live="polite">
-          <button className="pi-floating-settings" type="button" aria-label="打开设置" onClick={() => setSettingsOpen(true)}>
+          <button className="pi-floating-settings" type="button" aria-label="打开设置" onClick={() => openSettingsPage("connection")}>
             <Settings size={17} />
           </button>
           <section className="pi-entry-panel">
@@ -802,11 +815,18 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               environmentId={activeEnvId}
               workingDirectory={controller.workingDirectory}
               toolPreset={controller.toolPreset}
+              availableTools={controller.availableTools}
+              activeToolNames={controller.activeToolNames}
+              projectTrust={controller.projectTrust}
               slashCommands={controller.slashCommands}
               onSend={onComposerSend}
               onAbort={controller.abort}
               onModelChange={controller.setModel}
               onThinkingLevelChange={controller.setThinkingLevel}
+              onChangeTools={controller.setActiveTools}
+              onTrustProject={controller.trustActiveProject}
+              onOpenModelSettings={openModelSettings}
+              onOpenSkillsSettings={openSkillsSettings}
               onProjectChange={controller.setWorkingDirectory}
               onInspectUploadTargets={inspectUploadTargets}
               onUploadFiles={uploadFiles}

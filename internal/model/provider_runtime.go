@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -251,7 +252,7 @@ func (r *Runtime) GetAvailable(ctx context.Context, providerID ...string) ([]Mod
 		if len(providerID) == 1 && entry.ID() != providerID[0] {
 			continue
 		}
-		if !r.ProviderSelectionEnabled(entry.ID()) {
+		if !r.ProviderHasSelectableModels(entry.ID()) {
 			continue
 		}
 		check, err := entry.CheckAuth(ctx)
@@ -293,7 +294,11 @@ func (r *Runtime) GetAvailable(ctx context.Context, providerID ...string) ([]Mod
 				continue
 			}
 		}
-		result = append(result, entry.FilterModels(models, credential)...)
+		for _, candidate := range entry.FilterModels(models, credential) {
+			if r.ModelSelectionEnabled(candidate.Provider, candidate.ID) {
+				result = append(result, candidate)
+			}
+		}
 	}
 	return result, nil
 }
@@ -302,7 +307,7 @@ func (r *Runtime) GetAvailable(ctx context.Context, providerID ...string) ([]Mod
 // selection helpers. It samples live auth and route state on every call.
 func (r *Runtime) Availability() Availability {
 	return Availability{
-		CanSelect: func(candidate Model) bool { return r.ProviderSelectionEnabled(candidate.Provider) },
+		CanSelect: func(candidate Model) bool { return r.ModelSelectionEnabled(candidate.Provider, candidate.ID) },
 		HasConfiguredAuth: func(providerID string) bool {
 			check, err := r.CheckAuth(context.Background(), providerID)
 			return err == nil && check != nil
@@ -364,6 +369,76 @@ func (r *Runtime) ProviderSelectionEnabled(id string) bool {
 	defer r.mu.RUnlock()
 	config, exists := r.providers[id]
 	return exists && (config.Enabled == nil || *config.Enabled)
+}
+
+// ModelConfiguredEnabled reports whether modelID is enabled within providerID's
+// model selection configuration, independent of the provider-level master switch.
+func (r *Runtime) ModelConfiguredEnabled(providerID, modelID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	config, exists := r.providers[providerID]
+	if !exists {
+		return false
+	}
+	for _, candidate := range r.snapshot.Models {
+		if candidate.Provider == providerID && candidate.ID == modelID {
+			return r.modelConfiguredEnabledLocked(config, candidate)
+		}
+	}
+	return false
+}
+
+func (r *Runtime) ModelSelectionEnabled(providerID, modelID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	config, exists := r.providers[providerID]
+	if !exists || (config.Enabled != nil && !*config.Enabled) {
+		return false
+	}
+	for _, candidate := range r.snapshot.Models {
+		if candidate.Provider == providerID && candidate.ID == modelID {
+			return r.modelSelectionEnabledForModelLocked(config, candidate)
+		}
+	}
+	return false
+}
+
+func (r *Runtime) ProviderHasSelectableModels(providerID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	config, exists := r.providers[providerID]
+	if !exists || (config.Enabled != nil && !*config.Enabled) {
+		return false
+	}
+	for _, candidate := range r.snapshot.Models {
+		if candidate.Provider == providerID && r.modelSelectionEnabledForModelLocked(config, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) modelSelectionEnabledForModelLocked(config ProviderConfig, candidate Model) bool {
+	if config.Enabled != nil && !*config.Enabled {
+		return false
+	}
+	return r.modelConfiguredEnabledLocked(config, candidate)
+}
+
+func (r *Runtime) modelConfiguredEnabledLocked(config ProviderConfig, candidate Model) bool {
+	if override, ok := config.overrides[candidate.ID]; ok && override.Enabled != nil {
+		return *override.Enabled
+	}
+	if candidate.inlineDefined && candidate.Enabled != nil && !*candidate.Enabled {
+		return false
+	}
+	if config.enabledModelsPresent {
+		return slices.Contains(config.EnabledModels, candidate.ID)
+	}
+	if candidate.inlineDefined {
+		return candidate.Enabled == nil || *candidate.Enabled
+	}
+	return false
 }
 
 func (r *Runtime) SetRuntimeAPIKey(providerID, apiKey string) error {

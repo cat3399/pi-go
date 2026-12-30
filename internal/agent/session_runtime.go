@@ -135,7 +135,14 @@ type SessionConfig struct {
 	// conditional undo after a definite transcript failure. Commit-unknown
 	// outcomes deliberately keep the forward setting for later reconciliation.
 	PersistSettings SettingsPersistence
-	Hooks           Hooks
+	// DisableSelectionSettingsPersistence keeps SetModel, CycleModel,
+	// SetThinkingLevel, and CycleThinkingLevel scoped to the session transcript
+	// and live AgentState without overwriting global defaultProvider,
+	// defaultModel, or defaultThinkingLevel in settings.json. Runtime control
+	// settings (SteeringMode, FollowUpMode, AutoCompaction, AutoRetry) continue
+	// to persist through PersistSettings.
+	DisableSelectionSettingsPersistence bool
+	Hooks                               Hooks
 	// SessionStartEvent selects the lifecycle reason emitted after construction.
 	// Nil preserves the ordinary process-start behavior.
 	SessionStartEvent *SessionStartHookEvent
@@ -441,37 +448,39 @@ type AgentSession struct {
 	environmentClosed      bool
 	interruptionPending    bool
 
-	onEnvOffline              func(envID, cwd string, err error)
-	resolveExecutionEnv       func() ExecutionEnvironmentInfo
-	execution                 ExecutionState
-	lastEnvTransition         *envTransitionRecord
-	agentAcknowledgedEnv      *executionContextFingerprint
-	agentAcknowledgedWindowID string
-	envGeneration             uint64
-	resolveStandaloneBash     func(context.Context) (StandaloneBashExecutor, error)
-	bashCommandPrefix         string
-	resolveBashPrefix         func() string
-	toolExecutor              ToolExecutor
-	toolRegistry              map[string]provider.ToolDefinition
-	toolOrder                 []string
-	toolMetadata              map[string]ToolMetadata
-	beforeToolCall            BeforeToolCallHook
-	afterToolCall             AfterToolCallHook
-	stream                    provider.StreamOptions
-	resolveStream             func(context.Context, provider.Model) (provider.StreamOptions, error)
-	validateAccess            func(context.Context, provider.Model) error
-	validateSelect            func(context.Context, provider.Model) error
-	allModels                 []provider.Model
-	scopedModels              []ScopedModel
-	modelAvailable            func(context.Context, provider.Model) (bool, error)
-	resolveAvailableModels    func(context.Context) ([]provider.Model, error)
-	defaultThinking           provider.ThinkingLevel
-	resolveDefaultThinking    func() (provider.ThinkingLevel, bool)
-	persistSettings           SettingsPersistence
-	appendModelControl        func(context.Context, string, string, *string) ([]session.Entry, error)
-	appendThinkingControl     func(context.Context, string) (session.Entry, error)
-	hooks                     Hooks
-	noModelMessage            string
+	onEnvOffline                        func(envID, cwd string, err error)
+	resolveExecutionEnv                 func() ExecutionEnvironmentInfo
+	execution                           ExecutionState
+	lastEnvTransition                   *envTransitionRecord
+	agentAcknowledgedEnv                *executionContextFingerprint
+	agentAcknowledgedWindowID           string
+	envGeneration                       uint64
+	resolveStandaloneBash               func(context.Context) (StandaloneBashExecutor, error)
+	bashCommandPrefix                   string
+	resolveBashPrefix                   func() string
+	toolExecutor                        ToolExecutor
+	toolRegistry                        map[string]provider.ToolDefinition
+	toolOrder                           []string
+	toolMetadata                        map[string]ToolMetadata
+	beforeToolCall                      BeforeToolCallHook
+	afterToolCall                       AfterToolCallHook
+	stream                              provider.StreamOptions
+	resolveStream                       func(context.Context, provider.Model) (provider.StreamOptions, error)
+	validateAccess                      func(context.Context, provider.Model) error
+	validateSelect                      func(context.Context, provider.Model) error
+	allModels                           []provider.Model
+	scopedModels                        []ScopedModel
+	modelAvailable                      func(context.Context, provider.Model) (bool, error)
+	resolveAvailableModels              func(context.Context) ([]provider.Model, error)
+	defaultThinking                     provider.ThinkingLevel
+	sessionThinkingSet                  bool
+	resolveDefaultThinking              func() (provider.ThinkingLevel, bool)
+	persistSettings                     SettingsPersistence
+	disableSelectionSettingsPersistence bool
+	appendModelControl                  func(context.Context, string, string, *string) ([]session.Entry, error)
+	appendThinkingControl               func(context.Context, string) (session.Entry, error)
+	hooks                               Hooks
+	noModelMessage                      string
 	// lifecycleMu owns admission, close state, and the complete top-level
 	// lifecycle.  A low Agent run is only one phase of sessionRun: retry waits
 	// and post-run continuations remain active too.
@@ -728,7 +737,8 @@ func NewSession(config SessionConfig) (*AgentSession, error) {
 		stream:         provider.CloneStreamOptions(config.Stream),
 		resolveStream:  config.ResolveStreamOptions, validateAccess: config.ValidateModelAccess, validateSelect: config.ValidateModelSelection,
 		allModels: cloneModels(config.AllModels), scopedModels: cloneScopedModels(config.ScopedModels), modelAvailable: config.ModelAvailable, resolveAvailableModels: config.ResolveAvailableModels,
-		defaultThinking: config.DefaultThinkingLevel, resolveDefaultThinking: config.ResolveDefaultThinkingLevel, persistSettings: config.PersistSettings,
+		defaultThinking: config.DefaultThinkingLevel, resolveDefaultThinking: config.ResolveDefaultThinkingLevel,
+		persistSettings: config.PersistSettings, disableSelectionSettingsPersistence: config.DisableSelectionSettingsPersistence,
 		hooks: config.Hooks, noModelMessage: config.NoModelSelectedMessage,
 		retryPolicy: config.Retry, retryEnabled: retryEnabled, resolveRuntimeSettings: config.ResolveRuntimeSettings,
 		contextWindow: config.ContextWindow, contextReserve: config.ContextReserve, keepRecentTokens: config.KeepRecentTokens,

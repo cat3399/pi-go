@@ -35,12 +35,14 @@ func parseProviderDraft(providerID string, raw json.RawMessage, builtins *builti
 	if err := validateConfiguredProvider(configured, baseline); err != nil {
 		return ProviderConfig{}, nil, err
 	}
-	snapshot := buildSnapshot(map[string]ProviderConfig{providerID: configured}, nil, Settings{}, builtins)
+	composed := composeProviderConfigs(map[string]ProviderConfig{providerID: configured}, builtins)
+	resolvedProvider := composed[providerID]
+	snapshot := buildSnapshot(composed, nil, Settings{}, builtins)
 	models := make([]Model, 0)
 	for _, candidate := range snapshot.Models {
 		if candidate.Provider == providerID {
 			models = append(models, candidate)
 		}
 	}
-	return cloneProvider(configured), models, nil
+	return cloneProvider(resolvedProvider), models, nil
 }

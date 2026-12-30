@@ -41,29 +41,46 @@ func (s *Service) TestModel(
 		return ModelProbeResult{}, errors.New("Model ID is required")
 	}
 	modelID = strings.TrimSpace(modelID)
-	encodedModels, err := json.Marshal([]json.RawMessage{modelDraft})
-	if err != nil {
-		return ModelProbeResult{}, err
-	}
-	providerObject = cloneRawObject(providerObject)
-	providerObject["models"] = encodedModels
-	encodedProvider, err := json.Marshal(providerObject)
-	if err != nil {
-		return ModelProbeResult{}, err
-	}
 	runtime, err := s.openModels(ctx, s.paths.WorkingDir)
 	if err != nil {
 		return ModelProbeResult{}, err
 	}
-	configured, models, err := runtime.ParseProviderDraft(providerName, encodedProvider)
-	if err != nil {
-		return ModelProbeResult{}, err
-	}
+	var useSaved bool
+	_ = json.Unmarshal(providerObject["saved"], &useSaved)
+	var configured modelcatalog.ProviderConfig
 	var selected modelcatalog.Model
-	for _, candidate := range models {
-		if candidate.ID == modelID {
-			selected = candidate
-			break
+	if useSaved {
+		var ok bool
+		configured, ok = runtime.Provider(providerName)
+		if !ok {
+			return ModelProbeResult{}, fmt.Errorf("%w: %s", ErrUnknownModelProvider, providerName)
+		}
+		selected, ok = runtime.GetModel(providerName, modelID)
+		if !ok {
+			return ModelProbeResult{}, fmt.Errorf("model not found: %s/%s", providerName, modelID)
+		}
+	} else {
+		encodedModels, marshalErr := json.Marshal([]json.RawMessage{modelDraft})
+		if marshalErr != nil {
+			return ModelProbeResult{}, marshalErr
+		}
+		providerObject = cloneRawObject(providerObject)
+		delete(providerObject, "saved")
+		providerObject["models"] = encodedModels
+		encodedProvider, marshalErr := json.Marshal(providerObject)
+		if marshalErr != nil {
+			return ModelProbeResult{}, marshalErr
+		}
+		var models []modelcatalog.Model
+		configured, models, err = runtime.ParseProviderDraft(providerName, encodedProvider)
+		if err != nil {
+			return ModelProbeResult{}, err
+		}
+		for _, candidate := range models {
+			if candidate.ID == modelID {
+				selected = candidate
+				break
+			}
 		}
 	}
 	if selected.ID == "" {

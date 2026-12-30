@@ -12,6 +12,10 @@ type ModelListItem struct {
 	Name                 string                 `json:"name"`
 	Provider             string                 `json:"provider"`
 	ProviderName         string                 `json:"providerName"`
+	ContextWindow        uint64                 `json:"contextWindow,omitempty"`
+	MaxTokens            uint64                 `json:"maxTokens,omitempty"`
+	Reasoning            bool                   `json:"reasoning,omitempty"`
+	ImageInput           bool                   `json:"imageInput,omitempty"`
 	DefaultThinkingLevel provider.ThinkingLevel `json:"defaultThinkingLevel,omitempty"`
 }
 
@@ -50,6 +54,8 @@ func WorkspaceModels(ctx context.Context, api application.API, envID, cwd string
 		result.ModelList = append(result.ModelList, ModelListItem{
 			ID: candidate.ID, Name: candidate.Name, Provider: candidate.Provider,
 			ProviderName: candidate.ProviderName, DefaultThinkingLevel: candidate.DefaultThinkingLevel,
+			ContextWindow: candidate.ContextWindow, MaxTokens: candidate.MaxTokens,
+			Reasoning: candidate.Reasoning, ImageInput: candidate.ImageInput,
 		})
 		result.ThinkingLevels[key] = append([]provider.ThinkingLevel(nil), candidate.ThinkingLevels...)
 		if len(candidate.ThinkingLevelMap) != 0 {

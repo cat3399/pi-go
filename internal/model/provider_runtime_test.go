@@ -68,7 +68,20 @@ func TestModelsRuntimeOwnsProviderAuthAvailabilityAndDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(available) == 0 || available[0].Provider != OpenAIProviderID || len(auth.checks) == 0 {
+	if len(available) != 0 {
+		t.Fatalf("builtin provider must start with empty enabled model list, got %#v", available)
+	}
+	if err := SetProviderEnabledModels(context.Background(), agentDir, OpenAIProviderID, []string{selected.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	available, err = runtime.GetAvailable(context.Background(), OpenAIProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(available) != 1 || available[0].ID != selected.ID || available[0].Provider != OpenAIProviderID || len(auth.checks) == 0 {
 		t.Fatalf("available/checks = %#v / %#v", available, auth.checks)
 	}
 	ref, err := selected.Ref()
@@ -173,12 +186,15 @@ func TestModelsRuntimeRefreshesProviderBeforeItHasModels(t *testing.T) {
 }
 
 func TestModelsRuntimeFilterReceivesStoredCredentialMetadata(t *testing.T) {
+	agentDir := t.TempDir()
+	defaultID := testDefaultModelID(t, OpenAIProviderID)
+	writeFile(t, filepath.Join(agentDir, "models.json"), `{"providers":{"openai":{"enabledModels":["`+defaultID+`"]}}}`)
 	auth := &providerRuntimeCredentialStub{credential: &ProviderCredential{
 		Type: "oauth", Extra: map[string]json.RawMessage{"availableModelIds": json.RawMessage(`["gpt-5.5"]`)},
 	}}
 	filtered := false
 	runtime, err := NewRuntime(Options{
-		AgentDir: t.TempDir(), WorkingDir: t.TempDir(), AuthResolver: auth,
+		AgentDir: agentDir, WorkingDir: t.TempDir(), AuthResolver: auth,
 		Filters: map[string]ProviderModelFilter{
 			OpenAIProviderID: func(models []Model, credential *ProviderCredential) []Model {
 				filtered = true
@@ -223,4 +239,109 @@ func mustScriptedProvider(t *testing.T) *provider.ScriptedProvider {
 		t.Fatal(err)
 	}
 	return result
+}
+
+func TestPerModelEnablementBuiltinOverridesAndProjectSettings(t *testing.T) {
+	ctx := context.Background()
+	agentDir := t.TempDir()
+	projectDir := t.TempDir()
+	auth := &providerRuntimeAuthStub{}
+	adapter := mustScriptedProvider(t)
+	runtime, err := NewRuntime(Options{
+		AgentDir: agentDir, WorkingDir: projectDir, ProjectTrusted: true, AuthResolver: auth,
+		Adapters: map[string]provider.Streamer{
+			OpenAIResponsesAPI:   adapter,
+			OpenAICompletionsAPI: adapter,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allOpenAI := runtime.GetModels(OpenAIProviderID)
+	if len(allOpenAI) < 2 {
+		t.Fatalf("expected >= 2 builtin OpenAI models, got %d", len(allOpenAI))
+	}
+	m1, m2 := allOpenAI[0].ID, allOpenAI[1].ID
+
+	// Toggle single builtin model on and off.
+	if err := SetProviderModelEnabled(ctx, agentDir, OpenAIProviderID, m1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.ModelSelectionEnabled(OpenAIProviderID, m1) || runtime.ModelSelectionEnabled(OpenAIProviderID, m2) {
+		t.Fatalf("expected only %s enabled", m1)
+	}
+
+	// Patch builtin gateway and model override without clobbering enabledModels.
+	customBase := "https://proxy.example.com/v1"
+	ws := true
+	if err := PatchBuiltinProvider(ctx, agentDir, OpenAIProviderID, BuiltinProviderPatch{
+		BaseURL: &customBase, Headers: map[string]string{"X-Proxy": "1"}, HeadersSet: true, SupportsWebsockets: &ws,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteModelOverride(ctx, agentDir, OpenAIProviderID, m1, json.RawMessage(`{"maxTokens":8192}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	overridden, ok := runtime.GetModel(OpenAIProviderID, m1)
+	if !ok || !overridden.IsOverridden() || overridden.MaxTokens != 8192 || overridden.BaseURL != customBase {
+		t.Fatalf("builtin override = %+v, ok=%t", overridden, ok)
+	}
+	if !runtime.ModelSelectionEnabled(OpenAIProviderID, m1) {
+		t.Fatal("patching builtin provider lost enabledModels")
+	}
+
+	// Custom provider inline models default to enabled when added, and can be toggled individually or at provider level.
+	if err := WriteProvider(ctx, agentDir, "gateway", json.RawMessage(`{"api":"openai-completions","baseUrl":"https://gw.example/v1","apiKey":"k","models":[{"id":"c1"},{"id":"c2"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.ModelSelectionEnabled("gateway", "c1") || !runtime.ModelSelectionEnabled("gateway", "c2") {
+		t.Fatal("custom inline models should be enabled when added")
+	}
+	if err := SetProviderModelEnabled(ctx, agentDir, "gateway", "c2", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !runtime.ModelSelectionEnabled("gateway", "c1") || runtime.ModelSelectionEnabled("gateway", "c2") {
+		t.Fatal("toggling c2 off did not isolate c1")
+	}
+	if err := SetProviderEnabled(ctx, agentDir, "gateway", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.ModelSelectionEnabled("gateway", "c1") {
+		t.Fatal("disabling custom provider should disable its models")
+	}
+
+	// Project settings layer write and effective merge.
+	if err := runtime.SetGlobalSettings(ctx, func(s *Settings) error {
+		s.DefaultProvider = OpenAIProviderID
+		s.DefaultModel = m1
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.SetProjectSettings(ctx, func(s *Settings) error {
+		s.DefaultThinkingLevel = provider.ThinkingHigh
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	layers := runtime.SettingsLayers()
+	if layers.Global.DefaultModel != m1 || layers.Project.DefaultThinkingLevel != provider.ThinkingHigh ||
+		layers.Effective.DefaultModel != m1 || layers.Effective.DefaultThinkingLevel != provider.ThinkingHigh {
+		t.Fatalf("settings layers = %+v", layers)
+	}
 }

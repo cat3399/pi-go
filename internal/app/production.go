@@ -835,7 +835,7 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 		providersToCheck = []string{explicit.Provider}
 	}
 	for _, providerID := range providersToCheck {
-		if explicit == nil && !catalog.ProviderSelectionEnabled(providerID) {
+		if explicit == nil && !catalog.ProviderHasSelectableModels(providerID) {
 			continue
 		}
 		if _, err := catalog.CheckAuth(ctx, providerID); err != nil {
@@ -980,6 +980,7 @@ func (p productionRuntimePlan) create(ctx context.Context, options agentruntime.
 				return nil
 			},
 			Hooks: runtimeHooks, Now: p.config.AgentNow, SettlementTimeout: p.config.SettlementTimeout,
+			DisableSelectionSettingsPersistence: true,
 		},
 		SessionStartEvent: options.SessionStartEvent, Diagnostics: diagnostics, DocsDir: p.docsDir,
 	})

@@ -91,10 +91,17 @@ type API interface {
 	ListModels(context.Context, string) (ModelsSnapshot, error)
 	GetUISettings(context.Context, string) (UISettings, error)
 	SetTheme(context.Context, string, string) (UISettings, error)
+	GetRuntimeSettings(ctx context.Context, envID, cwd string) (RuntimeSettingsSnapshot, error)
+	SaveRuntimeSettings(ctx context.Context, scope RuntimeSettingsScope, envID, cwd string, update RuntimeSettingsView) (RuntimeSettingsSnapshot, error)
 	SyncBuiltinModels(context.Context) (ModelSyncResult, error)
 	ListModelProviders(context.Context, string) ([]ProviderAuthInfo, error)
 	ListProviderModels(context.Context, string, string) ([]ProviderModelInfo, error)
 	SetBuiltinProviderEnabled(context.Context, string, BuiltinProviderUpdate) error
+	SetProviderEnabled(context.Context, string, BuiltinProviderUpdate) error
+	SetProviderModelEnabled(ctx context.Context, providerID, modelID string, enabled bool) error
+	SetProviderEnabledModels(ctx context.Context, providerID string, modelIDs []string) error
+	PatchBuiltinProvider(ctx context.Context, providerID string, update BuiltinProviderConfigUpdate) error
+	WriteModelOverride(ctx context.Context, providerID, modelID string, override json.RawMessage) error
 	WriteModelProvider(context.Context, string, json.RawMessage) error
 	SetProviderAPIKey(context.Context, string, string) error
 	DeleteProviderCredential(context.Context, string, string) error
@@ -108,12 +115,19 @@ type API interface {
 
 	ProjectTrust(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error)
 	TrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error)
+	UntrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error)
 	ListSkills(ctx context.Context, envID, cwd string) (SkillsSnapshot, error)
 	SetSkillModelInvocation(ctx context.Context, envID, cwd, filePath string, disabled bool) error
 	SearchSkills(context.Context, string, int) ([]SkillSearchResult, error)
 	InstallSkill(context.Context, SkillInstallRequest) (SkillInfo, error)
 	CheckSkillUpdates(context.Context, SkillUpdateRequest) ([]SkillUpdateResult, error)
 	UpdateSkill(context.Context, SkillUpdateRequest) (SkillInfo, error)
+	SaveCustomSkill(context.Context, CustomSkillSaveRequest) (SkillInfo, error)
+	UninstallSkill(ctx context.Context, envID, cwd, filePath string) error
+	ListPromptResources(ctx context.Context, envID, cwd string) (PromptResourcesSnapshot, error)
+	ReadPromptResource(ctx context.Context, envID, cwd, filePath string) (string, error)
+	SavePromptTemplate(context.Context, PromptTemplateSaveRequest) (PromptTemplateInfo, error)
+	DeletePromptTemplate(ctx context.Context, envID, cwd, filePath string) error
 
 	CurrentRevision() uint64
 	SubscribeEvents(uint64) (*EventSubscription, error)

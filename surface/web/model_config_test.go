@@ -123,12 +123,28 @@ func TestAPIKeyAndAvailableModelsContract(t *testing.T) {
 		t.Fatalf("save response = %d %s", saved.Code, saved.Body.String())
 	}
 
+	// Builtin providers start with an empty enabled model list until explicitly enabled.
+	initialModels := serveModelRequest(t, server, http.MethodGet, "/api/v1/models", nil)
+	if initialModels.Code != http.StatusOK || !strings.Contains(initialModels.Body.String(), `"modelList":[]`) {
+		t.Fatalf("initial models should be empty until enabled = %d %s", initialModels.Code, initialModels.Body.String())
+	}
+	providerCatalog := serveModelRequest(t, server, http.MethodGet, "/api/v1/model-providers/deepseek/models", nil)
+	var dsModels []surfacewire.ProviderModelInfo
+	if providerCatalog.Code != http.StatusOK || json.Unmarshal(providerCatalog.Body.Bytes(), &dsModels) != nil || len(dsModels) == 0 {
+		t.Fatalf("provider models = %d %s", providerCatalog.Code, providerCatalog.Body.String())
+	}
+	enableResp := serveModelRequest(t, server, http.MethodPatch, "/api/v1/model-providers/deepseek/models", []byte(`{"modelId":"`+dsModels[0].ID+`","enabled":true}`))
+	if enableResp.Code != http.StatusOK {
+		t.Fatalf("enable model = %d %s", enableResp.Code, enableResp.Body.String())
+	}
+
 	models := serveModelRequest(t, server, http.MethodGet, "/api/v1/models", nil)
 	if models.Code != http.StatusOK {
 		t.Fatalf("models response = %d %s", models.Code, models.Body.String())
 	}
 	var modelBody struct {
 		ModelList []struct {
+			ID           string `json:"id"`
 			Provider     string `json:"provider"`
 			ProviderName string `json:"providerName"`
 		} `json:"modelList"`
@@ -136,8 +152,8 @@ func TestAPIKeyAndAvailableModelsContract(t *testing.T) {
 	if err := json.Unmarshal(models.Body.Bytes(), &modelBody); err != nil {
 		t.Fatal(err)
 	}
-	if len(modelBody.ModelList) == 0 {
-		t.Fatal("configured provider has no available models")
+	if len(modelBody.ModelList) != 1 || modelBody.ModelList[0].ID != dsModels[0].ID {
+		t.Fatalf("configured provider enabled models = %+v", modelBody.ModelList)
 	}
 	for _, candidate := range modelBody.ModelList {
 		if candidate.Provider != "deepseek" {

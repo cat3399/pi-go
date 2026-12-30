@@ -74,13 +74,16 @@ func TestSyncBuiltinModelsRefreshesActiveSelectionWithoutSwitchingModels(t *test
 	if err != nil || !ok || !active.Model.Equal(state.Model) {
 		t.Fatalf("sync switched active model: %+v, %v", active, err)
 	}
+	details, err := service.ListProviderModels(ctx, cwd, "openai")
+	if err != nil || !slices.ContainsFunc(details, func(m ProviderModelInfo) bool { return m.ID == newID && !m.Enabled }) {
+		t.Fatalf("provider details did not pick up the new catalog (disabled by default): %v", err)
+	}
+	if err := service.SetProviderModelEnabled(ctx, "openai", newID, true); err != nil {
+		t.Fatal(err)
+	}
 	selection, err := service.Dispatch(ctx, state.SessionID, GetAvailableModelsCommand{})
 	if err != nil || !slices.ContainsFunc(selection.(GetAvailableModelsResult).Models, func(m provider.Model) bool { return m.ID() == newID }) {
-		t.Fatalf("active selection did not pick up the new catalog: %v", err)
-	}
-	details, err := service.ListProviderModels(ctx, cwd, "openai")
-	if err != nil || !slices.ContainsFunc(details, func(m ProviderModelInfo) bool { return m.ID == newID }) {
-		t.Fatalf("provider details did not pick up the new catalog: %v", err)
+		t.Fatalf("active selection did not pick up the enabled synced model: %v", err)
 	}
 	result, err = service.SyncBuiltinModels(ctx)
 	if err != nil || result.Published || result.FullOutputPath != "" || !strings.Contains(result.Summary, "Already up to date") {
@@ -173,8 +176,22 @@ func TestListModelsUsesProductionAuthAndReturnsOnlyAvailableRoutes(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapshot.Models) == 0 {
-		t.Fatal("configured DeepSeek provider returned no models")
+	if len(snapshot.Models) != 0 {
+		t.Fatalf("configured builtin provider must start with empty enabled model list, got %#v", snapshot.Models)
+	}
+	providerModels, err := service.ListProviderModels(context.Background(), cwd, "deepseek")
+	if err != nil || len(providerModels) == 0 {
+		t.Fatalf("provider models = %#v, %v", providerModels, err)
+	}
+	if err := service.SetProviderModelEnabled(context.Background(), "deepseek", providerModels[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = service.ListModels(context.Background(), cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Models) != 1 || snapshot.Models[0].ID != providerModels[0].ID {
+		t.Fatalf("enabled model selection = %#v", snapshot.Models)
 	}
 	for _, candidate := range snapshot.Models {
 		if candidate.Provider != "deepseek" {
@@ -208,6 +225,9 @@ func TestBuiltinProviderSelectionPreservesCustomConfigCredentialsAndCurrentModel
 	models, err := service.ListProviderModels(ctx, cwd, "deepseek")
 	if err != nil || len(models) == 0 {
 		t.Fatalf("provider models = %v, %v", models, err)
+	}
+	if err := service.SetProviderModelEnabled(ctx, "deepseek", models[0].ID, true); err != nil {
+		t.Fatal(err)
 	}
 	state, err := service.NewSession(ctx, NewSessionOptions{CWD: cwd, Provider: "deepseek", ModelID: models[0].ID})
 	if err != nil {
@@ -459,4 +479,134 @@ func TestSlowCatalogDoesNotBlockCredentialChanges(t *testing.T) {
 	}
 	close(release)
 	<-done
+}
+
+func TestRuntimeSettingsCustomSkillsTemplatesAndSessionModelIsolation(t *testing.T) {
+	ctx := context.Background()
+	cwd, agentDir := t.TempDir(), testenv.AgentDir(t)
+	s, err := NewService(ServiceOptions{
+		Production:    app.ProductionConfig{WorkingDir: cwd, AgentDir: agentDir, Environment: []string{}},
+		DisableReaper: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+
+	const gwConfig = `{"api":"openai-completions","baseUrl":"http://127.0.0.1:1/v1","apiKey":"k","models":[{"id":"m1","reasoning":true},{"id":"m2","reasoning":true}]}`
+	if err := s.WriteModelProvider(ctx, "gw", json.RawMessage(gwConfig)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Explicit global default model saved via SaveRuntimeSettings; session SetModel must NOT overwrite it.
+	reserve := uint64(24000)
+	savedSettings, err := s.SaveRuntimeSettings(ctx, SettingsScopeGlobal, "local", cwd, RuntimeSettingsView{
+		DefaultProvider:      "gw",
+		DefaultModel:         "m1",
+		DefaultThinkingLevel: provider.ThinkingLow,
+		Transport:            provider.TransportSSE,
+		SteeringMode:         "one-at-a-time",
+		FollowUpMode:         "all",
+		Compaction:           modelcatalog.CompactionSettings{ReserveTokens: &reserve},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if savedSettings.Effective.DefaultModel != "m1" || savedSettings.Effective.DefaultThinkingLevel != provider.ThinkingLow {
+		t.Fatalf("saved runtime settings = %+v", savedSettings)
+	}
+
+	sess, err := s.NewSession(ctx, NewSessionOptions{CWD: cwd})
+	if err != nil || sess.Model.ID() != "m1" || sess.ThinkingLevel != provider.ThinkingLow {
+		t.Fatalf("new session initial model/thinking = %s / %s, err=%v", sess.Model.ID(), sess.ThinkingLevel, err)
+	}
+	if _, err := s.Dispatch(ctx, sess.SessionID, SetModelCommand{Provider: "gw", ModelID: "m2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Dispatch(ctx, sess.SessionID, SetThinkingLevelCommand{Level: provider.ThinkingHigh}); err != nil {
+		t.Fatal(err)
+	}
+	afterSwitch, err := s.GetRuntimeSettings(ctx, "local", cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSwitch.Global.DefaultModel != "m1" || afterSwitch.Global.DefaultThinkingLevel != provider.ThinkingLow {
+		t.Fatalf("session model/thinking switch polluted global settings: %+v", afterSwitch.Global)
+	}
+
+	// 2. Custom skill and prompt template lifecycle + project trust toggle.
+	skillInfo, err := s.SaveCustomSkill(ctx, CustomSkillSaveRequest{
+		Scope:       SkillScopeGlobal,
+		Name:        "code-audit",
+		Description: "Audit critical security paths",
+		Body:        "# Code Audit\nCheck boundaries first.",
+	})
+	if err != nil || skillInfo.Name != "code-audit" || !skillInfo.Editable || !skillInfo.Removable {
+		t.Fatalf("SaveCustomSkill = %+v, %v", skillInfo, err)
+	}
+	listedSkills, err := s.ListSkills(ctx, "local", cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCustom := false
+	for _, item := range listedSkills.Skills {
+		if item.Name == "code-audit" {
+			foundCustom = true
+			if !item.Editable || !item.Removable {
+				t.Fatalf("expected custom skill to be editable & removable: %+v", item)
+			}
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("custom skill code-audit missing from ListSkills: %+v", listedSkills.Skills)
+	}
+	skillContent, err := s.ReadPromptResource(ctx, "local", cwd, skillInfo.FilePath)
+	if err != nil || !strings.Contains(skillContent, "Check boundaries first.") {
+		t.Fatalf("ReadPromptResource(skill) = %q, %v", skillContent, err)
+	}
+	if err := s.UninstallSkill(ctx, "local", cwd, skillInfo.FilePath); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl, err := s.SavePromptTemplate(ctx, PromptTemplateSaveRequest{
+		Scope:        SkillScopeGlobal,
+		Name:         "quick-fix",
+		Description:  "Fix bug quickly",
+		ArgumentHint: "<issue>",
+		Content:      "Please fix: $1",
+	})
+	if err != nil || tmpl.Name != "quick-fix" {
+		t.Fatalf("SavePromptTemplate = %+v, %v", tmpl, err)
+	}
+	promptsSnap, err := s.ListPromptResources(ctx, "local", cwd)
+	if err != nil || !slices.ContainsFunc(promptsSnap.Templates, func(item PromptTemplateInfo) bool { return item.Name == "quick-fix" }) {
+		t.Fatalf("ListPromptResources = %+v, %v", promptsSnap, err)
+	}
+	if err := s.DeletePromptTemplate(ctx, "local", cwd, tmpl.FilePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Project trust & untrust roundtrip when .pi-go/settings.json exists.
+	if err := os.MkdirAll(filepath.Join(cwd, ".pi-go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".pi-go", "settings.json"), []byte(`{"defaultThinkingLevel":"high"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trustStatus, err := s.ProjectTrust(ctx, "local", cwd)
+	if err != nil || !trustStatus.RequiresTrust || trustStatus.Trusted {
+		t.Fatalf("initial ProjectTrust = %+v, %v", trustStatus, err)
+	}
+	trustStatus, err = s.TrustProject(ctx, "local", cwd)
+	if err != nil || !trustStatus.Trusted {
+		t.Fatalf("TrustProject = %+v, %v", trustStatus, err)
+	}
+	layered, err := s.GetRuntimeSettings(ctx, "local", cwd)
+	if err != nil || layered.Effective.DefaultThinkingLevel != provider.ThinkingHigh {
+		t.Fatalf("trusted project settings not merged: %+v, %v", layered, err)
+	}
+	trustStatus, err = s.UntrustProject(ctx, "local", cwd)
+	if err != nil || trustStatus.Trusted {
+		t.Fatalf("UntrustProject = %+v, %v", trustStatus, err)
+	}
 }

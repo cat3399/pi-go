@@ -405,15 +405,19 @@ func (s *AgentSession) setModelSelectionLocked(ctx context.Context, model provid
 	thinkingChanged := selectedThinking != previousThinking
 	persistThinking := thinkingChanged && !useModelDefault && (model.Reasoning() || selectedThinking != provider.ThinkingOff)
 	providerID, modelID := model.Provider(), model.ID()
-	update := SettingsUpdate{DefaultProvider: &providerID, DefaultModel: &modelID}
-	if persistThinking {
-		level := selectedThinking
-		update.DefaultThinkingLevel = &level
-	}
-	settingsWrite, settingsErr := s.writeSettings(update)
-	if settingsErr != nil && !settingsWrite.CommitUnknown {
-		s.unlockLifecycle()
-		return modelSelectionEvent{}, settingsErr
+	var settingsWrite SettingsWriteResult
+	var settingsErr error
+	if !s.disableSelectionSettingsPersistence {
+		update := SettingsUpdate{DefaultProvider: &providerID, DefaultModel: &modelID}
+		if persistThinking {
+			level := selectedThinking
+			update.DefaultThinkingLevel = &level
+		}
+		settingsWrite, settingsErr = s.writeSettings(update)
+		if settingsErr != nil && !settingsWrite.CommitUnknown {
+			s.unlockLifecycle()
+			return modelSelectionEvent{}, settingsErr
+		}
 	}
 	settlement, cancel := context.WithTimeout(context.Background(), s.settlementTimeout)
 	var thinkingEntry *string
@@ -466,9 +470,12 @@ func (s *AgentSession) publishModelSelection(model provider.Model, thinking prov
 	if err := s.loop.SetModelAndThinking(model, thinking); err != nil {
 		return err
 	}
-	if persistThinking && s.resolveDefaultThinking == nil {
+	if persistThinking && (s.resolveDefaultThinking == nil || s.disableSelectionSettingsPersistence) {
 		s.mu.Lock()
 		s.defaultThinking = thinking
+		if s.disableSelectionSettingsPersistence {
+			s.sessionThinkingSet = true
+		}
 		s.mu.Unlock()
 	}
 	return nil
@@ -536,7 +543,7 @@ func (s *AgentSession) setThinkingLevelLocked(level provider.ThinkingLevel) (thi
 	persistDefault := model.DefaultThinkingLevel() == "" && ((hasModel && model.Reasoning()) || selected != provider.ThinkingOff)
 	var settingsWrite SettingsWriteResult
 	var settingsErr error
-	if persistDefault {
+	if persistDefault && !s.disableSelectionSettingsPersistence {
 		updateLevel := selected
 		settingsWrite, settingsErr = s.writeSettings(SettingsUpdate{DefaultThinkingLevel: &updateLevel})
 		if settingsErr != nil && !settingsWrite.CommitUnknown {
@@ -589,15 +596,27 @@ func (s *AgentSession) publishThinkingLevel(thinking provider.ThinkingLevel, per
 	if err := s.loop.SetThinkingLevel(thinking); err != nil {
 		return err
 	}
-	if persistDefault && s.resolveDefaultThinking == nil {
+	if persistDefault && (s.resolveDefaultThinking == nil || s.disableSelectionSettingsPersistence) {
 		s.mu.Lock()
 		s.defaultThinking = thinking
+		if s.disableSelectionSettingsPersistence {
+			s.sessionThinkingSet = true
+		}
 		s.mu.Unlock()
 	}
 	return nil
 }
 
 func (s *AgentSession) currentDefaultThinking() (provider.ThinkingLevel, error) {
+	if s.disableSelectionSettingsPersistence {
+		s.mu.RLock()
+		sessionSet := s.sessionThinkingSet
+		sessionLevel := s.defaultThinking
+		s.mu.RUnlock()
+		if sessionSet && sessionLevel.Valid() {
+			return sessionLevel, nil
+		}
+	}
 	if s.resolveDefaultThinking != nil {
 		if level, ok := s.resolveDefaultThinking(); ok {
 			if !level.Valid() {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -113,6 +114,8 @@ type SkillView struct {
 	FilePath               string            `json:"filePath"`
 	BaseDir                string            `json:"baseDir"`
 	DisableModelInvocation bool              `json:"disableModelInvocation"`
+	Editable               bool              `json:"editable"`
+	Removable              bool              `json:"removable"`
 	SourceInfo             SkillSourceView   `json:"sourceInfo"`
 	Install                *SkillInstallView `json:"install,omitempty"`
 }
@@ -161,6 +164,14 @@ type GUIBridge struct {
 	translationMu        sync.Mutex
 	translationCancels   map[string]context.CancelFunc
 	translationCancelled map[string]struct{}
+	oauthMu              sync.Mutex
+	oauthPending         map[string]guiOAuthPending
+}
+
+type guiOAuthPending struct {
+	providerID string
+	login      *coreapplication.ProviderOAuthLogin
+	cancel     func()
 }
 
 type guiEventStream struct {
@@ -196,6 +207,7 @@ func (b *GUIBridge) ServiceStartup(ctx context.Context, _ wails.ServiceOptions) 
 }
 
 func (b *GUIBridge) ServiceShutdown() error {
+	b.cancelOAuthLogins()
 	b.cancelTranslations()
 	b.discardDownloads()
 	b.mu.Lock()
@@ -420,11 +432,202 @@ func (b *GUIBridge) ProviderModels(cwd, providerID string) ([]surfacewire.Provid
 }
 
 func (b *GUIBridge) SetBuiltinProviderEnabled(providerID string, enabled, only bool) error {
+	return b.SetProviderEnabled(providerID, enabled, only)
+}
+
+func (b *GUIBridge) SetProviderEnabled(providerID string, enabled, only bool) error {
 	api, err := b.localAPI()
 	if err != nil {
 		return err
 	}
-	return api.SetBuiltinProviderEnabled(b.context(), providerID, coreapplication.BuiltinProviderUpdate{Enabled: enabled, Only: only})
+	return api.SetProviderEnabled(b.context(), providerID, coreapplication.BuiltinProviderUpdate{Enabled: enabled, Only: only})
+}
+
+func (b *GUIBridge) SetProviderModelEnabled(providerID, modelID string, enabled bool) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	return api.SetProviderModelEnabled(b.context(), providerID, modelID, enabled)
+}
+
+func (b *GUIBridge) SetProviderEnabledModels(providerID string, modelIDs []string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	return api.SetProviderEnabledModels(b.context(), providerID, modelIDs)
+}
+
+func (b *GUIBridge) PatchBuiltinProvider(providerID, updateJSON string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	var update coreapplication.BuiltinProviderConfigUpdate
+	if json.Unmarshal([]byte(updateJSON), &update) != nil {
+		return coreapplication.ErrInvalidModelsConfig
+	}
+	return api.PatchBuiltinProvider(b.context(), providerID, update)
+}
+
+func (b *GUIBridge) WriteModelOverride(providerID, modelID, overrideJSON string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if strings.TrimSpace(overrideJSON) != "" {
+		raw = json.RawMessage(overrideJSON)
+	}
+	return api.WriteModelOverride(b.context(), providerID, modelID, raw)
+}
+
+func (b *GUIBridge) QueryModelCatalog(query, providerHint, baseURL string, limit int) (map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	result, err := api.QueryModelCatalog(b.context(), query, providerHint, baseURL, limit)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"models":         result.Models,
+		"recommendation": result.Recommendation,
+		"source":         result.Source,
+	}, nil
+}
+
+func (b *GUIBridge) TestModel(providerName, providerJSON, modelJSON string) (map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	result, probeErr := api.TestModel(b.context(), providerName, json.RawMessage(providerJSON), json.RawMessage(modelJSON))
+	response := map[string]any{"ok": probeErr == nil}
+	if result.LatencyMS > 0 {
+		response["latencyMs"] = result.LatencyMS
+	}
+	if result.Status > 0 {
+		response["status"] = result.Status
+	}
+	if result.ResponseText != "" {
+		response["responseText"] = result.ResponseText
+	}
+	if probeErr != nil {
+		response["error"] = probeErr.Error()
+	}
+	return response, nil
+}
+
+func (b *GUIBridge) BeginProviderOAuth(providerID string) (map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(b.context(), 10*time.Minute)
+	login, err := api.StartProviderOAuth(ctx, providerID)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		login.Close()
+		cancel()
+		return nil, err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	b.oauthMu.Lock()
+	if b.oauthPending == nil {
+		b.oauthPending = make(map[string]guiOAuthPending)
+	}
+	b.oauthPending[token] = guiOAuthPending{providerID: providerID, login: login, cancel: func() {
+		login.Close()
+		cancel()
+	}}
+	b.oauthMu.Unlock()
+	time.AfterFunc(10*time.Minute, func() { _ = b.CancelProviderOAuth(token) })
+	return map[string]any{
+		"token":        token,
+		"url":          login.URL,
+		"instructions": login.Instructions,
+	}, nil
+}
+
+func (b *GUIBridge) WaitProviderOAuth(token string) (map[string]any, error) {
+	b.oauthMu.Lock()
+	pending, ok := b.oauthPending[token]
+	b.oauthMu.Unlock()
+	if !ok {
+		return nil, errors.New("no pending OAuth login")
+	}
+	waitCtx, cancel := context.WithTimeout(b.context(), 25*time.Second)
+	defer cancel()
+	waitErr := pending.login.Wait(waitCtx)
+	if waitErr == nil {
+		_ = b.CancelProviderOAuth(token)
+		return map[string]any{"status": "success"}, nil
+	}
+	if errors.Is(waitErr, context.DeadlineExceeded) && b.context().Err() == nil {
+		return map[string]any{"status": "pending"}, nil
+	}
+	_ = b.CancelProviderOAuth(token)
+	return map[string]any{"status": "error", "error": waitErr.Error()}, nil
+}
+
+func (b *GUIBridge) SubmitProviderOAuth(token, code string) error {
+	b.oauthMu.Lock()
+	pending, ok := b.oauthPending[token]
+	b.oauthMu.Unlock()
+	if !ok {
+		return errors.New("no pending OAuth login")
+	}
+	return pending.login.Submit(code)
+}
+
+func (b *GUIBridge) CancelProviderOAuth(token string) error {
+	b.oauthMu.Lock()
+	pending, ok := b.oauthPending[token]
+	delete(b.oauthPending, token)
+	b.oauthMu.Unlock()
+	if ok && pending.cancel != nil {
+		pending.cancel()
+	}
+	return nil
+}
+
+func (b *GUIBridge) cancelOAuthLogins() {
+	b.oauthMu.Lock()
+	pending := b.oauthPending
+	b.oauthPending = nil
+	b.oauthMu.Unlock()
+	for _, entry := range pending {
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+}
+
+func (b *GUIBridge) GetRuntimeSettings(envID, cwd string) (coreapplication.RuntimeSettingsSnapshot, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.RuntimeSettingsSnapshot{}, err
+	}
+	return api.GetRuntimeSettings(b.context(), envID, cwd)
+}
+
+func (b *GUIBridge) SaveRuntimeSettings(scope, envID, cwd, settingsJSON string) (coreapplication.RuntimeSettingsSnapshot, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.RuntimeSettingsSnapshot{}, err
+	}
+	var view coreapplication.RuntimeSettingsView
+	if err := json.Unmarshal([]byte(settingsJSON), &view); err != nil {
+		return coreapplication.RuntimeSettingsSnapshot{}, err
+	}
+	return api.SaveRuntimeSettings(b.context(), coreapplication.RuntimeSettingsScope(scope), envID, cwd, view)
 }
 
 func (b *GUIBridge) ReadModelsConfig() (coreapplication.ModelsConfigDocument, error) {
@@ -676,6 +879,22 @@ func (b *GUIBridge) TrustProject(envID, cwd string) (ProjectTrustView, error) {
 	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
 }
 
+func (b *GUIBridge) UntrustProject(envID, cwd string) (ProjectTrustView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	status, err := api.UntrustProject(b.context(), envID, target)
+	if err != nil {
+		return ProjectTrustView{}, err
+	}
+	return ProjectTrustView{RequiresTrust: status.RequiresTrust, Trusted: status.Trusted}, nil
+}
+
 func (b *GUIBridge) ListSkills(envID, cwd string) (SkillsView, error) {
 	api, err := b.localAPI()
 	if err != nil {
@@ -707,6 +926,162 @@ func (b *GUIBridge) SetSkillModelInvocation(envID, cwd, filePath string, disable
 	return api.SetSkillModelInvocation(b.context(), envID, target, filePath, disabled)
 }
 
+func (b *GUIBridge) SearchSkills(query string, limit int) ([]map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	results, err := api.SearchSkills(b.context(), query, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, len(results))
+	for i, item := range results {
+		out[i] = map[string]any{"package": item.Package, "installs": item.Installs, "url": item.URL}
+	}
+	return out, nil
+}
+
+func (b *GUIBridge) InstallSkill(pkg, scope, cwd string) (SkillView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return SkillView{}, err
+	}
+	targetCWD := strings.TrimSpace(cwd)
+	if targetCWD != "" {
+		targetCWD, err = surfacewire.NormalizeUserCWD(targetCWD)
+		if err != nil {
+			return SkillView{}, err
+		}
+	}
+	skill, err := api.InstallSkill(b.context(), coreapplication.SkillInstallRequest{
+		Package: pkg, Scope: coreapplication.SkillInstallScope(scope), CWD: targetCWD,
+	})
+	if err != nil {
+		return SkillView{}, err
+	}
+	return skillsViewFromApplication(coreapplication.SkillsSnapshot{Skills: []coreapplication.SkillInfo{skill}}).Skills[0], nil
+}
+
+func (b *GUIBridge) CheckSkillUpdates(cwd, pkg, scope string) ([]map[string]any, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return nil, err
+	}
+	targetCWD, err := surfacewire.NormalizeUserCWD(cwd)
+	if err != nil {
+		return nil, err
+	}
+	updates, err := api.CheckSkillUpdates(b.context(), coreapplication.SkillUpdateRequest{
+		CWD: targetCWD, Package: pkg, Scope: coreapplication.SkillInstallScope(scope),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, len(updates))
+	for i, u := range updates {
+		out[i] = map[string]any{
+			"package": u.Package, "scope": u.Scope, "state": u.State,
+			"currentVersion": u.CurrentVersion, "latestVersion": u.LatestVersion, "message": u.Message,
+		}
+	}
+	return out, nil
+}
+
+func (b *GUIBridge) UpdateSkill(cwd, pkg, scope string) (SkillView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return SkillView{}, err
+	}
+	targetCWD, err := surfacewire.NormalizeUserCWD(cwd)
+	if err != nil {
+		return SkillView{}, err
+	}
+	skill, err := api.UpdateSkill(b.context(), coreapplication.SkillUpdateRequest{
+		CWD: targetCWD, Package: pkg, Scope: coreapplication.SkillInstallScope(scope),
+	})
+	if err != nil {
+		return SkillView{}, err
+	}
+	return skillsViewFromApplication(coreapplication.SkillsSnapshot{Skills: []coreapplication.SkillInfo{skill}}).Skills[0], nil
+}
+
+func (b *GUIBridge) SaveCustomSkill(payloadJSON string) (SkillView, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return SkillView{}, err
+	}
+	var req coreapplication.CustomSkillSaveRequest
+	if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
+		return SkillView{}, err
+	}
+	skill, err := api.SaveCustomSkill(b.context(), req)
+	if err != nil {
+		return SkillView{}, err
+	}
+	return skillsViewFromApplication(coreapplication.SkillsSnapshot{Skills: []coreapplication.SkillInfo{skill}}).Skills[0], nil
+}
+
+func (b *GUIBridge) UninstallSkill(envID, cwd, filePath string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return err
+	}
+	return api.UninstallSkill(b.context(), envID, target, filePath)
+}
+
+func (b *GUIBridge) ListPromptResources(envID, cwd string) (coreapplication.PromptResourcesSnapshot, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.PromptResourcesSnapshot{}, err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return coreapplication.PromptResourcesSnapshot{}, err
+	}
+	return api.ListPromptResources(b.context(), envID, target)
+}
+
+func (b *GUIBridge) ReadPromptResource(envID, cwd, filePath string) (string, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return "", err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return "", err
+	}
+	return api.ReadPromptResource(b.context(), envID, target, filePath)
+}
+
+func (b *GUIBridge) SavePromptTemplate(payloadJSON string) (coreapplication.PromptTemplateInfo, error) {
+	api, err := b.localAPI()
+	if err != nil {
+		return coreapplication.PromptTemplateInfo{}, err
+	}
+	var req coreapplication.PromptTemplateSaveRequest
+	if err := json.Unmarshal([]byte(payloadJSON), &req); err != nil {
+		return coreapplication.PromptTemplateInfo{}, err
+	}
+	return api.SavePromptTemplate(b.context(), req)
+}
+
+func (b *GUIBridge) DeletePromptTemplate(envID, cwd, filePath string) error {
+	api, err := b.localAPI()
+	if err != nil {
+		return err
+	}
+	target, err := normalizeEnvCWD(envID, cwd)
+	if err != nil {
+		return err
+	}
+	return api.DeletePromptTemplate(b.context(), envID, target, filePath)
+}
+
 func normalizeEnvCWD(envID, cwd string) (string, error) {
 	target := strings.TrimSpace(cwd)
 	if env.NormalizeID(envID) == env.LocalID {
@@ -727,6 +1102,8 @@ func skillsViewFromApplication(snapshot coreapplication.SkillsSnapshot) SkillsVi
 			FilePath:               skill.FilePath,
 			BaseDir:                skill.BaseDir,
 			DisableModelInvocation: skill.DisableModelInvocation,
+			Editable:               skill.Editable,
+			Removable:              skill.Removable,
 			SourceInfo: SkillSourceView{
 				Source: skill.SourceInfo.Source,
 				Scope:  skill.SourceInfo.Scope,

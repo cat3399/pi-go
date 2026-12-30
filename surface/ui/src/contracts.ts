@@ -116,6 +116,8 @@ export interface SkillInfo {
   filePath: string;
   baseDir: string;
   disableModelInvocation: boolean;
+  editable?: boolean;
+  removable?: boolean;
   sourceInfo: SkillSourceInfo;
   install?: SkillInstallInfo;
 }
@@ -140,6 +142,146 @@ export interface SkillsView {
   skills: SkillInfo[];
   diagnostics: ResourceDiagnostic[];
   projectResourcesLoaded: boolean;
+}
+
+export interface SkillSearchResult {
+  package: string;
+  installs: string;
+  url?: string;
+}
+
+export type SkillUpdateState = "up-to-date" | "update-available" | "unsupported" | "error";
+
+export interface SkillUpdateResult {
+  package: string;
+  scope: "global" | "project";
+  state: SkillUpdateState;
+  currentVersion?: string;
+  latestVersion?: string;
+  message?: string;
+}
+
+export interface CustomSkillSaveRequest {
+  scope: "global" | "project";
+  environmentId?: string;
+  cwd?: string;
+  name: string;
+  description: string;
+  disableModelInvocation?: boolean;
+  body: string;
+}
+
+export interface InstructionResourceInfo {
+  filePath: string;
+  scope: string;
+  source: string;
+  bytes: number;
+}
+
+export interface PromptTemplateInfo {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+  filePath: string;
+  scope: string;
+  source: string;
+  editable: boolean;
+}
+
+export interface SystemPromptFileInfo {
+  kind: "system" | "append";
+  scope: string;
+  filePath: string;
+  exists: boolean;
+  active: boolean;
+  bytes: number;
+}
+
+export interface PromptResourcesView {
+  projectResourcesLoaded: boolean;
+  systemReplaced: boolean;
+  appendCount: number;
+  systemFiles: SystemPromptFileInfo[];
+  instructions: InstructionResourceInfo[];
+  templates: PromptTemplateInfo[];
+  diagnostics: ResourceDiagnostic[];
+}
+
+export interface PromptTemplateSaveRequest {
+  scope: "global" | "project";
+  environmentId?: string;
+  cwd?: string;
+  name: string;
+  description?: string;
+  argumentHint?: string;
+  content: string;
+}
+
+export type RuntimeSettingsScope = "global" | "project";
+
+export interface RuntimeSettingsView {
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultThinkingLevel?: string;
+  theme?: string;
+  transport?: "auto" | "sse" | "websocket" | "websocket-cached" | "";
+  steeringMode?: "all" | "one-at-a-time" | "";
+  followUpMode?: "all" | "one-at-a-time" | "";
+  shellPath?: string;
+  shellCommandPrefix?: string;
+  enabledModels?: string[];
+  skills?: string[];
+  prompts?: string[];
+  images?: {
+    autoResize?: boolean;
+    blockImages?: boolean;
+  };
+  thinkingBudgets?: {
+    minimal?: number;
+    low?: number;
+    medium?: number;
+    high?: number;
+  };
+  compaction?: {
+    enabled?: boolean;
+    reminderAtTokens?: number;
+    handoffAtTokens?: number;
+    reserveTokens?: number;
+    keepRecentTokens?: number;
+  };
+  branchSummary?: {
+    reserveTokens?: number;
+    skipPrompt?: boolean;
+  };
+  retry?: {
+    enabled?: boolean;
+    maxRetries?: number;
+    baseDelayMs?: number;
+    provider?: {
+      timeoutMs?: number;
+      maxRetries?: number;
+      maxRetryDelayMs?: number;
+    };
+  };
+  httpIdleTimeoutMs?: number;
+  websocketConnectTimeoutMs?: number;
+}
+
+export interface RuntimeSettingsSnapshot {
+  global: RuntimeSettingsView;
+  project: RuntimeSettingsView;
+  effective: RuntimeSettingsView;
+  projectTrusted: boolean;
+  requiresTrust: boolean;
+  globalError?: string;
+  projectError?: string;
+  modelSourceError?: string;
+}
+
+export interface ToolInfoView {
+  name: string;
+  description: string;
+  active: boolean;
 }
 
 export interface TerminalInfo {
@@ -375,6 +517,10 @@ export interface ModelListItem {
   name: string;
   provider: string;
   providerName?: string;
+  contextWindow?: number;
+  maxTokens?: number;
+  reasoning?: boolean;
+  imageInput?: boolean;
   defaultThinkingLevel?: string;
 }
 
@@ -865,16 +1011,29 @@ export interface ApplicationClient {
   translateThinking?(request: TranslationTranslateRequest, signal?: AbortSignal): Promise<TranslationTranslateResult>;
   testTranslation?(settings: TranslationSettingsUpdate, sample?: string): Promise<TranslationTestResult>;
   models(cwd: string, environmentId?: string): Promise<ModelsView>;
+  runtimeSettings?(cwd: string, environmentId?: string): Promise<RuntimeSettingsSnapshot>;
+  saveRuntimeSettings?(scope: RuntimeSettingsScope, settings: RuntimeSettingsView, cwd?: string, environmentId?: string): Promise<RuntimeSettingsSnapshot>;
   syncBuiltinModels(): Promise<ModelSyncResult>;
   modelProviders(cwd: string): Promise<ModelProviderInfo[]>;
   providerModels(cwd: string, providerId: string): Promise<ProviderModelInfo[]>;
   setBuiltinProviderEnabled(providerId: string, enabled: boolean, only?: boolean): Promise<void>;
+  setProviderEnabled?(providerId: string, enabled: boolean, only?: boolean): Promise<void>;
+  setProviderModelEnabled?(providerId: string, modelId: string, enabled: boolean): Promise<void>;
+  setProviderEnabledModels?(providerId: string, modelIds: string[]): Promise<void>;
+  patchBuiltinProvider?(providerId: string, update: BuiltinProviderConfigUpdate): Promise<void>;
+  writeModelOverride?(providerId: string, modelId: string, override: ModelDefinition | null): Promise<void>;
   readModelsConfig(): Promise<ModelsConfig>;
   writeModelProvider(providerId: string, definition: ModelProviderConfig | null): Promise<void>;
   setProviderAPIKey(providerId: string, key: string): Promise<void>;
   deleteProviderCredential(providerId: string, credentialType: string): Promise<void>;
+  beginProviderOAuth?(providerId: string): Promise<OAuthLoginBegin>;
+  waitProviderOAuth?(providerId: string, token: string): Promise<OAuthLoginWaitResult>;
+  submitProviderOAuth?(providerId: string, token: string, code: string): Promise<void>;
+  cancelProviderOAuth?(providerId: string, token: string): Promise<void>;
   lookupModelPresets(request: ModelPresetRequest): Promise<DiscoveredModel[]>;
   discoverModels(providerId: string, definition: ModelProviderConfig): Promise<ModelDiscovery>;
+  queryModelCatalog?(query: string, providerHint?: string, baseUrl?: string, limit?: number): Promise<ModelCatalogResult>;
+  testModel?(providerId: string, provider: Record<string, unknown>, model: Record<string, unknown>): Promise<ModelProbeResult>;
   readDraftText(key: string): Promise<DraftText>;
   writeDraftText(key: string, update: DraftTextUpdate): Promise<DraftTextWriteResult>;
   environments?(): Promise<EnvironmentInfo[]>;
@@ -887,8 +1046,19 @@ export interface ApplicationClient {
   forkSessionTo?(sessionId: string, request: ForkSessionToRequest): Promise<CreateSessionResult>;
   projectTrust?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
   trustProject?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
+  untrustProject?(cwd: string, environmentId?: string): Promise<ProjectTrustStatus>;
   skills?(cwd: string, environmentId?: string): Promise<SkillsView>;
   setSkillModelInvocation?(cwd: string, filePath: string, disabled: boolean, environmentId?: string): Promise<void>;
+  searchSkills?(query: string, limit?: number): Promise<SkillSearchResult[]>;
+  installSkill?(pkg: string, scope: "global" | "project", cwd?: string): Promise<SkillInfo>;
+  checkSkillUpdates?(cwd: string, pkg?: string, scope?: "global" | "project"): Promise<SkillUpdateResult[]>;
+  updateSkill?(cwd: string, pkg: string, scope: "global" | "project"): Promise<SkillInfo>;
+  saveCustomSkill?(request: CustomSkillSaveRequest): Promise<SkillInfo>;
+  uninstallSkill?(cwd: string, filePath: string, environmentId?: string): Promise<void>;
+  promptResources?(cwd: string, environmentId?: string): Promise<PromptResourcesView>;
+  readPromptResource?(cwd: string, filePath: string, environmentId?: string): Promise<string>;
+  savePromptTemplate?(request: PromptTemplateSaveRequest): Promise<PromptTemplateInfo>;
+  deletePromptTemplate?(cwd: string, filePath: string, environmentId?: string): Promise<void>;
   listWorktrees?(cwd: string, environmentId?: string): Promise<WorktreeList>;
   addWorktree?(cwd: string, branch: string, environmentId?: string): Promise<WorktreeCreated>;
   removeWorktree?(cwd: string, path: string, force?: boolean, environmentId?: string): Promise<void>;
@@ -917,6 +1087,81 @@ export interface ModelSyncResult {
   fullOutputPath?: string;
 }
 
+export interface ModelCostRates {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+export interface BuiltinProviderConfigUpdate {
+  baseUrl?: string;
+  headers?: Record<string, string>;
+  headersSet?: boolean;
+  supportsWebsockets?: boolean;
+  clearWebsockets?: boolean;
+}
+
+export interface OAuthLoginBegin {
+  token: string;
+  url: string;
+  instructions: string;
+}
+
+export interface OAuthLoginWaitResult {
+  status: "pending" | "success" | "error";
+  error?: string;
+}
+
+export interface ModelProbeResult {
+  ok: boolean;
+  latencyMs?: number;
+  status?: number;
+  responseText?: string;
+  error?: string;
+}
+
+export interface ModelCatalogEntry {
+  key: string;
+  providerId: string;
+  providerName: string;
+  providerBaseUrl?: string;
+  id: string;
+  name: string;
+  reasoning?: boolean;
+  input?: string[];
+  contextWindow?: number;
+  maxTokens?: number;
+  cost: ModelCostRates;
+}
+
+export interface ModelCatalogPreset {
+  name?: string;
+  reasoning?: boolean;
+  input?: string[];
+  contextWindow?: number;
+  maxTokens?: number;
+  cost?: ModelCostRates;
+}
+
+export interface ModelCatalogResult {
+  models: ModelCatalogEntry[];
+  recommendation: {
+    exactMatches: number;
+    metadataMethod: string;
+    matchedProviderId?: string;
+    matchedProviderName?: string;
+    preset: ModelCatalogPreset;
+    price: {
+      status: string;
+      method?: string;
+      reason?: string;
+      cost?: ModelCostRates;
+    };
+  };
+  source: string;
+}
+
 export interface ModelProviderInfo {
   id: string;
   name: string;
@@ -924,11 +1169,16 @@ export interface ModelProviderInfo {
   source?: string;
   credentialType?: string;
   modelCount: number;
+  enabledModelCount?: number;
   supportsApiKey: boolean;
   supportsOAuth: boolean;
   oauthName?: string;
   builtin: boolean;
   enabled: boolean;
+  baseUrl?: string;
+  defaultBaseUrl?: string;
+  headers?: Record<string, string>;
+  supportsWebsockets?: boolean;
 }
 
 export interface ProviderModelInfo {
@@ -939,10 +1189,17 @@ export interface ProviderModelInfo {
   maxTokens: number;
   reasoning: boolean;
   imageInput: boolean;
+  enabled?: boolean;
+  custom?: boolean;
+  overridden?: boolean;
+  defaultThinkingLevel?: string;
+  thinkingLevelMap?: Record<string, string | null>;
+  cost?: ModelCostRates;
 }
 
 export interface ModelDefinition {
   id: string;
+  enabled?: boolean;
   name?: string;
   api?: string;
   baseUrl?: string;
@@ -952,6 +1209,9 @@ export interface ModelDefinition {
   thinkingLevelMap?: Record<string, string | null>;
   defaultThinkingLevel?: string;
   input?: string[];
+  cost?: ModelCostRates;
+  headers?: Record<string, string>;
+  compat?: Record<string, unknown>;
   [key: string]: unknown;
 }
 
@@ -961,7 +1221,12 @@ export interface ModelProviderConfig {
   baseUrl?: string;
   apiKey?: string;
   enabled?: boolean;
+  enabledModels?: string[];
+  headers?: Record<string, string>;
+  authHeader?: boolean;
+  compat?: Record<string, unknown>;
   models?: ModelDefinition[];
+  modelOverrides?: Record<string, ModelDefinition>;
   [key: string]: unknown;
 }
 

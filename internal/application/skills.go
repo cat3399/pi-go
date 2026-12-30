@@ -49,6 +49,8 @@ type SkillInfo struct {
 	FilePath               string
 	BaseDir                string
 	DisableModelInvocation bool
+	Editable               bool
+	Removable              bool
 	SourceInfo             SkillSourceInfo
 	Install                *SkillInstallInfo
 }
@@ -113,6 +115,11 @@ func (s *Service) ListSkills(ctx context.Context, envID, cwd string) (SkillsSnap
 		Diagnostics:            make([]ResourceDiagnostic, 0, len(snapshot.Diagnostics)),
 		ProjectResourcesLoaded: snapshot.Trusted,
 	}
+	agentSkillsRoot := canonicalDirOrClean(filepath.Join(s.paths.AgentDir, "skills"))
+	localProjectSkillsRoot := ""
+	if normID == env.LocalID && resolved != "" {
+		localProjectSkillsRoot = canonicalDirOrClean(filepath.Join(resolved, product.DirectoryName, "skills"))
+	}
 	for _, value := range snapshot.Skills {
 		info := SkillInfo{
 			Name: value.Name, Description: value.Description, FilePath: value.Path, BaseDir: value.BaseDir,
@@ -120,6 +127,25 @@ func (s *Service) ListSkills(ctx context.Context, envID, cwd string) (SkillsSnap
 			SourceInfo:             SkillSourceInfo{Source: value.Source.Source, Scope: string(value.Source.Scope)},
 		}
 		info.Install = s.skillInstallInfoInEnv(normID, style, resolved, value, globalLock, projectLock)
+		managed := info.Install != nil
+		if !managed {
+			if isRemoteSkillRecord(normID, value) {
+				remoteProjRoot := env.JoinPath(style, env.JoinPath(style, resolved, product.DirectoryName), "skills")
+				managed = env.PathWithin(style, remoteProjRoot, value.Path)
+			} else {
+				candCanon, err := canonicalExistingPath(value.Path)
+				if err != nil {
+					candCanon = filepath.Clean(value.Path)
+				}
+				_, linkErr := os.Lstat(filepath.Join(s.paths.AgentDir, "skills", value.Name))
+				inSharedManaged := linkErr == nil && pathWithin(candCanon, canonicalDirOrClean(s.globalSkillsDirectory()))
+				managed = pathWithin(candCanon, agentSkillsRoot) ||
+					inSharedManaged ||
+					(localProjectSkillsRoot != "" && pathWithin(candCanon, localProjectSkillsRoot))
+			}
+		}
+		info.Removable = managed
+		info.Editable = managed && info.Install == nil
 		result.Skills = append(result.Skills, info)
 	}
 	for _, diagnostic := range snapshot.Diagnostics {

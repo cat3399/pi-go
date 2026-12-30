@@ -25,12 +25,15 @@ import type {
   GitFileDiff,
   GitStatus,
   ModelsView, ModelSyncResult,
-  ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
+  ModelProviderInfo, ProviderModelInfo, ModelsConfig, ModelProviderConfig, ModelDefinition, ModelDiscovery, DiscoveredModel, ModelPresetRequest,
+  BuiltinProviderConfigUpdate, OAuthLoginBegin, OAuthLoginWaitResult, ModelCatalogResult, ModelProbeResult,
+  RuntimeSettingsScope, RuntimeSettingsView, RuntimeSettingsSnapshot,
   ProjectInfo,
   ProjectTrustStatus,
   SessionView,
   SessionResources,
-  SkillsView,
+  SkillsView, SkillInfo, SkillSearchResult, SkillUpdateResult, CustomSkillSaveRequest,
+  PromptResourcesView, PromptTemplateInfo, PromptTemplateSaveRequest,
   ResourceResponse,
   ReadResourceRequest,
   SwitchEnvironmentCommand,
@@ -217,6 +220,10 @@ export class WailsApplicationClient implements ApplicationClient {
     return call("TrustProject", normalizeEnvironmentId(environmentId), cwd);
   }
 
+  untrustProject(cwd: string, environmentId?: string): Promise<ProjectTrustStatus> {
+    return call("UntrustProject", normalizeEnvironmentId(environmentId), cwd);
+  }
+
   skills(cwd: string, environmentId?: string): Promise<SkillsView> {
     return call("ListSkills", normalizeEnvironmentId(environmentId), cwd);
   }
@@ -228,6 +235,52 @@ export class WailsApplicationClient implements ApplicationClient {
     environmentId?: string,
   ): Promise<void> {
     return call("SetSkillModelInvocation", normalizeEnvironmentId(environmentId), cwd, filePath, disabled);
+  }
+
+  searchSkills(query: string, limit = 30): Promise<SkillSearchResult[]> {
+    return call("SearchSkills", query, limit);
+  }
+
+  installSkill(pkg: string, scope: "global" | "project", cwd = ""): Promise<SkillInfo> {
+    return call("InstallSkill", pkg, scope, cwd);
+  }
+
+  checkSkillUpdates(cwd: string, pkg = "", scope?: "global" | "project"): Promise<SkillUpdateResult[]> {
+    return call("CheckSkillUpdates", cwd, pkg, scope ?? "");
+  }
+
+  updateSkill(cwd: string, pkg: string, scope: "global" | "project"): Promise<SkillInfo> {
+    return call("UpdateSkill", cwd, pkg, scope);
+  }
+
+  saveCustomSkill(request: CustomSkillSaveRequest): Promise<SkillInfo> {
+    return call("SaveCustomSkill", JSON.stringify({
+      ...request,
+      environmentId: normalizeEnvironmentId(request.environmentId),
+    }));
+  }
+
+  uninstallSkill(cwd: string, filePath: string, environmentId?: string): Promise<void> {
+    return call("UninstallSkill", normalizeEnvironmentId(environmentId), cwd, filePath);
+  }
+
+  promptResources(cwd: string, environmentId?: string): Promise<PromptResourcesView> {
+    return call("ListPromptResources", normalizeEnvironmentId(environmentId), cwd);
+  }
+
+  readPromptResource(cwd: string, filePath: string, environmentId?: string): Promise<string> {
+    return call("ReadPromptResource", normalizeEnvironmentId(environmentId), cwd, filePath);
+  }
+
+  savePromptTemplate(request: PromptTemplateSaveRequest): Promise<PromptTemplateInfo> {
+    return call("SavePromptTemplate", JSON.stringify({
+      ...request,
+      environmentId: normalizeEnvironmentId(request.environmentId),
+    }));
+  }
+
+  deletePromptTemplate(cwd: string, filePath: string, environmentId?: string): Promise<void> {
+    return call("DeletePromptTemplate", normalizeEnvironmentId(environmentId), cwd, filePath);
   }
 
   listWorktrees(cwd: string, environmentId?: string): Promise<WorktreeList> {
@@ -301,16 +354,40 @@ export class WailsApplicationClient implements ApplicationClient {
     return call("WorkspaceModels", environmentId || "local", cwd);
   }
 
+  runtimeSettings(cwd: string, environmentId?: string): Promise<RuntimeSettingsSnapshot> {
+    return call("GetRuntimeSettings", normalizeEnvironmentId(environmentId), cwd);
+  }
+
+  saveRuntimeSettings(
+    scope: RuntimeSettingsScope,
+    settings: RuntimeSettingsView,
+    cwd = "",
+    environmentId?: string,
+  ): Promise<RuntimeSettingsSnapshot> {
+    return call("SaveRuntimeSettings", scope, normalizeEnvironmentId(environmentId), cwd, JSON.stringify(settings));
+  }
+
   syncBuiltinModels(): Promise<ModelSyncResult> { return call("SyncBuiltinModels"); }
   modelProviders(cwd: string): Promise<ModelProviderInfo[]> { return call("ModelProviders", cwd); }
   providerModels(cwd: string, providerId: string): Promise<ProviderModelInfo[]> { return call("ProviderModels", cwd, providerId); }
-  setBuiltinProviderEnabled(providerId: string, enabled: boolean, only = false): Promise<void> { return call("SetBuiltinProviderEnabled", providerId, enabled, only); }
+  setBuiltinProviderEnabled(providerId: string, enabled: boolean, only = false): Promise<void> { return call("SetProviderEnabled", providerId, enabled, only); }
+  setProviderEnabled(providerId: string, enabled: boolean, only = false): Promise<void> { return call("SetProviderEnabled", providerId, enabled, only); }
+  setProviderModelEnabled(providerId: string, modelId: string, enabled: boolean): Promise<void> { return call("SetProviderModelEnabled", providerId, modelId, enabled); }
+  setProviderEnabledModels(providerId: string, modelIds: string[]): Promise<void> { return call("SetProviderEnabledModels", providerId, modelIds); }
+  patchBuiltinProvider(providerId: string, update: BuiltinProviderConfigUpdate): Promise<void> { return call("PatchBuiltinProvider", providerId, JSON.stringify(update)); }
+  writeModelOverride(providerId: string, modelId: string, override: ModelDefinition | null): Promise<void> { return call("WriteModelOverride", providerId, modelId, override ? JSON.stringify(override) : ""); }
   readModelsConfig(): Promise<ModelsConfig> { return call("ReadModelsConfig"); }
   writeModelProvider(providerId: string, definition: ModelProviderConfig | null): Promise<void> { return call("WriteModelProvider", providerId, definition ? JSON.stringify(definition) : ""); }
   setProviderAPIKey(providerId: string, key: string): Promise<void> { return call("SetProviderAPIKey", providerId, key); }
   deleteProviderCredential(providerId: string, credentialType: string): Promise<void> { return call("DeleteProviderCredential", providerId, credentialType); }
+  beginProviderOAuth(providerId: string): Promise<OAuthLoginBegin> { return call("BeginProviderOAuth", providerId); }
+  waitProviderOAuth(_providerId: string, token: string): Promise<OAuthLoginWaitResult> { return call("WaitProviderOAuth", token); }
+  submitProviderOAuth(_providerId: string, token: string, code: string): Promise<void> { return call("SubmitProviderOAuth", token, code); }
+  cancelProviderOAuth(_providerId: string, token: string): Promise<void> { return call("CancelProviderOAuth", token); }
   lookupModelPresets(request: ModelPresetRequest): Promise<DiscoveredModel[]> { return call("LookupModelPresets", request); }
   discoverModels(providerId: string, definition: ModelProviderConfig): Promise<ModelDiscovery> { return call("DiscoverModels", providerId, JSON.stringify(definition)); }
+  queryModelCatalog(query: string, providerHint = "", baseUrl = "", limit = 40): Promise<ModelCatalogResult> { return call("QueryModelCatalog", query, providerHint, baseUrl, limit); }
+  testModel(providerId: string, provider: Record<string, unknown>, model: Record<string, unknown>): Promise<ModelProbeResult> { return call("TestModel", providerId, JSON.stringify(provider), JSON.stringify(model)); }
 
   readDraftText(key: string): Promise<DraftText> {
     return call("ReadDraftText", key);

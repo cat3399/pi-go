@@ -51,6 +51,12 @@ func ProbeProductionModel(
 	if resolved == nil {
 		return ProductionModelProbeResult{}, fmt.Errorf("no API key found for %q", configured.ID)
 	}
+	if resolved.BaseURL != "" {
+		selected, err = selected.WithBaseURL(resolved.BaseURL)
+		if err != nil {
+			return ProductionModelProbeResult{}, err
+		}
+	}
 	adapters, err := newProductionProviderAdapters(config)
 	if err != nil {
 		return ProductionModelProbeResult{}, err

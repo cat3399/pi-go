@@ -76,6 +76,14 @@ func (s *Service) ProjectTrust(ctx context.Context, envID, cwd string) (ProjectT
 }
 
 func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
+	return s.setProjectTrust(ctx, envID, cwd, true)
+}
+
+func (s *Service) UntrustProject(ctx context.Context, envID, cwd string) (ProjectTrustStatus, error) {
+	return s.setProjectTrust(ctx, envID, cwd, false)
+}
+
+func (s *Service) setProjectTrust(ctx context.Context, envID, cwd string, trusted bool) (ProjectTrustStatus, error) {
 	ctx = normalizeContext(ctx)
 	normID, err := validateOptionalEnvID(envID)
 	if err != nil {
@@ -94,7 +102,7 @@ func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectT
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	if !status.RequiresTrust {
+	if trusted && !status.RequiresTrust {
 		return ProjectTrustStatus{}, ErrProjectTrustNotRequired
 	}
 
@@ -112,7 +120,7 @@ func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectT
 	if err != nil {
 		return ProjectTrustStatus{}, err
 	}
-	if err := store.SetForEnv(ctx, normID, style, resolved, true); err != nil {
+	if err := store.SetForEnv(ctx, normID, style, resolved, trusted); err != nil {
 		return ProjectTrustStatus{}, err
 	}
 	defer s.publishConfiguration(resolved, true, true)
@@ -133,9 +141,12 @@ func (s *Service) TrustProject(ctx context.Context, envID, cwd string) (ProjectT
 		s.events.publish(Event{SessionID: id, Value: SessionCatalogEvent{Change: SessionUpdated}})
 	}
 	if disposeErr != nil {
-		return ProjectTrustStatus{}, fmt.Errorf("restart sessions after trusting project: %w", disposeErr)
+		return ProjectTrustStatus{}, fmt.Errorf("restart sessions after updating project trust: %w", disposeErr)
 	}
-	return ProjectTrustStatus{RequiresTrust: true, Trusted: true}, nil
+	if !status.RequiresTrust {
+		return ProjectTrustStatus{RequiresTrust: false, Trusted: true}, nil
+	}
+	return ProjectTrustStatus{RequiresTrust: true, Trusted: trusted}, nil
 }
 
 func (s *Service) loadResourceSnapshot(ctx context.Context, envID, cwd string) (resource.Snapshot, env.Driver, string, env.PathStyle, error) {

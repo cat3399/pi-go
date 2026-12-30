@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Bot, Box, Clock3, CornerDownRight, Info, Languages, MessageSquareText, Pencil, Radio, Server, Settings, Trash2 } from "lucide-react";
+import { ArrowLeft, Bot, Box, Info, Languages, Pencil, Radio, Server, Settings, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import type { ApplicationClient, ClientKind, EnvironmentInfo, TranslationSettingsView } from "../contracts";
 import { useDialogFocus } from "../primitives/useDialogFocus";
 import { InlineConfirmation } from "../primitives/InlineConfirmation";
@@ -13,12 +13,26 @@ import { useBackNavigation } from "../primitives/useBackNavigation";
 import { EnvironmentsSettings } from "./EnvironmentsSettings";
 import { ExternalAgents } from "./ExternalAgents";
 import { ModelManagement } from "./ModelManagement";
+import { RuntimeSettings } from "./RuntimeSettings";
+import { SkillsAndPromptsSettings } from "./SkillsAndPromptsSettings";
 import { TranslationSettings } from "./TranslationSettings";
+
+export type SettingsPage =
+  | "models"
+  | "runtime"
+  | "skills"
+  | "agents"
+  | "environments"
+  | "translation"
+  | "connection"
+  | "about";
 
 interface SettingsDrawerProps {
   open: boolean;
+  requestedPage?: { page: SettingsPage; nonce: number } | null;
   client: ApplicationClient;
   cwd: string;
+  environmentId?: string;
   kind: ClientKind;
   endpoint: string;
   hubEndpoint?: string;
@@ -39,6 +53,7 @@ interface SettingsDrawerProps {
   onStreamingInputBehaviorChange(value: StreamingInputBehavior): void;
   onTranslationSettingsChange?(value: TranslationSettingsView): void;
   onRefreshEnvironments?(): Promise<EnvironmentInfo[]>;
+  onSettingsChanged?(): void;
 }
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
@@ -47,7 +62,11 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [editingEndpoint, setEditingEndpoint] = useState<string | undefined>();
   const [removingEndpoint, setRemovingEndpoint] = useState("");
   const [error, setError] = useState("");
-  const [page, setPage] = useState<"connection" | "environments" | "agents" | "models" | "translation" | "input" | "about">("connection");
+  const defaultInitialPage: SettingsPage =
+    props.hostKind === "mobile" && !props.endpoint && props.kind === "remote"
+      ? "connection"
+      : "models";
+  const [page, setPage] = useState<SettingsPage>(props.requestedPage?.page ?? defaultInitialPage);
   const shares = useSharing(props.open && page === "connection" ? props.hostSharing : undefined);
   const [unpairOnRemove, setUnpairOnRemove] = useState(false);
   const removal = useShareAction();
@@ -67,6 +86,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       setRemovingEndpoint("");
     }
   }, [props.open]);
+
+  useEffect(() => {
+    if (props.requestedPage) {
+      setPage(props.requestedPage.page);
+    }
+  }, [props.requestedPage]);
 
   const cancelRemove = () => {
     setRemovingEndpoint("");
@@ -128,6 +153,26 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <Box size={17} />
             <span>模型</span>
           </button>
+          <button
+            type="button"
+            className={page === "runtime" ? "is-active" : ""}
+            aria-label="运行参数"
+            onClick={() => setPage("runtime")}
+          >
+            <SlidersHorizontal size={17} />
+            <span>运行参数</span>
+          </button>
+          {(props.client.skills || props.client.promptResources) && (
+            <button
+              type="button"
+              className={page === "skills" ? "is-active" : ""}
+              aria-label="技能与指令"
+              onClick={() => setPage("skills")}
+            >
+              <Sparkles size={17} />
+              <span>技能与指令</span>
+            </button>
+          )}
           {props.client.backends && <button
             type="button"
             className={page === "agents" ? "is-active" : ""}
@@ -146,15 +191,6 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <Server size={17} />
             <span>执行环境</span>
           </button>}
-          <button
-            type="button"
-            className={page === "connection" ? "is-active" : ""}
-            aria-label="连接"
-            onClick={() => setPage("connection")}
-          >
-            <Radio size={17} />
-            <span>连接</span>
-          </button>
           {props.client.translationSettings && <button
             type="button"
             className={page === "translation" ? "is-active" : ""}
@@ -166,12 +202,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           </button>}
           <button
             type="button"
-            className={page === "input" ? "is-active" : ""}
-            aria-label="输入"
-            onClick={() => setPage("input")}
+            className={page === "connection" ? "is-active" : ""}
+            aria-label="连接"
+            onClick={() => setPage("connection")}
           >
-            <MessageSquareText size={17} />
-            <span>输入</span>
+            <Radio size={17} />
+            <span>连接</span>
           </button>
           <button
             type="button"
@@ -327,44 +363,41 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             hubEndpoint={props.hubEndpoint}
             onRefresh={props.onRefreshEnvironments}
           />
-        ) : page === "agents" ? <ExternalAgents key={props.client.endpoint} client={props.client} /> : page === "models" ? <ModelManagement key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} /> : page === "translation" ? <TranslationSettings key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`} client={props.client} cwd={props.cwd} onChange={props.onTranslationSettingsChange} /> : page === "input" ? (
-          <>
-            <h1>输入</h1>
-            <section className="pi-settings-content-section">
-              <h2>任务运行时发送</h2>
-              <div className="pi-settings-card" role="radiogroup" aria-label="任务运行时的消息处理方式">
-                <button
-                  className={`pi-settings-choice-row ${props.streamingInputBehavior === "steer" ? "is-selected" : ""}`}
-                  type="button"
-                  role="radio"
-                  aria-checked={props.streamingInputBehavior === "steer"}
-                  onClick={() => props.onStreamingInputBehaviorChange("steer")}
-                >
-                  <span className="pi-settings-item-icon"><CornerDownRight size={17} /></span>
-                  <span>
-                    <strong>插入当前运行</strong>
-                    <small>在当前任务下一次模型调用前送入这条消息。</small>
-                  </span>
-                  <span className="pi-selection-dot" aria-hidden="true" />
-                </button>
-                <button
-                  className={`pi-settings-choice-row ${props.streamingInputBehavior === "follow_up" ? "is-selected" : ""}`}
-                  type="button"
-                  role="radio"
-                  aria-checked={props.streamingInputBehavior === "follow_up"}
-                  onClick={() => props.onStreamingInputBehaviorChange("follow_up")}
-                >
-                  <span className="pi-settings-item-icon"><Clock3 size={17} /></span>
-                  <span>
-                    <strong>排到下一轮</strong>
-                    <small>当前任务结束后，自动把这条消息作为下一轮输入。</small>
-                  </span>
-                  <span className="pi-selection-dot" aria-hidden="true" />
-                </button>
-              </div>
-              <p className="pi-settings-footnote">任务运行时，输入框为空显示停止按钮；有文字时，同一位置切换为发送按钮。</p>
-            </section>
-          </>
+        ) : page === "agents" ? (
+          <ExternalAgents key={props.client.endpoint} client={props.client} />
+        ) : page === "models" ? (
+          <ModelManagement
+            key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`}
+            client={props.client}
+            cwd={props.cwd}
+            environmentId={props.environmentId}
+            onChanged={props.onSettingsChanged}
+          />
+        ) : page === "runtime" ? (
+          <RuntimeSettings
+            key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}:${props.environmentId ?? ""}`}
+            client={props.client}
+            cwd={props.cwd}
+            environmentId={props.environmentId}
+            streamingInputBehavior={props.streamingInputBehavior}
+            onStreamingInputBehaviorChange={props.onStreamingInputBehaviorChange}
+            onSettingsSaved={props.onSettingsChanged}
+          />
+        ) : page === "skills" ? (
+          <SkillsAndPromptsSettings
+            key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}:${props.environmentId ?? ""}`}
+            client={props.client}
+            cwd={props.cwd}
+            environmentId={props.environmentId}
+            onChanged={props.onSettingsChanged}
+          />
+        ) : page === "translation" ? (
+          <TranslationSettings
+            key={`${props.client.kind}:${props.client.endpoint}:${props.cwd}`}
+            client={props.client}
+            cwd={props.cwd}
+            onChange={props.onTranslationSettingsChange}
+          />
         ) : (
           <>
             <h1>关于</h1>
