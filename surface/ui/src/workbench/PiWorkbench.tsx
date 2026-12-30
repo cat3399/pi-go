@@ -357,8 +357,6 @@ export function PiWorkbench(props: PiWorkbenchProps) {
     setSettingsOpen(true);
   }, []);
   const openSettings = useCallback(() => openSettingsPage(), [openSettingsPage]);
-  const openModelSettings = useCallback(() => openSettingsPage("models"), [openSettingsPage]);
-  const openSkillsSettings = useCallback(() => openSettingsPage("skills"), [openSettingsPage]);
   const onSettingsChanged = useCallback(() => {
     void navigationActions.current.reloadConfiguration();
   }, []);
@@ -505,7 +503,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
         await controller.setThinkingLevel(argument);
         return;
       case "tools":
-        if (argument !== "none" && argument !== "readonly" && argument !== "default" && argument !== "full") {
+        if (argument !== "none" && argument !== "default" && argument !== "full") {
           composerRef.current?.setDraft("/tools ");
           return;
         }
@@ -815,18 +813,11 @@ export function PiWorkbench(props: PiWorkbenchProps) {
               environmentId={activeEnvId}
               workingDirectory={controller.workingDirectory}
               toolPreset={controller.toolPreset}
-              availableTools={controller.availableTools}
-              activeToolNames={controller.activeToolNames}
-              projectTrust={controller.projectTrust}
               slashCommands={controller.slashCommands}
               onSend={onComposerSend}
               onAbort={controller.abort}
               onModelChange={controller.setModel}
               onThinkingLevelChange={controller.setThinkingLevel}
-              onChangeTools={controller.setActiveTools}
-              onTrustProject={controller.trustActiveProject}
-              onOpenModelSettings={openModelSettings}
-              onOpenSkillsSettings={openSkillsSettings}
               onProjectChange={controller.setWorkingDirectory}
               onInspectUploadTargets={inspectUploadTargets}
               onUploadFiles={uploadFiles}

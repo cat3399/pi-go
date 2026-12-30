@@ -10,7 +10,6 @@ import type {
   ImageAttachment,
   ModelsView,
   ProjectInfo,
-  ProjectTrustStatus,
   QueuedMessages,
   SelectedModel,
   SessionStatsInfo,
@@ -34,11 +33,8 @@ import {
   sortEnvironments,
 } from "../environments";
 import {
-  DEFAULT_TOOL_CATALOG,
-  PRESET_DEFAULT,
   getPresetFromTools,
   getToolNamesForPreset,
-  type ToolEntry,
   type ToolPreset,
 } from "../tool-presets";
 import { backendModels, externalCommand } from "./backend-models";
@@ -97,9 +93,6 @@ export interface ApplicationController {
   selectedModel: SelectedModel | null;
   thinkingLevel: string;
   toolPreset: ToolPreset;
-  availableTools: ToolEntry[];
-  activeToolNames: string[];
-  projectTrust: ProjectTrustStatus | null;
   queuedMessages: QueuedMessages;
   slashCommands: SlashCommandInfo[];
   slashCommandsLoading: boolean;
@@ -121,8 +114,6 @@ export interface ApplicationController {
   setModel(model: SelectedModel): Promise<void>;
   setThinkingLevel(level: string): Promise<void>;
   setToolPreset(preset: ToolPreset): Promise<void>;
-  setActiveTools(toolNames: string[]): Promise<void>;
-  trustActiveProject(): Promise<void>;
   reloadConfiguration(): Promise<void>;
   browseDirectories(path?: string, environmentId?: string): Promise<DirectoryView>;
   setWorkingDirectory(path: string, environmentId?: string): Promise<void>;
@@ -205,18 +196,6 @@ export function useApplicationController(client: ApplicationClient): Application
     ? { level: thinkingOverride, requested: thinkingOverride || undefined }
     : sessionDraftThinking(models, newSessionModel, thinkingOverride);
   const [toolPreset, setToolPresetState] = useState<ToolPreset>("default");
-  const [availableTools, setAvailableTools] = useState<ToolEntry[]>(() =>
-    DEFAULT_TOOL_CATALOG.map((item) => ({ ...item, active: PRESET_DEFAULT.includes(item.name) })),
-  );
-  const availableToolsRef = useRef<ToolEntry[]>(availableTools);
-  availableToolsRef.current = availableTools;
-  const toolsMutationRef = useRef<{ seq: number; pending: number; tail: Promise<void> }>({
-    seq: 0,
-    pending: 0,
-    tail: Promise.resolve(),
-  });
-  const [activeToolNames, setActiveToolNamesState] = useState<string[]>(() => [...PRESET_DEFAULT]);
-  const [projectTrust, setProjectTrust] = useState<ProjectTrustStatus | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [sessionStats, setSessionStats] = useState<SessionStatsInfo | null>(null);
@@ -355,14 +334,9 @@ export function useApplicationController(client: ApplicationClient): Application
   const loadSessionCapabilities = useCallback(async (id: string, retryReadOnly = false) => {
     const generation = generationRef.current;
     if (data.session(id)?.metadata.info.backend) return loadSlashCommands(id, generation);
-    const readToolSeq = toolsMutationRef.current.seq;
     const tools = await data.sessionTools(id, retryReadOnly);
     if (generation !== generationRef.current || activeSessionRef.current !== id || tools === null) return;
-    if (toolsMutationRef.current.pending === 0 && toolsMutationRef.current.seq === readToolSeq) {
-      setAvailableTools(tools);
-      setActiveToolNamesState(tools.filter((tool) => tool.active).map((tool) => tool.name));
-      setToolPresetState(getPresetFromTools(tools));
-    }
+    setToolPresetState(getPresetFromTools(tools));
     try { await Promise.all([loadSlashCommands(id, generation), loadSessionStats(id, generation)]); }
     catch (error) { if (!data.noteWriterConflict(id, error)) throw error; }
   }, [data, loadSlashCommands, loadSessionStats]);
@@ -580,9 +554,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setModelOverride(null);
     setThinkingOverride("");
     setToolPresetState("default");
-    setAvailableTools(DEFAULT_TOOL_CATALOG.map((item) => ({ ...item, active: PRESET_DEFAULT.includes(item.name) })));
-    setActiveToolNamesState([...PRESET_DEFAULT]);
-    setProjectTrust(null);
     setSlashCommands([]);
     setSlashCommandsLoading(false);
     setSessionStats(null);
@@ -732,8 +703,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setModelOverride(null);
     setThinkingOverride("");
     setToolPresetState("default");
-    setAvailableTools(DEFAULT_TOOL_CATALOG.map((item) => ({ ...item, active: PRESET_DEFAULT.includes(item.name) })));
-    setActiveToolNamesState([...PRESET_DEFAULT]);
     setMessages([]);
     appliedSessionRef.current = null; setHasStreaming(false);
     setBusy(false);
@@ -858,13 +827,10 @@ export function useApplicationController(client: ApplicationClient): Application
         setRuntimeState((current) => ({ ...current, thinkingLevel: argument }));
         return true;
       case "tools": {
-        if (argument !== "none" && argument !== "readonly" && argument !== "default" && argument !== "full") {
-          throw new Error("用法：/tools <none|readonly|default|full>");
+        if (argument !== "none" && argument !== "default" && argument !== "full") {
+          throw new Error("用法：/tools <none|default|full>");
         }
-        const nextNames = getToolNamesForPreset(argument);
-        await client.dispatch(sessionId, { type: "set_tools", toolNames: nextNames });
-        setActiveToolNamesState(nextNames);
-        setAvailableTools((current) => current.map((item) => ({ ...item, active: nextNames.includes(item.name) })));
+        await client.dispatch(sessionId, { type: "set_tools", toolNames: getToolNamesForPreset(argument) });
         setToolPresetState(argument);
         return true;
       }
@@ -916,7 +882,7 @@ export function useApplicationController(client: ApplicationClient): Application
             modelId: newSessionModel.modelId,
           } : {}),
           thinkingLevel: backend || thinkingOverride ? draftThinking.requested : undefined,
-          ...(backend ? { backend } : { toolNames: activeToolNames }),
+          ...(backend ? { backend } : { toolNames: getToolNamesForPreset(toolPreset) }),
         });
         sessionID = created.sessionId;
         onSessionCreated?.(sessionID);
@@ -1030,7 +996,7 @@ export function useApplicationController(client: ApplicationClient): Application
     loadSlashCommands,
     refreshSnapshot,
     snapshot,
-    activeToolNames,
+    toolPreset,
     data,
     scopeOwner,
   ]);
@@ -1126,51 +1092,21 @@ export function useApplicationController(client: ApplicationClient): Application
     }
   }, [backend, client, data, models, newSessionModel]);
 
-  const setActiveTools = useCallback((toolNames: string[]) => {
-    setError("");
-    const unique = [...new Set(toolNames)];
-    const sessionID = activeSessionRef.current;
-    const baseCatalog = availableToolsRef.current.length > 0 ? availableToolsRef.current : DEFAULT_TOOL_CATALOG;
-    const nextCatalog = baseCatalog.map((item) => ({
-      ...item,
-      active: unique.includes(item.name),
-    }));
-    availableToolsRef.current = nextCatalog;
-    setActiveToolNamesState(unique);
-    setAvailableTools(nextCatalog);
-    setToolPresetState(getPresetFromTools(nextCatalog));
-    if (!sessionID) return Promise.resolve();
-
-    const seq = ++toolsMutationRef.current.seq;
-    toolsMutationRef.current.pending += 1;
-    const step = async () => {
-      try {
-        await client.dispatch(sessionID, {
-          type: "set_tools",
-          toolNames: unique,
-        });
-        if (toolsMutationRef.current.seq === seq) {
-          data.cache.put(JSON.stringify(["configuration", "tools", sessionID]), nextCatalog);
-        }
-      } catch (toolsError) {
-        data.cache.invalidate(JSON.stringify(["configuration", "tools", sessionID]));
-        if (activeSessionRef.current === sessionID) {
-          setError(errorMessage(toolsError));
-          void loadSessionCapabilities(sessionID).catch(() => undefined);
-        }
-        throw toolsError;
-      } finally {
-        toolsMutationRef.current.pending -= 1;
-      }
-    };
-    const nextPromise = toolsMutationRef.current.tail.then(step, step);
-    toolsMutationRef.current.tail = nextPromise.catch(() => undefined);
-    return nextPromise;
-  }, [client, data, loadSessionCapabilities]);
-
   const changeToolPreset = useCallback(async (preset: ToolPreset) => {
-    await setActiveTools(getToolNamesForPreset(preset));
-  }, [setActiveTools]);
+    setError("");
+    const sessionID = activeSessionRef.current;
+    setToolPresetState(preset);
+    if (!sessionID) return;
+    try {
+      await client.dispatch(sessionID, {
+        type: "set_tools",
+        toolNames: getToolNamesForPreset(preset),
+      });
+    } catch (toolsError) {
+      setError(errorMessage(toolsError));
+      throw toolsError;
+    }
+  }, [client, data]);
 
   const browseDirectories = useCallback((path = "", environmentId?: string) => {
     return client.browseDirectories(path, environmentId);
@@ -1525,43 +1461,6 @@ export function useApplicationController(client: ApplicationClient): Application
     ? runtimeState?.activeCwd || sessionView?.activeCwd || sessionView?.info.cwd || runtimeState?.cwd || ""
     : newSessionCwd;
 
-  useEffect(() => {
-    if (status !== "ready" || !client.projectTrust || !workingDirectory.trim() || isRemoteEnvironment(activeEnvironmentId)) {
-      setProjectTrust(null);
-      return;
-    }
-    let current = true;
-    void client.projectTrust(workingDirectory, activeEnvironmentId)
-      .then((res) => {
-        if (current) setProjectTrust(res);
-      })
-      .catch(() => {
-        if (current) setProjectTrust(null);
-      });
-    return () => {
-      current = false;
-    };
-  }, [activeEnvironmentId, client, configRevision, status, workingDirectory]);
-
-  const trustActiveProject = useCallback(async () => {
-    if (!client.trustProject || !workingDirectory.trim()) return;
-    setError("");
-    try {
-      const next = await client.trustProject(workingDirectory, activeEnvironmentId);
-      setProjectTrust(next);
-      data.invalidateConfiguration();
-      const id = activeSessionRef.current;
-      if (id && !backend) {
-        await reloadSessionResources(id);
-      } else {
-        await loadModels(workingDirectory, generationRef.current, activeEnvironmentId);
-      }
-    } catch (trustError) {
-      setError(errorMessage(trustError));
-      throw trustError;
-    }
-  }, [activeEnvironmentId, backend, client, data, loadModels, reloadSessionResources, workingDirectory]);
-
   const reloadConfiguration = useCallback(async () => {
     data.cache.invalidate(
       (key) =>
@@ -1572,13 +1471,6 @@ export function useApplicationController(client: ApplicationClient): Application
     const work: Promise<unknown>[] = [];
     if (cwd && !backend) {
       work.push(loadModels(cwd, generationRef.current, activeEnvironmentId));
-    }
-    if (cwd && client.projectTrust && !isRemoteEnvironment(activeEnvironmentId)) {
-      work.push(
-        client.projectTrust(cwd, activeEnvironmentId)
-          .then((res) => setProjectTrust(res))
-          .catch(() => setProjectTrust(null)),
-      );
     }
     if (id) {
       work.push(loadSlashCommands(id, generationRef.current));
@@ -1615,9 +1507,6 @@ export function useApplicationController(client: ApplicationClient): Application
     selectedModel,
     thinkingLevel,
     toolPreset,
-    availableTools,
-    activeToolNames,
-    projectTrust,
     queuedMessages,
     slashCommands,
     slashCommandsLoading,
@@ -1639,8 +1528,6 @@ export function useApplicationController(client: ApplicationClient): Application
     setModel: changeModel,
     setThinkingLevel: changeThinkingLevel,
     setToolPreset: changeToolPreset,
-    setActiveTools,
-    trustActiveProject,
     reloadConfiguration,
     browseDirectories,
     setWorkingDirectory: changeWorkingDirectory,

@@ -1,12 +1,11 @@
 import { forwardRef, KeyboardEvent, memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, ShieldAlert, Square, X } from "lucide-react";
+import { FileText, FileUp, Folder, ImagePlus, LoaderCircle, Plus, Square, X } from "lucide-react";
 import type {
   ContextUsage,
   EnvironmentInfo,
   ImageAttachment,
   ModelsView,
   ProjectInfo,
-  ProjectTrustStatus,
   SelectedModel,
   SessionInfo,
   SessionStatsInfo,
@@ -38,12 +37,11 @@ import {
   type SlashCommandArgumentItem,
   type SlashCommandPaletteSource,
 } from "./slash-commands";
-import type { ToolEntry, ToolPreset } from "../tool-presets";
+import type { ToolPreset } from "../tool-presets";
 import type { StreamingInputBehavior } from "../streaming-input-behavior";
 import { ComposerInput, ComposerSendButton } from "./ComposerInput";
 import { modelThinkingChoices } from "./model-thinking";
 import { type AgentSelection, ModelConfigControl, thinkingLevelLabel } from "./ModelConfigControl";
-import { ToolConfigControl } from "./ToolConfigControl";
 import type { SendBehavior } from "./useApplicationController";
 import { draftRevision, type ComposerDraft, type DraftFile } from "./composer-drafts";
 import { useBackNavigation } from "../primitives/useBackNavigation";
@@ -69,18 +67,11 @@ interface ComposerProps {
   environmentId?: string;
   workingDirectory: string;
   toolPreset: ToolPreset;
-  availableTools?: ToolEntry[];
-  activeToolNames?: string[];
-  projectTrust?: ProjectTrustStatus | null;
   slashCommands: SlashCommandInfo[];
   onSend(text: string, behavior?: SendBehavior, images?: ImageAttachment[]): Promise<void>;
   onAbort(): Promise<void>;
   onModelChange(model: SelectedModel): Promise<void>;
   onThinkingLevelChange(level: string): Promise<void>;
-  onChangeTools?(toolNames: string[]): Promise<void>;
-  onTrustProject?(): Promise<void>;
-  onOpenModelSettings?(): void;
-  onOpenSkillsSettings?(): void;
   onProjectChange(path: string, environmentId?: string): Promise<void>;
   onInspectUploadTargets(directory: string, fileNames: string[]): Promise<UploadTargetInspection>;
   onUploadFiles(directory: string, files: File[], strategy: UploadConflictStrategy): Promise<UploadResult>;
@@ -145,7 +136,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [pendingUploadConflict, setPendingUploadConflict] = useState<PendingUploadConflict | null>(null);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
-  const [trustingProject, setTrustingProject] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
@@ -222,8 +212,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       case "tools":
         return [
           { name: "default", description: "读取、终端、编辑与写入", source: "argument" as const },
-          { name: "full", description: "启用全部内置工具", source: "argument" as const },
-          { name: "readonly", description: "仅读取、搜索与浏览目录", source: "argument" as const },
+          { name: "full", description: "启用全部内置文件工具", source: "argument" as const },
           { name: "none", description: "关闭内置工具", source: "argument" as const },
         ]
           .sort((left, right) => Number(right.name === props.toolPreset) - Number(left.name === props.toolPreset))
@@ -573,36 +562,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           {modelNotice}
         </div>
       )}
-      {!props.agents?.backend && props.projectTrust?.requiresTrust && !props.projectTrust.trusted && (
-        <div className="pi-composer-trust-banner" role="status">
-          <span className="pi-composer-trust-text">
-            <ShieldAlert size={14} />
-            <span>
-              当前工作区包含未加载的项目配置与技能 (<code>.pi-go</code>)
-            </span>
-          </span>
-          <span className="pi-composer-trust-actions">
-            {props.onOpenSkillsSettings && (
-              <button type="button" onClick={props.onOpenSkillsSettings}>
-                查看
-              </button>
-            )}
-            {props.onTrustProject && (
-              <button
-                type="button"
-                className="is-primary"
-                disabled={trustingProject}
-                onClick={() => {
-                  setTrustingProject(true);
-                  void props.onTrustProject?.().finally(() => setTrustingProject(false));
-                }}
-              >
-                {trustingProject ? "加载中…" : "信任并加载"}
-              </button>
-            )}
-          </span>
-        </div>
-      )}
       {slashMenuOpen && (
         <div id={slashMenuId} className="pi-slash-menu" role="listbox" aria-label="斜杠命令">
           {slashCommands.length === 0 ? (
@@ -870,14 +829,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 onOpen={props.onRefreshStats}
               />
             )}
-            {!props.agents?.backend && props.onChangeTools && (
-              <ToolConfigControl
-                tools={props.availableTools ?? []}
-                activeToolNames={props.activeToolNames ?? []}
-                disabled={props.busy || submitting}
-                onChangeTools={props.onChangeTools}
-              />
-            )}
             <ModelConfigControl
               agents={props.agents}
               models={props.models}
@@ -886,7 +837,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               disabled={props.busy || submitting}
               onModelChange={props.onModelChange}
               onThinkingLevelChange={props.onThinkingLevelChange}
-              onOpenModelSettings={props.onOpenModelSettings}
             />
             {props.busy && (!text.trim() || images.length > 0) ? (
               <button

@@ -8,7 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Search, Settings2 } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import type { BackendInfo, ModelListItem, ModelsView, SelectedModel } from "../contracts";
 import { modelThinkingChoices } from "./model-thinking";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
@@ -30,7 +30,6 @@ interface ModelConfigControlProps {
   disabled: boolean;
   onModelChange(model: SelectedModel): Promise<void>;
   onThinkingLevelChange(level: string): Promise<void>;
-  onOpenModelSettings?(): void;
 }
 
 type ConfigPage = "agents" | "root" | "models" | "thinking";
@@ -63,19 +62,11 @@ function channelLabel(model: ModelListItem): string {
   return model.providerName?.trim() || model.provider;
 }
 
-function compactContext(tokens?: number): string {
-  if (!tokens || tokens <= 0) return "";
-  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
-  return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
-}
-
 export const ModelConfigControl = memo(function ModelConfigControl(props: ModelConfigControlProps) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<ConfigPage>("root");
-  const [search, setSearch] = useState("");
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const {
     modality,
     modalityRef,
@@ -100,19 +91,10 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
   const thinkingLevels = backend
     ? props.models?.thinkingLevels[capabilityKey] ?? []
     : modelThinkingChoices(props.models, props.model);
-  const disabled = props.disabled || (!canSelectBackend && modelOptions.length === 0 && !props.onOpenModelSettings);
-
-  const filteredOptions = useMemo(() => {
-    const q = search.trim().toLocaleLowerCase();
-    if (!q) return modelOptions;
-    return modelOptions.filter((candidate) =>
-      `${candidate.name} ${candidate.id} ${channelLabel(candidate)}`.toLocaleLowerCase().includes(q),
-    );
-  }, [modelOptions, search]);
-
+  const disabled = props.disabled || (!canSelectBackend && modelOptions.length === 0);
   const groups = useMemo(() => {
     const grouped = new Map<string, { id: string; label: string; models: ModelListItem[] }>();
-    for (const candidate of filteredOptions) {
+    for (const candidate of modelOptions) {
       const current = grouped.get(candidate.provider) ?? {
         id: candidate.provider,
         label: channelLabel(candidate),
@@ -122,18 +104,16 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
       grouped.set(candidate.provider, current);
     }
     return [...grouped.values()].sort((left, right) => left.label.localeCompare(right.label));
-  }, [filteredOptions]);
+  }, [modelOptions]);
 
   const close = useCallback((restoreFocus = false) => {
     setOpen(false);
     setPage("root");
-    setSearch("");
     if (restoreFocus) requestAnimationFrame(() => triggerRef.current?.focus());
   }, []);
 
   const showPage = (nextPage: ConfigPage) => {
     setPage(nextPage);
-    if (nextPage !== "models") setSearch("");
   };
 
   useEffect(() => {
@@ -152,18 +132,13 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
 
   const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     markKeyboard();
-    const inSearch = document.activeElement === searchInputRef.current;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      if (inSearch && search) {
-        setSearch("");
-        return;
-      }
       if (page === "root") close(true); else showPage("root");
       return;
     }
-    if (event.key === "ArrowLeft" && page !== "root" && !inSearch) {
+    if (event.key === "ArrowLeft" && page !== "root") {
       event.preventDefault();
       showPage("root");
       return;
@@ -171,7 +146,6 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
       return;
     }
-    if (inSearch && (event.key === "Home" || event.key === "End")) return;
     const items = [...(popoverRef.current?.querySelectorAll<HTMLButtonElement>("[data-pi-menu-item]:not(:disabled)") ?? [])];
     if (items.length === 0) return;
     event.preventDefault();
@@ -179,7 +153,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
     let nextIndex = currentIndex;
     if (event.key === "Home") nextIndex = 0;
     if (event.key === "End") nextIndex = items.length - 1;
-    if (event.key === "ArrowDown") nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+    if (event.key === "ArrowDown") nextIndex = (Math.max(0, currentIndex) + 1) % items.length;
     if (event.key === "ArrowUp") nextIndex = (currentIndex <= 0 ? items.length : currentIndex) - 1;
     items[nextIndex]?.focus({ preventScroll: true });
   };
@@ -202,7 +176,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
         onClick={() => {
           if (open) close();
           else {
-            setPage(!canSelectBackend && modelOptions.length === 0 ? "models" : "root");
+            setPage("root");
             setOpen(true);
           }
         }}
@@ -215,7 +189,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           event.preventDefault();
           if (!open) {
-            setPage(!canSelectBackend && modelOptions.length === 0 ? "models" : "root");
+            setPage("root");
             setOpen(true);
             return;
           }
@@ -231,9 +205,7 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
               <span className="pi-model-config-model">{selectedModelName}</span>
             </span>
           ) : <span className="pi-model-config-model">{selectedModelName}</span>}
-          {(!backend || props.thinkingLevel) && modelOptions.length > 0 && (
-            <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>
-          )}
+          {(!backend || props.thinkingLevel) && <span className="pi-model-config-thinking">{thinkingLevelLabel(props.thinkingLevel)}</span>}
         </span>
         <ChevronDown className="pi-composer-config-chevron" size={13} strokeWidth={1.7} />
       </button>
@@ -248,8 +220,8 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
         tabIndex={-1}
         data-focus-modality={modality}
         placement="above"
-        minWidth={280}
-        maxHeight={420}
+        minWidth={260}
+        maxHeight={380}
         onDismiss={() => close()}
         onPointerDownCapture={markPointer}
         onMouseDownCapture={suppressPointerFocus}
@@ -281,21 +253,6 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
               <strong>{backend && !props.thinkingLevel ? "跟随 Agent" : thinkingLevelLabel(props.thinkingLevel)}</strong>
               <ChevronRight size={16} />
             </button>
-            {props.onOpenModelSettings && (
-              <button
-                data-pi-menu-item
-                type="button"
-                role="menuitem"
-                className="pi-model-config-manage-link"
-                onClick={() => {
-                  close();
-                  props.onOpenModelSettings?.();
-                }}
-              >
-                <span>管理可用模型</span>
-                <Settings2 size={14} />
-              </button>
-            )}
           </div>
         )}
         {page === "agents" && canSelectBackend && (
@@ -321,31 +278,16 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
         )}
         {page === "models" && (
           <div className="pi-model-config-options">
-            {(canSelectBackend || modelOptions.length > 0) && (
-              <button
-                className="pi-model-config-back"
-                data-pi-menu-item
-                type="button"
-                role="menuitem"
-                onClick={() => showPage("root")}
-              >
-                <ChevronLeft size={15} />
-                <span>模型</span>
-              </button>
-            )}
-            {modelOptions.length > 4 && (
-              <div className="pi-popover-search">
-                <Search size={13} />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  aria-label="搜索已启用模型"
-                  placeholder="搜索模型…"
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                />
-              </div>
-            )}
+            <button
+              className="pi-model-config-back"
+              data-pi-menu-item
+              type="button"
+              role="menuitem"
+              onClick={() => showPage("root")}
+            >
+              <ChevronLeft size={15} />
+              <span>模型</span>
+            </button>
             {backend && canSelectBackend && <section>
               <button data-pi-menu-item type="button" role="menuitem" onClick={() => {
                 props.agents?.onSelect?.(backend);
@@ -353,29 +295,6 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
               }}>{info?.settings.defaultModel ? "使用默认模型" : "跟随 Agent"}</button>
               {props.agents?.loading && <h3 role="status">正在获取模型…</h3>}
             </section>}
-            {!backend && modelOptions.length === 0 && (
-              <div className="pi-popover-empty-state">
-                <p>尚未启用任何模型</p>
-                {props.onOpenModelSettings && (
-                  <button
-                    data-pi-menu-item
-                    type="button"
-                    className="pi-popover-primary-btn"
-                    onClick={() => {
-                      close();
-                      props.onOpenModelSettings?.();
-                    }}
-                  >
-                    前往模型设置启用
-                  </button>
-                )}
-              </div>
-            )}
-            {!backend && modelOptions.length > 0 && groups.length === 0 && (
-              <div className="pi-popover-empty-state">
-                <p>无匹配模型</p>
-              </div>
-            )}
             {groups.map((group) => (
               <section key={group.id}>
                 <h3 className={backend && group.id === backend ? "pi-backend-heading" : undefined}>
@@ -385,11 +304,6 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
                 {group.models.map((candidate) => {
                   const candidateKey = routeKey(candidate);
                   const selected = candidateKey === selectedKey;
-                  const meta = [
-                    candidate.imageInput ? "视觉" : "",
-                    candidate.reasoning ? "推理" : "",
-                    compactContext(candidate.contextWindow),
-                  ].filter(Boolean).join(" · ");
                   return (
                     <button
                       data-pi-menu-item
@@ -407,32 +321,13 @@ export const ModelConfigControl = memo(function ModelConfigControl(props: ModelC
                         }
                       }}
                     >
-                      <span className="pi-popover-option-main">
-                        <span>{candidate.name || candidate.id}</span>
-                        {meta && <small className="pi-popover-option-meta">{meta}</small>}
-                      </span>
+                      <span>{candidate.name || candidate.id}</span>
                       {selected && <Check size={14} />}
                     </button>
                   );
                 })}
               </section>
             ))}
-            {modelOptions.length > 0 && props.onOpenModelSettings && (
-              <section className="pi-popover-footer-section">
-                <button
-                  data-pi-menu-item
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    close();
-                    props.onOpenModelSettings?.();
-                  }}
-                >
-                  <span>管理模型与渠道…</span>
-                  <Settings2 size={13} />
-                </button>
-              </section>
-            )}
           </div>
         )}
         {page === "thinking" && (

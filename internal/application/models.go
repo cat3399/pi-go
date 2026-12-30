@@ -35,10 +35,6 @@ type AvailableModel struct {
 	ProviderName         string
 	ID                   string
 	Name                 string
-	ContextWindow        uint64
-	MaxTokens            uint64
-	Reasoning            bool
-	ImageInput           bool
 	ThinkingLevels       []provider.ThinkingLevel
 	DefaultThinkingLevel provider.ThinkingLevel // Effective new-session level after scope and capability clamping.
 	ThinkingLevelMap     map[provider.ThinkingLevel]*string
@@ -277,18 +273,9 @@ func projectModels(ctx context.Context, runtime *modelcatalog.Runtime) (ModelsSn
 		result.Diagnostic = runtimeError.Error()
 	}
 	for _, candidate := range visible {
-		imageInput := false
-		for _, kind := range candidate.Input {
-			if kind == provider.InputImage {
-				imageInput = true
-				break
-			}
-		}
 		entry := AvailableModel{
 			Provider: candidate.Provider, ProviderName: providerNames[candidate.Provider],
 			ID: candidate.ID, Name: candidate.Name,
-			ContextWindow: candidate.ContextWindow, MaxTokens: candidate.MaxTokens,
-			Reasoning: candidate.Reasoning, ImageInput: imageInput,
 			ThinkingLevelMap: cloneApplicationThinkingMap(candidate.ThinkingLevelMap),
 		}
 		if ref, refErr := candidate.Ref(); refErr == nil {

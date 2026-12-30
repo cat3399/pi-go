@@ -278,12 +278,6 @@ export interface RuntimeSettingsSnapshot {
   modelSourceError?: string;
 }
 
-export interface ToolInfoView {
-  name: string;
-  description: string;
-  active: boolean;
-}
-
 export interface TerminalInfo {
   id: string;
   environmentId?: string;
@@ -517,10 +511,6 @@ export interface ModelListItem {
   name: string;
   provider: string;
   providerName?: string;
-  contextWindow?: number;
-  maxTokens?: number;
-  reasoning?: boolean;
-  imageInput?: boolean;
   defaultThinkingLevel?: string;
 }
 
