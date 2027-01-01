@@ -46,19 +46,66 @@ function findVisiblePositionTarget(transcript: HTMLElement, bounds: DOMRect | { 
   return undefined;
 }
 
-export function captureTranscriptPosition(transcript: HTMLElement, bottom: boolean): ScrollPosition {
+// Sample only at a page commit. Protect both the process entries and their
+// enclosing run: the overview may be trimmed while reading deep inside a tool.
+export function visibleTranscriptEntries(transcript: HTMLElement, bottom: number, runId?: string, bufferScreens = 0): Set<string> {
+  const ids = new Set<string>();
+  const top = transcript.getBoundingClientRect().top;
+  // Don't evict the opposite read-ahead band as soon as a tall image pushes
+  // it just beyond the composer. Reversing direction should not reveal a gap.
+  const margin = Math.max(0, bottom - top) * bufferScreens;
+  const intersects = (element: Element) => {
+    const box = element.getBoundingClientRect();
+    return box.bottom > top - margin && box.top < bottom + margin;
+  };
+  if (runId) {
+    // The user header and final answer are independent of body pagination.
+    // Treating the header as a visible process row would pin page zero forever.
+    const selector = `[data-run-id="${CSS.escape(runId)}"] .pi-turn-process-body :is([data-entry-id], [data-tool-result])`;
+    for (const entry of transcript.querySelectorAll<HTMLElement>(selector)) {
+      if (!intersects(entry)) continue;
+      if (entry.dataset.entryId) ids.add(entry.dataset.entryId);
+      if (entry.dataset.toolResult) ids.add(entry.dataset.toolResult);
+    }
+  } else {
+    for (const run of transcript.querySelectorAll<HTMLElement>("[data-run-id]")) {
+      if (intersects(run)) ids.add(run.dataset.runId!);
+    }
+  }
+  return ids;
+}
+
+// The entry itself does not move when a lazy image *inside* a long answer
+// finishes loading. Track the last media boundary above the reading line as
+// well. An image still in view grows downwards; don't follow its lower edge.
+const mediaSelector = ".pi-message-image-button, .pi-markdown img, .pi-markdown-image-status";
+
+export function captureTranscriptPosition(transcript: HTMLElement, bottom: boolean, preferBody?: HTMLElement): ScrollPosition {
   if (bottom) {
     return { entryId: "", offset: 0, bottom: true };
   }
   const bounds = transcript.getBoundingClientRect();
-  const element = findVisiblePositionTarget(transcript, bounds);
+  const bodyEntry = preferBody && [...preferBody.querySelectorAll<HTMLElement>("[data-entry-id]")].find(el => {
+    const box = el.getBoundingClientRect();
+    return box.bottom > bounds.top + 8 && box.top < bounds.bottom;
+  });
+  const element = bodyEntry ?? findVisiblePositionTarget(transcript, bounds);
   const part = element?.dataset.messagePart;
+  const offset = (element?.getBoundingClientRect().top ?? bounds.top) - bounds.top;
+  let media: ScrollPosition["media"];
+  if (element && offset < 0 && element.querySelectorAll) {
+    const items = element.querySelectorAll<HTMLElement>(mediaSelector);
+    for (let index = 0; index < items.length; index++) {
+      const edge = items[index]!.getBoundingClientRect().bottom - bounds.top;
+      if (edge > 8) break;
+      media = { index, offset: edge };
+    }
+  }
   return {
     entryId: element?.dataset.entryId ?? element?.dataset.runSummary ?? "",
     target: element?.dataset.runSummary ? "process" : undefined,
     messagePart: part === "process" || part === "message" ? part : undefined,
-    offset: (element?.getBoundingClientRect().top ?? bounds.top) - bounds.top,
-    bottom,
+    offset, media, bottom,
   };
 }
 
@@ -98,7 +145,11 @@ export function restoreTranscriptPosition(transcript: HTMLElement, position: Scr
   }
   const element = transcriptPositionTarget(transcript, position);
   if (!element) return false;
-  const delta = element.getBoundingClientRect().top - transcript.getBoundingClientRect().top - position.offset;
+  const media = position.media && element.querySelectorAll<HTMLElement>(mediaSelector)[position.media.index];
+  const target = media && position.media
+    ? media.getBoundingClientRect().bottom - position.media.offset
+    : element.getBoundingClientRect().top - position.offset;
+  const delta = target - transcript.getBoundingClientRect().top;
   if (Math.abs(delta) > 0.5) transcript.scrollTop += delta;
   return true;
 }

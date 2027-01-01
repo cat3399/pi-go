@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureTranscriptPosition, restoreTranscriptPosition, transcriptPositionTarget } from "../src/workbench/transcript-position.ts";
+import { captureTranscriptPosition, restoreTranscriptPosition, transcriptPositionTarget, visibleTranscriptEntries } from "../src/workbench/transcript-position.ts";
 
 // Deterministic layout: scroll changes viewport coordinates, while a prepend
 // changes document coordinates. The process and answer share a durable ID.
@@ -56,6 +56,45 @@ test("resizing content above a split answer compensates only for the actual heig
   assert.equal(restoreTranscriptPosition(viewport, position), true);
   assert.equal(viewport.scrollTop, 590);
   assert.equal(answer.getBoundingClientRect().top, before);
+});
+
+test("a delayed image above the reading line inside the same long answer preserves the paragraph", () => {
+  const { viewport, answer, writes } = transcript();
+  let height = 2;
+  const image = { getBoundingClientRect: () => ({ bottom: answer.getBoundingClientRect().top + 66 + height }) };
+  answer.querySelectorAll = () => [image];
+  const position = captureTranscriptPosition(viewport, false);
+  const before = image.getBoundingClientRect().bottom;
+  height = 560;
+  viewport.scrollHeight += 558;
+  assert.ok(restoreTranscriptPosition(viewport, position));
+  assert.equal(image.getBoundingClientRect().bottom, before);
+  assert.deepEqual(writes, [1058]);
+  assert.ok(restoreTranscriptPosition(viewport, position));
+  assert.equal(writes.length, 1, "a second resize notification needs no adjustment");
+});
+
+test("an attachment tapped in view grows down without moving its top", () => {
+  const { viewport, answer, writes } = transcript();
+  let height = 48;
+  const image = { getBoundingClientRect: () => ({ bottom: answer.getBoundingClientRect().top + 470 + height }) };
+  answer.querySelectorAll = () => [image];
+  const position = captureTranscriptPosition(viewport, false);
+  height = 440;
+  viewport.scrollHeight += 392;
+  assert.ok(restoreTranscriptPosition(viewport, position));
+  assert.deepEqual(writes, []);
+});
+
+test("paging protects the return path when an image pushes messages just outside the viewport", () => {
+  const { viewport } = transcript();
+  const turns = [0, 520, 950, 1780, 2350].map((top, i) => ({
+    dataset: { runId: String(i) },
+    getBoundingClientRect: () => ({ top, bottom: top + 80 }),
+  }));
+  viewport.querySelectorAll = () => turns;
+  assert.deepEqual([...visibleTranscriptEntries(viewport, 650)], ["0", "1"]);
+  assert.deepEqual([...visibleTranscriptEntries(viewport, 650, undefined, 2)], ["0", "1", "2", "3"]);
 });
 
 test("paging before the viewport preserves the answer offset through prepends and trims", () => {

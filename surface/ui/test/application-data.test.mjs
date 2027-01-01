@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ResourceCache } from "../src/workbench/resource-cache.ts";
 import { ApplicationDataStore } from "../src/workbench/application-data.ts";
+import { hasNewer } from "../src/workbench/timeline-window.ts";
+import { projectTimeline } from "../src/workbench/timeline-projection.ts";
 
 function deferred() {
   let resolve, reject;
@@ -788,7 +790,7 @@ test("cached early and late process pages stay separate until adjacent history f
   for (let page = 0; page < 7; page++) {
     await store.loadRun("one", "n1", "older");
     const detail = store.runDetails("one", "n1");
-    assert.ok(detail.pages.length <= 3);
+    assert.ok(detail.end - detail.start <= 384);
     assert.deepEqual(detail.pages.flatMap((page) => page.items.map((item) => item.node.id)),
       Array.from({ length: detail.end - detail.start }, (_, index) => `n${detail.start + index + 1}`), "the rendered window has no gaps or duplicate records");
   }
@@ -864,6 +866,155 @@ test("opposite-edge trimming waits when the reader moved into the page it would 
   await store.loadRun("one", "n1", "older");
   assert.equal(client.calls.length, calls);
   assert.deepEqual([store.runDetails("one", "n1").start, store.runDetails("one", "n1").end], [488, 872]);
+});
+
+test("read-ahead shares the cursor cache without committing either window or moving the reader", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 256; client.setLog(135 * 256);
+  const { window } = await store.loadSession("one");
+  const run = window.pages.at(-1).runs.at(-1).id;
+  await store.loadRun("one", run);
+  const detail = store.runDetails("one", run);
+  const count = client.calls.length;
+  let updates = 0;
+  const stop = store.observe(() => { updates++; });
+  await Promise.all([store.warmPage("one", window.older), store.warmPage("one", detail.older, run),
+    store.warmPage("one", detail.older, run)]);
+  assert.equal(updates, 0);
+  assert.equal(store.session("one").window, window);
+  assert.equal(store.runDetails("one", run), detail);
+  stop();
+  await store.loadRun("one", run, "older");
+  await store.pageHistory("one", "older");
+  assert.deepEqual(client.calls.slice(count).map(call => call.kind), ["runs", "history"]);
+  assert.equal(store.session("one").window.start, 0);
+  assert.equal(store.runDetails("one", run).start, 0);
+});
+
+test("paging the overview cannot leave a still expanded process empty", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.setLog(1000);
+  await store.loadSession("one");
+  const release = store.watchRun("one", "n997");
+  const read = client.readResource.bind(client), wait = deferred();
+  client.readResource = async (...args) => {
+    if (args[1] === "history") await wait.promise;
+    return read(...args);
+  };
+  const expanding = store.loadRun("one", "n997");
+  await store.pageHistory("one", "older");
+  wait.resolve(); await expanding;
+  assert.equal(store.runDetails("one", "n997")?.end, 4);
+  assert.equal(store.session("one").window.start, 0);
+  release();
+});
+
+test("an expanded run reconnects incrementally after its overview catches up", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 2000; client.setLog(1000);
+  await store.loadSession("one");
+  const release = store.watchRun("one", "n1");
+  await store.loadRun("one", "n1");
+  await store.loadRun("one", "n1", "older");
+  const { start } = store.runDetails("one", "n1");
+  store.browseHistory("one");
+  client.setLog(1002); await store.loadSession("one", true);
+  await store.pageHistory("one", "newer");
+  await store.loadRun("one", "n1");
+  assert.equal(client.calls.at(-1).query.afterId, "n1000");
+  const detail = store.runDetails("one", "n1");
+  assert.deepEqual([detail.start, detail.end, detail.latestAvailable], [start, 1002, false]);
+  assert.equal(store.runFollowsLive("one", "n1"), true);
+  release();
+});
+
+test("prepending an old cursor after a live append never advertises a phantom forward page", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 2000; client.setLog(1000);
+  await store.loadSession("one");
+  const release = store.watchRun("one", "n1");
+  await store.loadRun("one", "n1");
+  client.setLog(1003);
+  await store.loadSession("one", true);
+  await store.loadRun("one", "n1", "older");
+  const detail = store.runDetails("one", "n1");
+  assert.deepEqual([detail.start, detail.end, detail.total, detail.run.lastEntryId], [744, 1003, 1003, "n1003"]);
+  assert.equal(detail.latestAvailable, false);
+  assert.equal(hasNewer(detail), false);
+  assert.equal(store.runFollowsLive("one", "n1"), true);
+  const count = client.calls.length;
+  await store.loadRun("one", "n1", "newer");
+  assert.equal(client.calls.length, count, "no empty afterId request at the live edge");
+  client.setLog(1004); await store.loadSession("one", true);
+  assert.equal(store.runDetails("one", "n1").end, 1004, "prepending did not stop live synchronization");
+  release();
+});
+
+test("a forward page commits even when a stationary reader still sees the page at the opposite edge", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 2000; client.setLog(1000);
+  await store.loadSession("one");
+  await store.loadRun("one", "n1", "initial", "n128");
+  for (let i = 0; i < 2; i++) await store.loadRun("one", "n1", "newer");
+  const scope = JSON.stringify(["one", "SourceA"]);
+  store.scroll.set(scope, { entryId: "n106", offset: -20, bottom: false });
+  await store.loadRun("one", "n1", "newer");
+  const detail = store.runDetails("one", "n1");
+  assert.deepEqual([detail.start, detail.end, detail.pages.length], [0, 512, 4]);
+  store.scroll.set(scope, { entryId: "n434", offset: 0, bottom: false });
+  await store.loadRun("one", "n1", "newer");
+  const next = store.runDetails("one", "n1");
+  assert.deepEqual([next.start, next.end], [256, 640], "release unprotected pages at the next commit");
+});
+
+test("a detached reader does not lose the live interval and reopening does not walk the gap", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.setLog(12000); await store.loadSession("one");
+  await store.pageHistory("one", "latest", "n21");
+  const scope = JSON.stringify(["one", "SourceA"]);
+  store.scroll.set(scope, { entryId: "n21", offset: 10, bottom: false });
+  client.setLog(12004); await store.loadSession("one", true);
+  client.setLog(12008); await store.loadSession("one", true);
+  assert.equal(store.session("one").window.end, 6, "new messages must not replace the reader");
+  assert.equal(store.focusedEntry("one").entryId, "n21");
+  assert.equal(store.prepareOpen("one"), true);
+  assert.equal(store.focusedEntry("one"), undefined);
+  assert.equal(store.scroll.get(scope).bottom, true);
+  const count = client.calls.length;
+  await store.pageHistory("one", "latest");
+  assert.equal(client.calls.length, count, "the live tail was maintained independently");
+  const window = store.session("one").window;
+  assert.deepEqual([window.end, window.total, window.following, window.anchorId], [3002, 3002, true, "n12008"]);
+  assert.equal(store.prepareOpen("one"), false, "no reload when the cached range is already current");
+});
+
+test("explicit open resets a stale inline process even with an up-to-date overview", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 2000; client.setLog(1600);
+  await store.loadSession("one"); await store.loadRun("one", "n1", "initial", "n200");
+  const overview = store.session("one").window;
+  assert.equal(overview.following, true);
+  assert.equal(store.prepareOpen("one"), true);
+  const count = client.calls.length;
+  await store.pageHistory("one", "latest");
+  assert.deepEqual(client.calls.slice(count).map(c => [c.kind, c.query.direction]), [["history", "older"]]);
+  assert.equal(store.runFollowsLive("one", "n1"), true);
+  assert.equal(store.runDetails("one", "n1").end, 1600);
+});
+
+test("a gap inside an old process is not a gap after the final answer; pending tools don't leak across it", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 2000; client.setLog(1600); await store.loadSession("one");
+  await store.loadRun("one", "n1", "initial", "n200");
+  const w = store.session("one").window, items = w.pages[0].items;
+  const messages = [...items.map(i => i.message), { role: "assistant", content: "pending" }];
+  const ids = [...items.map(i => i.node.id), ""];
+  const p = projectTimeline(store, "one", w, messages, ids, new Map());
+  assert.equal(p.connected, true);
+  assert.equal(p.followsLive, false);
+  assert.equal(p.turns[0].result.entryId, "n1600");
+  assert.equal(p.turns[0].tail.some(item => item.pending), false);
+  assert.equal(projectTimeline(store, "one", w, messages, ids, p.cache).turns[0], p.turns[0]);
 });
 
 test("a disconnected history refresh still replaces the previous branch window", async () => {

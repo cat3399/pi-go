@@ -623,7 +623,8 @@ export function useApplicationController(client: ApplicationClient): Application
     activeSessionRef.current = sessionId;
     data.select(scopeOwner, sessionId);
     setActiveSessionId(sessionId);
-    const cached = applyCachedSession(sessionId);
+    const reopenLatest = !refreshing && data.prepareOpen(sessionId);
+    const cached = reopenLatest ? null : applyCachedSession(sessionId);
     setSessionLoading(!cached);
     setSessionRefreshing(refreshing && Boolean(cached));
     if (!cached) { setSessionView(null); setRuntimeState(null); setHistoryWindow(null); setMessages([]); appliedSessionRef.current = null; setHasStreaming(false); }
@@ -635,6 +636,7 @@ export function useApplicationController(client: ApplicationClient): Application
     setError("");
     try {
       if (refreshing) await data.refreshSession(sessionId);
+      else if (reopenLatest) await data.pageHistory(sessionId, "latest");
       const view = await loadSession(sessionId, generationRef.current, "", false);
       if (view) {
         setSessionLoading(false);
