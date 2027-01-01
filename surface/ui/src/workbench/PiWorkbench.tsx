@@ -29,6 +29,7 @@ import { SettingsDrawer, type SettingsPage } from "./SettingsDrawer";
 import type { HostSharing } from "../host-sharing";
 import type { HostUpdater } from "../host-update";
 import { Sidebar } from "./Sidebar";
+import { ResourceCache } from "./resource-cache";
 import { useApplicationController, type SendBehavior } from "./useApplicationController";
 import { useMobilePanelGestures } from "./useMobilePanelGestures";
 import { composerDraftKey, composerDraftsFor } from "./composer-drafts";
@@ -119,25 +120,23 @@ function activeTitle(
 }
 
 function createLocalImageLoader(client: ApplicationClient, environmentId: string) {
-  const resolved = new Map<string, string>();
+  // Local Markdown images may be data URLs. Bound their bytes as well as
+  // their count, and keep their lifetime scoped to this environment/refresh.
+  const resolved = new ResourceCache(12 * 1024 * 1024, 128);
   const inflight = new Map<string, Promise<string | null>>();
   return {
     peek(path: string): string | null {
-      return resolved.get(path) ?? null;
+      return resolved.peek<string>(path) ?? null;
     },
     resolve(path: string): Promise<string | null> {
-      const hit = resolved.get(path);
+      const hit = resolved.peek<string>(path);
       if (hit) return Promise.resolve(hit);
       const pending = inflight.get(path);
       if (pending) return pending;
       const promise = client.previewFile(path, environmentId)
         .then((result) => {
           if (result.kind === "image" && result.sourceUrl) {
-            if (resolved.size >= 128) {
-              const oldest = resolved.keys().next().value;
-              if (oldest !== undefined) resolved.delete(oldest);
-            }
-            resolved.set(path, result.sourceUrl);
+            resolved.put(path, result.sourceUrl);
             return result.sourceUrl;
           }
           return null;
@@ -198,7 +197,7 @@ export function PiWorkbench(props: PiWorkbenchProps) {
   const [streamingInputBehavior, setStreamingInputBehavior] = useState(readStreamingInputBehavior);
   const [translationSettings, setTranslationSettings] = useState<TranslationSettingsView | null>(null);
   const composerRef = useRef<ComposerHandle>(null);
-  const controller = useApplicationController(client);
+  const controller = useApplicationController(client, hostKind);
   const readOnly = controller.activeSessionId !== null && controller.data.isSessionReadOnly(controller.activeSessionId);
   const navigationActions = useRef(controller);
   navigationActions.current = controller;

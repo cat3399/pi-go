@@ -12,6 +12,7 @@ interface GapSlot {
 interface GapActions {
   load(gap: TimelineGap, prime: boolean): Promise<void>;
   warm(gap: TimelineGap, cursor: string): Promise<void>;
+  cached(gap: TimelineGap): boolean;
   bounds(): { top: number; bottom: number } | undefined;
   latestRunId?: string;
 }
@@ -26,8 +27,10 @@ export function useTimelineGaps(controller: TimelineController, actions: GapActi
   const latest = useRef(actions);
   latest.current = actions;
   const active = useRef<symbol | undefined>(undefined);
+  const primed = useRef<string | undefined>(undefined);
   const cancel = useCallback(() => {
     active.current = undefined;
+    primed.current = undefined;
     controller.cancel();
     setCurrent(undefined);
   }, [controller]);
@@ -55,7 +58,8 @@ export function useTimelineGaps(controller: TimelineController, actions: GapActi
       // Only an admitted request owns the busy/error state. Ignored requests
       // and superseded completions must not clear a later load of the same gap.
       active.current = token;
-      setCurrent(gap);
+      // Restoring rows from memory is a local render, not a network wait.
+      setCurrent(latest.current.cached(gap) ? undefined : gap);
       setFailed(undefined);
       await latest.current.load(gap, prime);
       // Measure only after React has committed the new range and the viewport
@@ -83,7 +87,6 @@ export function useTimelineGaps(controller: TimelineController, actions: GapActi
     else warm(direction);
   }, [find, request, warm]);
 
-  const primed = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     if (current || !controller.following || !actions.latestRunId || primed.current === actions.latestRunId) return;
     const frame = requestAnimationFrame(() => {

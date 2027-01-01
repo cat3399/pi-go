@@ -9,6 +9,7 @@ interface CacheEntry<T = unknown> {
   checkedAt: number;
   bytes: number;
   flight?: { revision: number; promise: Promise<ResourceResponse<T>> };
+  releaseIndex?: () => void;
 }
 
 // Conservative retained-value estimate; strings are counted as UTF-16. Shared
@@ -36,8 +37,12 @@ export class ResourceCache {
   private bytes = 0;
   private lastTouchedKey = "";
   readonly budget: number;
+  private readonly maxEntries: number;
 
-  constructor(budget = 48 * 1024 * 1024) { this.budget = budget; }
+  constructor(budget = 48 * 1024 * 1024, maxEntries = 2048) {
+    this.budget = budget;
+    this.maxEntries = maxEntries;
+  }
 
   get retainedBytes(): number { return this.bytes; }
   get size(): number { return this.entries.size; }
@@ -48,6 +53,14 @@ export class ResourceCache {
     if (!entry) return undefined;
     if (!this.pins.has(key)) this.touch(key, entry);
     return entry.value as T | undefined;
+  }
+
+  // A secondary index must never outlive the exact cached value it points to.
+  // Only install it once, even when multiple readers share an in-flight read.
+  index(key: string, value: unknown, attach: () => () => void): void {
+    const entry = this.entries.get(key);
+    if (!entry || entry.value !== value || entry.dirty || entry.releaseIndex) return;
+    entry.releaseIndex = attach();
   }
 
   isFresh(key: string, maxAge = Infinity): boolean {
@@ -71,6 +84,7 @@ export class ResourceCache {
       value, token, cursor, dirty: false, revision: (previous?.revision ?? 0) + 1,
       checkedAt: Date.now(), bytes: retainedBytes(value) + 128 + key.length * 2,
     };
+    previous?.releaseIndex?.();
     this.bytes += entry.bytes - (previous?.bytes ?? 0);
     this.touch(key, entry);
     this.evict();
@@ -84,6 +98,8 @@ export class ResourceCache {
     }
     const nextBytes = Math.max(128 + key.length * 2, previous.bytes + byteDelta);
     this.bytes += nextBytes - previous.bytes;
+    previous.releaseIndex?.();
+    previous.releaseIndex = undefined;
     previous.value = value;
     previous.dirty = false;
     previous.revision++;
@@ -93,22 +109,36 @@ export class ResourceCache {
     this.evict();
   }
 
+  // Live updates usually invalidate just one key. Do not scan the entire
+  // history archive on every receipt.
+  private *matching(matches: string | ((key: string) => boolean)): Iterable<[string, CacheEntry]> {
+    if (typeof matches === "string") {
+      const entry = this.entries.get(matches);
+      if (entry) yield [matches, entry];
+      return;
+    }
+    for (const pair of this.entries) if (matches(pair[0])) yield pair;
+  }
+
   invalidate(matches: string | ((key: string) => boolean)): void {
-    for (const [key, entry] of this.entries) {
-      if (typeof matches === "string" ? key !== matches : !matches(key)) continue;
+    for (const [, entry] of this.matching(matches)) {
+      entry.releaseIndex?.();
+      entry.releaseIndex = undefined;
       entry.dirty = true;
       entry.revision++;
     }
   }
 
   forget(matches: string | ((key: string) => boolean)): void {
-    for (const [key, entry] of this.entries) {
-      if (typeof matches === "string" ? key !== matches : !matches(key)) continue;
-      entry.revision++;
-      this.bytes -= entry.bytes;
-      this.entries.delete(key);
-      if (this.lastTouchedKey === key) this.lastTouchedKey = "";
-    }
+    for (const [key, entry] of this.matching(matches)) this.discard(key, entry);
+  }
+
+  private discard(key: string, entry: CacheEntry): void {
+    entry.releaseIndex?.();
+    entry.revision++;
+    this.bytes -= entry.bytes;
+    this.entries.delete(key);
+    if (this.lastTouchedKey === key) this.lastTouchedKey = "";
   }
 
   async read<T>(key: string, load: (known: string) => Promise<ResourceResponse<T>>, options: { force?: boolean; maxAge?: number } = {}): Promise<ResourceResponse<T> & { data: T }> {
@@ -126,6 +156,9 @@ export class ResourceCache {
       }
       const captured = entry;
       if (!entry.flight) {
+        // maxAge can expire a value without an explicit invalidate().
+        captured.releaseIndex?.();
+        captured.releaseIndex = undefined;
         const flight = { revision: captured.revision, promise: Promise.resolve().then(() => load(captured.value === undefined ? "" : captured.token)) };
         captured.flight = flight;
         // All waiters observe the same request. Only this completion installs
@@ -167,12 +200,9 @@ export class ResourceCache {
 
   private evict(): void {
     for (const [key, entry] of this.entries) {
-      if (this.bytes <= this.budget && this.entries.size <= 2048) break;
+      if (this.bytes <= this.budget && this.entries.size <= this.maxEntries) break;
       if (this.pins.has(key) || entry.flight) continue;
-      entry.revision++;
-      this.entries.delete(key);
-      if (this.lastTouchedKey === key) this.lastTouchedKey = "";
-      this.bytes -= entry.bytes;
+      this.discard(key, entry);
     }
   }
 }

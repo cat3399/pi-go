@@ -146,7 +146,7 @@ export function useTimelineViewport({ data, sessionId, scrollScope, historyWindo
     if (loadingHistoryRef.current && direction !== "latest" && !aroundId) return;
     const request = ++historyRequestRef.current;
     loadingHistoryRef.current = true;
-    setLoadingHistory(true);
+    setLoadingHistory(direction === "latest" || !data.hasCachedPage(sessionId, direction));
     scrollNavigationRef.current = null;
     pendingScrollRef.current = direction === "latest" || aroundId
       ? { scope: scrollScope, position: aroundId ? { entryId: aroundId, offset: 24, bottom: false } : { entryId: "", offset: 0, bottom: true } }
@@ -172,6 +172,7 @@ export function useTimelineViewport({ data, sessionId, scrollScope, historyWindo
       const { top, bottom } = viewport.getBoundingClientRect();
       return { top, bottom: bottom - composerHeight.current };
     },
+    cached: ({ runId, direction }) => data.hasCachedPage(sessionId, direction, runId),
     warm: ({ runId }, cursor) => data.warmPage(sessionId, cursor, runId),
     async load({ runId, direction }, prime) {
       if (pendingScrollRef.current || scrollNavigationRef.current || loadingHistoryRef.current) return;
