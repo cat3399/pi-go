@@ -1,6 +1,6 @@
 import type {
   AgentMessage, AgentReadVersion, ApplicationClient, ApplicationEvent, ApplicationEventEnvelope, ApplicationOverview,
-  ApplicationReadRequest, ApplicationResources, ApplicationSnapshot, EnvironmentInfo, EventSubscription, HistoryItem, HistoryRun, RunsPage,
+  ApplicationReadRequest, ApplicationResources, ApplicationSnapshot, EnvironmentInfo, EventSubscription, HistoryItem, RunsPage,
   HistoryPage, LiveSnapshot, NodesPage, ReadMessage, ReadResourceRequest, ResourceResponse, ResourceRevision,
   ProjectDirectoryPage, ProjectInfo, SessionDirectoryPage, SessionInfo, SessionMetadata, SessionResources, SessionRuntimeState, SessionVersion,
 } from "../contracts";
@@ -10,47 +10,22 @@ import { ResourceCache, retainedBytes } from "./resource-cache.ts";
 import { latestAssistantUsageInfo, type LatestAssistantUsageInfo } from "./message.ts";
 import { ReadMarkers } from "./read-markers.ts";
 
-const pageLimit = 128;
-const pageBytes = 512 * 1024;
-const maxWindowPages = 3;
+import {
+  appendHistoryPages, appendRunPages, hasNewer, makeRunWindow, makeWindow, mergeRunWindow,
+  pageBytes, pageLimit, syncOverview, syncRun, trimInterval, type HistoryWindow, type RunDetailWindow,
+} from "./timeline-window.ts";
+export type { HistoryWindow, RunDetailWindow } from "./timeline-window.ts";
+
 const projectLimit = 8;
 const directoryLimit = 8;
 const directoryMoreLimit = 20;
 const revalidateAfter = 30_000;
 const maxBufferedBytes = 8 * 1024 * 1024;
 
-export interface HistoryWindow {
-  pages: RunsPage[];
-  version: SessionVersion;
-  anchorId: string;
-  start: number;
-  end: number;
-  total: number;
-  older?: string;
-  newer?: string;
-  following: boolean;
-  latestAvailable: boolean;
-  preview?: boolean;
-}
-
 export interface NavigationIndex {
   version: SessionVersion;
   leafId: string;
   items: { id: string; label: string; summary?: string; position: number; runId: string }[];
-}
-
-export interface RunDetailWindow {
-  pages: HistoryPage[];
-  version: SessionVersion;
-  anchorId: string;
-  run: HistoryRun;
-  start: number;
-  end: number;
-  total: number;
-  older?: string;
-  newer?: string;
-  following: boolean;
-  latestAvailable: boolean;
 }
 
 interface PendingReadMessage extends ReadMessage { entryId?: string; generation?: string }
@@ -116,6 +91,7 @@ export interface ScrollPosition {
   bottom: boolean;
   target?: "process";
   messagePart?: "process" | "message";
+  media?: { index: number; offset: number };
 }
 export interface EditDraft { text: string; original: string; contentToken?: string }
 
@@ -131,6 +107,7 @@ function applicationKey(kind: string, query: object = {}): string { return JSON.
 function configurationKey(scope: string, id: string): string { return JSON.stringify(["configuration", scope, id]); }
 function navigationKey(id: string): string { return JSON.stringify(["navigation", id]); }
 function viewKey(id: string): string { return JSON.stringify(["view", id]); }
+function tailKey(id: string): string { return JSON.stringify(["timeline-tail", id]); }
 function directoryKey(project: string, search: string, environmentId?: string): string {
   const envScope = project
     ? normalizeEnvironmentId(environmentId)
@@ -183,44 +160,6 @@ function isMissing(error: unknown): boolean {
 function newerRevision(value: ResourceRevision | undefined, current: ResourceRevision | undefined): boolean {
   return Boolean(value && (!current || value.generation === current.generation && value.revision > current.revision));
 }
-function makeWindow(pages: RunsPage[], following: boolean, latestAvailable = false): HistoryWindow {
-  const first = pages[0]!, last = pages[pages.length - 1]!;
-  return { pages, version: last.version, anchorId: last.anchorId, start: first.start, end: last.end, total: last.total,
-    older: first.older, newer: last.newer, following, latestAvailable };
-}
-
-function makeRunWindow(pages: HistoryPage[], following: boolean, latestAvailable = false): RunDetailWindow {
-  const first = pages[0]!, last = pages.at(-1)!;
-  if (!last.run) throw new Error("历史详情缺少所属运行信息");
-  return { pages, version: last.version, anchorId: last.anchorId, run: last.run, start: first.start, end: last.end, total: last.total,
-    older: first.older, newer: last.newer, following, latestAvailable };
-}
-
-function appendRunPages(pages: RunsPage[], tail: RunsPage): RunsPage[] {
-  const preceding: RunsPage[] = [];
-  for (const page of pages) {
-    if (page.end <= tail.start) { preceding.push(page); continue; }
-    if (page.start >= tail.start) break;
-    const runs = page.runs.slice(0, tail.start - page.start);
-    const ids = new Set(runs.flatMap((run) => [run.header.id, run.result?.id]));
-    preceding.push({ ...page, runs, items: page.items.filter((item) => ids.has(item.node.id)), end: tail.start, newer: undefined });
-  }
-  const previous = preceding.at(-1);
-  if (previous && previous.end === tail.start && previous.runs.length + tail.runs.length <= pageLimit
-    && retainedBytes(previous.items) + retainedBytes(tail.items) <= pageBytes) {
-    return [...preceding.slice(0, -1), { ...tail, start: previous.start, older: previous.older,
-      items: [...previous.items, ...tail.items], runs: [...previous.runs, ...tail.runs] }].slice(-maxWindowPages);
-  }
-  return [...preceding, tail].slice(-maxWindowPages);
-}
-function appendHistoryPages(pages: HistoryPage[], tail: HistoryPage): HistoryPage[] {
-  const previous = pages.at(-1);
-  if (previous && previous.end === tail.start && previous.items.length + tail.items.length <= pageLimit
-    && retainedBytes(previous.items) + retainedBytes(tail.items) <= pageBytes) {
-    return [...pages.slice(0, -1), { ...tail, start: previous.start, older: previous.older, items: [...previous.items, ...tail.items] }];
-  }
-  return [...pages, tail].slice(-maxWindowPages);
-}
 function projectMatches(project: string, value: SessionInfo, environmentId?: string): boolean {
   if (environmentId && normalizeEnvironmentId(value.environmentId) !== normalizeEnvironmentId(environmentId)) {
     return false;
@@ -252,7 +191,8 @@ export class ApplicationDataStore {
   readonly disclosures = new Map<string, boolean>();
   readonly editing = new Map<string, string>();
   readonly scroll = new Map<string, ScrollPosition>();
-  readonly lastScroll = new Map<string, ScrollPosition>();
+  // Sample the viewport at commit time, not at the start of an async read.
+  readonly visibleEntries = new Map<string, (runId?: string, paging?: boolean) => Set<string>>();
   private readonly client: ApplicationClient;
   private readonly listeners = new Set<Listener>();
   private readonly streamingListeners = new Set<Listener>();
@@ -357,6 +297,31 @@ export class ApplicationDataStore {
     const generation = this.session(id)?.window.version.generation;
     return generation ? this.cache.peek(runWindowKey(id, generation, runId)) : undefined;
   }
+  private protectedEntries(id: string, generation: string, runId?: string, paging = false): Set<string> {
+    const scope = JSON.stringify([id, generation]);
+    const reading = this.scroll.get(scope);
+    // A pinned reader follows live appends. Page fills, including a cache hit
+    // before the first scroll commit, must still protect the visible tail.
+    if (reading?.bottom && !paging) return new Set();
+    const sample = this.visibleEntries.get(scope);
+    if (sample) return sample(runId, paging);
+    return new Set(reading?.entryId ? [reading.entryId] : []);
+  }
+
+  // Only an explicit selection resets the reading target. Remounting the same
+  // conversation (panels, transient host changes) retains the viewport anchor.
+  prepareOpen(id: string): boolean {
+    this.cache.forget(JSON.stringify(["history-focus", id]));
+    for (const key of this.scroll.keys()) if (JSON.parse(key)[0] === id) this.scroll.delete(key);
+    const current = this.session(id);
+    if (!current) return false;
+    this.scroll.set(JSON.stringify([id, current.window.version.generation]), { entryId: "", offset: 0, bottom: true });
+    const window = current.window, last = window.pages.at(-1)?.runs.at(-1);
+    const detail = last && this.runDetails(id, last.id);
+    return !window.following || window.latestAvailable || !!window.preview || hasNewer(window)
+      || !!detail && (!detail.following || detail.latestAvailable || hasNewer(detail));
+  }
+
   runFollowsLive(id: string, runId: string): boolean {
     const view = this.session(id), detail = this.runDetails(id, runId);
     const run = view?.window.pages.at(-1)?.runs.at(-1);
@@ -903,6 +868,7 @@ export class ApplicationDataStore {
       return parts[0] === "session" && parts[1] === id;
     });
     this.cache.forget(navigationKey(id));
+    this.cache.forget(tailKey(id));
     this.cache.forget((key) => { const parts = JSON.parse(key); return (parts[0] === "run-window" || parts[0] === "entry") && parts[1] === id; });
     for (const [key, serial] of this.runRequests) if (JSON.parse(key)[1] === id) this.runRequests.set(key, serial + 1);
     this.invalidateConfiguration(id);
@@ -925,23 +891,28 @@ export class ApplicationDataStore {
       try {
         if (!window || window.version.generation !== head.generation) {
           this.cache.forget(navigationKey(id));
+          this.cache.forget(tailKey(id));
           window = makeWindow([await this.runs(id, { at: head, leafId: head.leafId ?? "" })], true);
         } else if (window.preview) {
           window = { ...window, latestAvailable: true };
         } else if (!sameVersion(window.version, head) || window.anchorId !== (head.leafId ?? "")) {
-          const tail = await this.runs(id, { at: head, leafId: head.leafId ?? "", afterId: window.anchorId });
+          // Synchronize the newest interval even when the reader has jumped
+          // elsewhere. It is evictable, unlike the active reading interval.
+          const latest = window.following ? window : this.cache.peek<HistoryWindow>(tailKey(id));
+          const tail = await this.runs(id, { at: head, leafId: head.leafId ?? "", afterId: latest?.anchorId ?? window.anchorId });
           if (!tail.connected) {
             this.cache.forget(navigationKey(id));
+            this.cache.forget(tailKey(id));
             this.cache.forget((key) => { const parts = JSON.parse(key); return parts[0] === "run-window" && parts[1] === id; });
             this.navigationRequests.set(id, (this.navigationRequests.get(id) ?? 0) + 1);
             window = makeWindow([tail], true);
+          } else {
+            const visible = window.following ? this.protectedEntries(id, head.generation) : new Set<string>();
+            const reading = this.scroll.get(JSON.stringify([id, head.generation]));
+            const next = syncOverview(window, latest, tail, visible, !!reading?.bottom);
+            if (next.latest) this.cache.put(tailKey(id), next.latest);
+            window = next.window;
           }
-          else if (!window.following) window = { ...window, latestAvailable: tail.total > window.total || tail.anchorId !== window.anchorId };
-          else if (tail.start <= window.end && tail.start >= window.start && window.end === window.total
-            && (tail.start === window.end || window.pages.flatMap((page) => page.runs)[tail.start-window.start]?.id === tail.runs[0]?.id)) {
-            if (tail.runs.length) window = makeWindow(appendRunPages(window.pages, tail), true);
-            else window = { ...window, version: tail.version, anchorId: tail.anchorId, total: tail.total };
-          } else window = makeWindow([tail], true);
         }
       } catch (error) {
         if (isConflict(error) && attempt < 2) { this.invalidateSession(id); continue; }
@@ -966,11 +937,14 @@ export class ApplicationDataStore {
           }
         }
         if (!detail || detail.run.lastEntryId === run.lastEntryId) continue;
-        if (!detail.following || !this.visibleRuns.has(key)) { this.cache.put(key, { ...detail, latestAvailable: true }); continue; }
+        if (!window.following || !detail.following || !this.visibleRuns.has(key) || this.runFlights.has(key)) {
+          this.cache.put(key, { ...detail, latestAvailable: true });
+          continue;
+        }
         const page = await this.history(id, { runId: run.id, at: window.version, leafId: window.anchorId,
           afterId: detail.pages.at(-1)?.items.at(-1)?.node.id });
         if (this.cache.peek(key) !== detail || navigation !== (this.navigationRequests.get(id) ?? 0)) continue;
-        this.cache.put(key, makeRunWindow(page.connected && page.start === detail.end ? appendHistoryPages(detail.pages, page) : [page], true));
+        this.cache.put(key, syncRun(detail, page, this.protectedEntries(id, head.generation, run.id)));
       }
       const rawPending = live.pending ?? [];
       const pending = rawPending.length === 0
@@ -1010,6 +984,14 @@ export class ApplicationDataStore {
     this.invalidateConfiguration(id);
   }
 
+  // Cursor reads are immutable. Warm the ordinary resource cache (and share
+  // its in-flight promise) without selecting a window, emitting, or navigating.
+  async warmPage(id: string, cursor: string, runId?: string): Promise<void> {
+    const query = { limit: pageLimit, maxBytes: pageBytes, cursor };
+    if (runId) await this.read(id, "history", { ...query, runId });
+    else await this.read(id, "runs", query);
+  }
+
   private async history(id: string, query: ReadResourceRequest): Promise<HistoryPage> {
     const page = (await this.read(id, "history", { limit: pageLimit, maxBytes: pageBytes, ...query })).data;
     const items = page.items.map((item) => {
@@ -1036,29 +1018,28 @@ export class ApplicationDataStore {
   async pageHistory(id: string, direction: "older" | "newer" | "latest", aroundId?: string): Promise<void> {
     this.cancelHistoryNavigation(id);
     const serial = this.navigationRequests.get(id)!;
-    if (direction === "older" || aroundId) this.pauseHistoryFollowing(id);
     const value = await this.loadSession(id);
     const previous = value.window;
     if (this.navigationRequests.get(id) !== serial) return;
     let page: RunsPage;
+    let latest: HistoryWindow | undefined;
     let preview = false;
     if (direction === "latest" || aroundId) {
       const head = value.live.active && value.live.history ? value.live.history : { ...value.metadata.version, leafId: value.metadata.leafId };
-      try { page = await this.runs(id, { at: head, leafId: head.leafId ?? "", ...(aroundId ? { aroundId } : {}) }); }
+      const cached = previous.following ? previous : this.cache.peek<HistoryWindow>(tailKey(id));
+      if (!aroundId && cached && sameVersion(cached.version, head) && cached.anchorId === (head.leafId ?? "")) latest = cached;
+      try { page = latest?.pages.at(-1) ?? await this.runs(id, { at: head, leafId: head.leafId ?? "", ...(aroundId ? { aroundId } : {}) }); }
       catch (error) {
         if (!aroundId || !/outside the selected path|entry not found/.test(errorText(error))) throw error;
         page = await this.runs(id, { at: head, leafId: aroundId, aroundId });
         preview = true;
       }
     } else {
-      let cursor = direction === "older" ? previous.older : previous.newer;
-      if (!cursor && direction === "newer" && previous.end < previous.total) {
-        const last = previous.pages.at(-1)?.items.at(-1)?.node.id;
-        if (last) cursor = (await this.runs(id, { at: previous.version, leafId: previous.anchorId, aroundId: last, limit: 1 })).newer;
-      }
+      const cursor = direction === "older" ? previous.older : previous.newer;
       if (cursor) page = await this.runs(id, { cursor });
-      else if (direction === "newer" && previous.latestAvailable && !previous.preview) {
-        const head = value.live.active && value.live.history ? value.live.history : { ...value.metadata.version, leafId: value.metadata.leafId };
+      else if (direction === "newer" && hasNewer(previous)) {
+        const head = previous.preview ? { ...previous.version, leafId: previous.anchorId }
+          : value.live.active && value.live.history ? value.live.history : { ...value.metadata.version, leafId: value.metadata.leafId };
         const afterId = previous.pages.at(-1)?.runs.at(-1)?.lastEntryId;
         page = await this.runs(id, { at: head, leafId: head.leafId ?? "", afterId, direction: "newer" });
         if (!page.connected) { this.invalidateSession(id); return; }
@@ -1068,18 +1049,23 @@ export class ApplicationDataStore {
     if (!current || this.navigationRequests.get(id) !== serial || current.window.version.generation !== previous.version.generation
       || direction !== "latest" && !aroundId && current.window.pages !== previous.pages) return;
     let pages: RunsPage[];
-    if (direction === "latest" || aroundId) pages = [page];
-    else if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages].slice(0, maxWindowPages);
+    if (direction === "latest" || aroundId) pages = latest?.pages ?? [page];
+    else if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages];
     else if (direction === "newer" && page.start <= previous.end && page.start >= previous.start) pages = appendRunPages(previous.pages, page);
     else return;
-    const advanced = direction === "newer" && page.version.log > previous.version.log;
-    const window = makeWindow(pages, direction !== "older" && !aroundId && page.end === page.total, previous.latestAvailable && direction !== "latest" && !advanced);
+    if (direction !== "latest") pages = trimInterval(pages, direction, this.protectedEntries(id, previous.version.generation, undefined, true))!;
+    const window: HistoryWindow = latest ? { ...latest } : makeWindow(pages, false);
     window.preview = preview || direction !== "latest" && previous.preview;
-    if (preview) window.latestAvailable = true;
-    // An older cursor may refer to an ancestor snapshot from before an append.
-    window.total = direction === "latest" || aroundId || advanced ? page.total : previous.total;
-    window.version = direction === "latest" || aroundId || advanced ? page.version : previous.version;
-    window.anchorId = direction === "latest" || aroundId || advanced ? page.anchorId : previous.anchorId;
+    if (direction !== "latest" && previous.version.log >= window.version.log) {
+      window.total = previous.total;
+      window.version = previous.version;
+      window.anchorId = previous.anchorId;
+    }
+    const liveHead = current.live.active && current.live.history ? current.live.history.leafId : current.metadata.leafId;
+    window.latestAvailable = !!window.preview || window.anchorId !== (liveHead ?? "");
+    window.following = !window.preview && !hasNewer(window);
+    if (window.following) this.cache.forget(tailKey(id));
+    else if (previous.following && previous.anchorId === (liveHead ?? "")) this.cache.put(tailKey(id), previous);
     this.cache.put(viewKey(id), { ...current, window });
     if (aroundId) {
       const target = page.runs.at(-1);
@@ -1092,46 +1078,39 @@ export class ApplicationDataStore {
         }
       }
     } else if (direction === "latest") {
-      const last = page.runs.at(-1);
-      if (last && this.runDetails(id, last.id)) await this.loadRun(id, last.id, "latest");
+      this.cache.forget(JSON.stringify(["history-focus", id]));
+      const last = page.runs.at(-1), detail = last && this.runDetails(id, last.id);
+      if (last && detail && !this.runFollowsLive(id, last.id)) await this.loadRun(id, last.id, "latest");
     }
     this.emit();
   }
 
   cancelHistoryNavigation(id: string): void {
     this.navigationRequests.set(id, (this.navigationRequests.get(id) ?? 0) + 1);
-    for (const [key, serial] of this.runRequests) {
-      if (JSON.parse(key)[1] !== id) continue;
-      this.runRequests.set(key, serial + 1);
-      this.runFlights.delete(key);
+    for (const key of this.runFlights.keys()) {
+      if (JSON.parse(key)[1] === id) this.runFlights.delete(key);
     }
   }
 
   browseHistory(id: string): void {
     this.cancelHistoryNavigation(id);
-    this.pauseHistoryFollowing(id);
-  }
-
-  private pauseHistoryFollowing(id: string): void {
     const view = this.session(id);
     if (!view) return;
+    if (view.window.following) this.cache.put(tailKey(id), view.window);
     this.cache.put(viewKey(id), { ...view, window: { ...view.window, following: false } });
-    for (const run of view.window.pages.flatMap((page) => page.runs)) {
-      const key = runWindowKey(id, view.window.version.generation, run.id);
-      const detail = this.cache.peek<RunDetailWindow>(key);
-      if (detail?.following) this.cache.put(key, { ...detail, following: false });
-    }
     this.emit();
   }
 
-  loadRun(id: string, runId: string, direction: "initial" | "older" | "newer" | "latest" = "initial", aroundId?: string): Promise<void> {
+  loadRun(id: string, runId: string, direction: "initial" | "older" | "newer" | "latest" = "initial",
+    aroundId?: string, prime = false): Promise<void> {
     const view = this.session(id);
     if (!view) return Promise.resolve();
     const window = view.window, key = runWindowKey(id, window.version.generation, runId);
     const run = window.pages.flatMap((page) => page.runs).find((run) => run.id === runId);
     if (!run) return Promise.resolve();
     const previous = this.cache.peek<RunDetailWindow>(key);
-    if (direction === "initial" && !aroundId) {
+    const initial = direction === "initial" && !aroundId;
+    if (initial) {
       if (previous && (!previous.following || previous.run.lastEntryId === run.lastEntryId)) return Promise.resolve();
       const pending = this.runFlights.get(key);
       if (pending) return pending;
@@ -1139,50 +1118,62 @@ export class ApplicationDataStore {
     const serial = (this.runRequests.get(key) ?? 0) + 1, lifecycle = this.lifecycle;
     const navigation = this.navigationRequests.get(id) ?? 0;
     this.runRequests.set(key, serial);
-    if (direction === "older" && previous?.following) {
-      this.cache.put(key, { ...previous, following: false });
-      this.emit();
-    }
+    const scope = JSON.stringify([id, window.version.generation]);
+    const initialReading = direction === "older" || direction === "newer"
+      ? this.protectedEntries(id, window.version.generation, runId, true) : undefined;
     const query: ReadResourceRequest = { runId, at: window.version, leafId: window.anchorId };
     const work = (async () => {
       let page: HistoryPage;
       if (aroundId) page = await this.history(id, { ...query, aroundId });
-      else if ((direction === "older" || direction === "newer") && previous) {
+      else if (initial && previous) {
+        page = await this.history(id, { ...query, afterId: previous.pages.at(-1)?.items.at(-1)?.node.id });
+      } else if ((direction === "older" || direction === "newer") && previous) {
         const cursor = direction === "older" ? previous.older : previous.newer;
         if (cursor) page = await this.history(id, { runId, cursor });
-        else if (direction === "newer" && previous.latestAvailable) {
+        else if (direction === "newer" && hasNewer(previous)) {
           page = await this.history(id, { ...query, direction: "newer", afterId: previous.pages.at(-1)?.items.at(-1)?.node.id });
-        } else if (direction === "newer" && previous.end === previous.total) {
-          this.cache.put(key, { ...previous, following: true });
-          this.emit();
-          return;
+          if (!page.connected) { this.invalidateSession(id); return; }
         } else return;
       } else {
         const active = run.id === window.pages.at(-1)?.runs.at(-1)?.id && window.following
           && Boolean(view.live.state?.isStreaming || view.live.state?.isPromptRunning);
-        page = await this.history(id, { ...query, direction: direction === "latest" || active || previous?.following ? "older" : "newer" });
+        page = await this.history(id, { ...query, direction: direction === "latest" || active ? "older" : "newer" });
       }
       const current = this.session(id)?.window;
       const currentRun = current?.pages.flatMap((page) => page.runs).find((run) => run.id === runId);
-      if (lifecycle !== this.lifecycle || this.runRequests.get(key) !== serial || current?.version.generation !== window.version.generation
-        || navigation !== (this.navigationRequests.get(id) ?? 0) || !currentRun) return;
+      if (lifecycle !== this.lifecycle || this.runRequests.get(key) !== serial || current?.version.generation !== window.version.generation || !currentRun) return;
+      // Paging the overview can retain a mounted group whose first expansion
+      // is still loading. Filling its empty body is not a navigation command.
+      const coldExpansion = initial && !previous && this.visibleRuns.has(key) && !this.cache.peek(key)
+        && currentRun.lastEntryId === run.lastEntryId;
+      if (navigation !== (this.navigationRequests.get(id) ?? 0) && !coldExpansion) return;
       let pages = [page];
-      if (!aroundId && previous && (direction === "older" || direction === "newer")) {
+      const extending = !aroundId && previous && (direction === "older" || direction === "newer");
+      if (extending) {
         if (this.cache.peek<RunDetailWindow>(key)?.pages !== previous.pages) return;
-        if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages].slice(0, maxWindowPages);
+        if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages];
         else if (direction === "newer" && page.start === previous.end) pages = appendHistoryPages(previous.pages, page);
         else return;
-        // A read may finish after the reader has moved to the other edge.
-        // Cache the response, but do not evict the page they are now reading.
-        const reading = this.scroll.get(JSON.stringify([id, window.version.generation]));
-        if (reading?.entryId && previous.pages.some((page) => page.items.some((item) => item.node.id === reading.entryId))
-          && !pages.some((page) => page.items.some((item) => item.node.id === reading.entryId))) return;
+        const visible = this.protectedEntries(id, window.version.generation, runId, true);
+        const reading = this.scroll.get(scope)?.entryId;
+        // If the reader moved to the opposite edge in flight, only warm the
+        // cache. Otherwise make room for a short page without losing the reader.
+        const moved = reading && !initialReading?.has(reading) && visible.has(reading);
+        const retained = trimInterval(pages, direction, visible, moved ? "defer" : "protect");
+        // Initial runway may grow backwards but can never displace the live
+        // edge or the previous tail that a user just started reading.
+        if (!retained || prime && retained.at(-1) !== previous.pages.at(-1)) return;
+        pages = retained;
       }
-      const detail = makeRunWindow(pages, direction !== "older" && !aroundId && page.end === page.total);
-      detail.latestAvailable = page.run?.lastEntryId !== currentRun.lastEntryId;
-      if (previous && (direction === "older" || direction === "newer") && page.version.log < previous.version.log) {
-        detail.version = previous.version; detail.anchorId = previous.anchorId; detail.total = previous.total; detail.run = previous.run;
-      }
+      if (initial && previous && this.cache.peek<RunDetailWindow>(key)?.pages !== previous.pages) return;
+      const detail = initial && previous
+        ? syncRun(previous, page, this.protectedEntries(id, window.version.generation, runId))
+        : mergeRunWindow(pages, extending ? previous : undefined, currentRun, !aroundId);
+      if (initial && previous && detail.following) detail.latestAvailable = detail.run.lastEntryId !== currentRun.lastEntryId;
+      // An append that raced a prepend belongs to live reconciliation, not
+      // to the scroll lane. Keep watching if the same right edge survived.
+      if (direction === "older" && previous?.following && this.visibleRuns.has(key)
+        && detail.end === previous.end && detail.latestAvailable) detail.following = true;
       this.cache.put(key, detail);
       if (aroundId) {
         const item = page.items.find((item) => item.node.id === aroundId), callId = item?.message?.toolCallId;

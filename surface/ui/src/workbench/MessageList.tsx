@@ -18,7 +18,7 @@ import {
   type ReactNode,
 } from "react";
 import { ArrowDown, ArrowUpRight, BookOpen, Check, ChevronRight, Copy, FilePenLine, Globe, GitFork, Info, Languages, LoaderCircle, Pencil, RotateCcw, Search, Server, SquareTerminal, X } from "lucide-react";
-import type { AgentMessage, EnvironmentInfo, HistoryRun, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
+import type { AgentMessage, EnvironmentInfo, LiveSnapshot, MessageContentBlock, TranslationSettingsView } from "../contracts";
 import { environmentDisplayName } from "../environments";
 import { MarkdownBody, MarkdownMediaContext } from "../content/MarkdownBody";
 import { AnchoredPopover } from "../primitives/AnchoredPopover";
@@ -28,14 +28,16 @@ import { OverlayScrollbar } from "../primitives/OverlayScrollbar";
 import { ENVIRONMENT_CHANGE_CUSTOM_TYPE, messageText, parseEnvironmentChangeMessage, visibleMessage } from "./message";
 import { ElapsedClock, elapsedBetween } from "./elapsed-time";
 import { ComposerCancelButton, ComposerInput, ComposerSendButton } from "./ComposerInput";
-import { MessageAnchors, type MessageAnchorsHandle } from "./MessageAnchors";
+import { MessageAnchors } from "./MessageAnchors";
 import { TranscriptViewport } from "./TranscriptViewport";
-import { captureTranscriptPosition, restoreTranscriptPosition, transcriptPositionTarget } from "./transcript-position";
-import { useAnchorGestures } from "./useAnchorGestures";
+import { projectTimeline, type ConversationTurn } from "./timeline-projection";
+import { hasNewer } from "./timeline-window";
+import { GapRow, TimelineGaps } from "./TimelineGaps";
+import { useTimelineViewport } from "./useTimelineViewport";
 import { hashThinkingText, thinkingBlockKey, useThinkingTranslation, type TranslateThinkingFn } from "./thinking-translation";
 
 import type { SessionImageCache } from "./session-images";
-import type { ApplicationDataStore, HistoryWindow, RunDetailWindow, ScrollPosition } from "./application-data";
+import type { ApplicationDataStore, HistoryWindow } from "./application-data";
 
 const ImageCacheContext = createContext<SessionImageCache | null>(null);
 const HistoryContext = createContext<{ data: ApplicationDataStore; sessionId: string; generation: string; onPreviewFile?(path: string): void; cwd?: string; environments?: EnvironmentInfo[] } | null>(null);
@@ -130,6 +132,7 @@ function MessageImage({ block, alt }: { block: MessageContentBlock; alt: string 
         type="button"
         aria-label={status === "loaded" ? `预览${alt}` : `加载${alt}`}
         aria-busy={status === "loading"}
+        data-expand-image={status !== "loaded" || undefined}
         onClick={() => {
           if (status === "loaded") { setPreview(true); return; }
           setStatus("loading");
@@ -452,7 +455,8 @@ const ToolCall = memo(function ToolCall({
   const hasFileChange = Boolean(change);
 
   return (
-    <div className={`pi-tool ${failed ? "is-error" : running && !complete ? "is-running" : ""} ${expanded ? "is-open" : ""}`} data-entry-id={!output || hasFileChange && !failed ? resultEntryId : undefined}>
+    <div className={`pi-tool ${failed ? "is-error" : running && !complete ? "is-running" : ""} ${expanded ? "is-open" : ""}`}
+      data-tool-result={resultEntryId} data-entry-id={!output || hasFileChange && !failed ? resultEntryId : undefined}>
       <div className="pi-tool-heading">
         <button className="pi-tool-summary" type="button" aria-expanded={canOpenTerminal ? undefined : expanded} title={canOpenTerminal ? "打开终端" : undefined} onClick={() => canOpenTerminal ? onOpenTerminal?.(terminalId) : setExpanded((value) => !value)}>
           <Icon size={15} />
@@ -1235,31 +1239,6 @@ const StreamingTurnMessage = memo(function StreamingTurnMessage({
 
 type IndexedMessage = TurnMessageItem;
 
-interface ConversationTurn {
-  id: string;
-  run?: HistoryRun;
-  detail?: RunDetailWindow;
-  anchor: IndexedMessage;
-  result?: IndexedMessage;
-  tail: IndexedMessage[];
-}
-
-function sameIndexedMessage(left: IndexedMessage | undefined, right: IndexedMessage | undefined): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  return left.message === right.message && left.entryId === right.entryId && left.pending === right.pending;
-}
-
-function sameTurn(left: ConversationTurn, right: ConversationTurn): boolean {
-  if (left.id !== right.id || left.run !== right.run || left.detail !== right.detail) return false;
-  if (!sameIndexedMessage(left.anchor, right.anchor) || !sameIndexedMessage(left.result, right.result)) return false;
-  if (left.tail.length !== right.tail.length) return false;
-  for (let i = 0; i < left.tail.length; i++) {
-    if (!sameIndexedMessage(left.tail[i], right.tail[i])) return false;
-  }
-  return true;
-}
-
 function messageTimestamp(message: { timestamp?: unknown } | undefined): number | null {
   if (!message) return null;
   const value = message.timestamp;
@@ -1417,7 +1396,6 @@ const Turn = memo(function Turn(props: {
   compacting: boolean;
   active: boolean;
   onStreamingUpdate(): void;
-  onLoadProcess(runId: string, direction: "initial" | "older" | "newer"): Promise<boolean>;
   onExpand(runId: string): void;
   onOpenTerminal?(id: string): void;
   onFork?(entryId: string): Promise<void>;
@@ -1437,9 +1415,7 @@ const Turn = memo(function Turn(props: {
   const [error, setError] = useState("");
   const [clock] = useState(() => new ElapsedClock());
   const wasBusy = useRef(running);
-  const loadingRef = useRef(false);
-  const lastDirectionRef = useRef<"initial" | "older" | "newer">("initial");
-  const processRef = useRef<HTMLDivElement>(null);
+  const [retry, setRetry] = useState(0);
   const detail = turn.detail;
   const showStreaming = props.active && props.hasStreaming && followsLive;
   const resultSuperseded = isTurnResultSuperseded({
@@ -1452,46 +1428,31 @@ const Turn = memo(function Turn(props: {
     result: turn.result,
   });
   const processMessages = useMemo(
-    () => resolveTurnProcessMessages(turn.tail, turn.result, resultSuperseded, Boolean(detail?.newer)),
-    [turn.tail, turn.result, resultSuperseded, detail?.newer],
+    () => resolveTurnProcessMessages(turn.tail, turn.result, resultSuperseded, hasNewer(detail)),
+    [turn.tail, turn.result, resultSuperseded, detail],
   );
   const processVisible = Boolean(turn.run?.processCount) || showStreaming || processMessages.some(({ message }) => hasDisplayableProcessMessage(message));
   const startTime = messageTimestamp(turn.run ? { timestamp: turn.run.header.timestamp } : turn.anchor.message);
   const endTime = turn.run ? messageTimestamp({ timestamp: turn.run.lastActivity })
     : messageTimestamp(turn.tail.at(-1)?.message ?? turn.result?.message);
   const hasPendingTail = props.active && turn.tail.some((item) => item.pending);
-  const load = async (direction: "initial" | "older" | "newer") => {
-    if (!turn.run || loadingRef.current) return;
-    lastDirectionRef.current = direction;
-    loadingRef.current = true;
-    setLoading(true); setError("");
-    try { if (!await props.onLoadProcess(turn.run.id, direction)) lastDirectionRef.current = "initial"; }
-    catch (error) { setError(error instanceof Error ? error.message : String(error)); }
-    finally { loadingRef.current = false; setLoading(false); }
-  };
   useEffect(() => {
     if (running && !wasBusy.current) setExpanded(true);
     wasBusy.current = running;
   }, [running]);
   useEffect(() => {
     if (!expanded || !turn.run) return;
-    const release = history.data.watchRun(history.sessionId, turn.run.id);
-    void load("initial");
-    return release;
-  }, [expanded, turn.run?.id, turn.run?.lastEntryId, history.generation, Boolean(detail)]);
+    return history.data.watchRun(history.sessionId, turn.run.id);
+  }, [expanded, turn.run?.id, history.data, history.sessionId, history.generation]);
   useEffect(() => {
-    if (!expanded || loading || error || lastDirectionRef.current !== "newer") return;
-    const frame = requestAnimationFrame(() => {
-      const button = processRef.current?.querySelector<HTMLButtonElement>(`[data-run-page="${lastDirectionRef.current}"]`);
-      const transcript = processRef.current?.closest(".pi-transcript");
-      if (!button || !transcript) return;
-      const bounds = transcript.getBoundingClientRect(), box = button.getBoundingClientRect();
-      // A result may only update an already visible tool card. If this adds no
-      // scrollable height, continue until the requested edge leaves the view.
-      if (box.bottom > bounds.top && box.top < bounds.bottom - 80) void load(lastDirectionRef.current);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [expanded, loading, error, detail?.start, detail?.end]);
+    if (!expanded || !turn.run) return;
+    let mounted = true;
+    setLoading(!detail); setError("");
+    void history.data.loadRun(history.sessionId, turn.run.id).catch(error => {
+      if (mounted) setError(error instanceof Error ? error.message : String(error));
+    }).finally(() => { if (mounted) setLoading(false); });
+    return () => { mounted = false; };
+  }, [expanded, turn.run?.id, turn.run?.lastEntryId, history.data, history.sessionId, history.generation, Boolean(detail), retry]);
   const nonUserMessageProps = {
     toolResults: props.toolResults,
     onFork: props.onFork,
@@ -1524,8 +1485,8 @@ const Turn = memo(function Turn(props: {
             />
             <ChevronRight className="pi-disclosure" size={14} />
           </button>
-          {expanded && <div ref={processRef} className="pi-turn-process-body" data-run-start={detail?.start} data-run-end={detail?.end}>
-            {detail?.older && <button className="pi-history-more" data-run-page="older" type="button" disabled={loading} aria-busy={loading} onClick={() => void load("older")}>{loading && <LoaderCircle className="pi-loading-spinner" size={13} />}{loading ? "正在加载过程…" : "查看更早的过程"}</button>}
+          {expanded && <div className="pi-turn-process-body" data-run-start={detail?.start} data-run-end={detail?.end}>
+            {detail?.older && <GapRow runId={turn.id} direction="older" interval={detail} />}
             <RunningTurnContext.Provider value={running}>
               {processMessages.map(({ message, entryId }, index) => <Message {...(message.role === "user" ? userMessageProps : nonUserMessageProps)}
                 key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
@@ -1543,8 +1504,8 @@ const Turn = memo(function Turn(props: {
               )}
             </RunningTurnContext.Provider>
             {loading && !detail && <div className="pi-process-loading" role="status"><LoaderCircle className="pi-loading-spinner" size={14} />正在加载过程…</div>}
-            {error && <button className="pi-history-more is-error" type="button" onClick={() => void load(lastDirectionRef.current)}>加载失败，点击重试</button>}
-            {(detail?.newer || detail?.latestAvailable || running && detail && !detail.following) && <button className="pi-history-more" data-run-page="newer" type="button" disabled={loading} aria-busy={loading} onClick={() => void load("newer")}>{loading && <LoaderCircle className="pi-loading-spinner" size={13} />}{loading ? "正在加载过程…" : "查看后续过程"}</button>}
+            {error && <button className="pi-history-more is-error" type="button" onClick={() => setRetry(value => value + 1)}>加载失败，点击重试</button>}
+            {detail && hasNewer(detail) && <GapRow runId={turn.id} direction="newer" interval={detail} />}
             {props.compacting && <CompactionStatus />}
           </div>}
         </div>
@@ -1646,113 +1607,23 @@ function MessageListContent({
     translate: onTranslateThinking,
     viewportRef: transcriptRef,
   });
-  const turnRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const messageAnchorsRef = useRef<MessageAnchorsHandle>(null);
-  const atBottomRef = useRef(true);
-  const initializedScrollRef = useRef(false);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-  const [activeAnchorIndex, setActiveAnchorIndex] = useState(0);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
-  const [loadingHistory, setLoadingHistory] = useState(false);
-  const loadingHistoryRef = useRef(false);
   const currentWindowRef = useRef(historyWindow);
   currentWindowRef.current = historyWindow;
-  const lastAssistantMessageId = data.session(sessionId)?.metadata.info.lastAssistantMessageId;
-  const markedReadKeyRef = useRef("");
-  useLayoutEffect(() => {
-    const transcript = transcriptRef.current;
-    if (!transcript || !lastAssistantMessageId) return;
-    const readKey = `${sessionId}\0${lastAssistantMessageId}`;
-    if (markedReadKeyRef.current === readKey) return;
-    let frame = 0;
-    const check = () => {
-      if (markedReadKeyRef.current === readKey) return;
-      const window = currentWindowRef.current;
-      if (document.visibilityState === "visible" && document.hasFocus() && initializedScrollRef.current
-        && atBottomRef.current && window?.following && !window.latestAvailable && !window.preview
-        && data.containsEntry(sessionId, lastAssistantMessageId)) {
-        markedReadKeyRef.current = readKey;
-        data.markRead(sessionId);
-      }
-    };
-    const schedule = () => {
-      if (markedReadKeyRef.current === readKey) return;
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(check);
-    };
-    transcript.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("focus", schedule);
-    document.addEventListener("visibilitychange", schedule);
-    schedule();
-    return () => {
-      cancelAnimationFrame(frame);
-      transcript.removeEventListener("scroll", schedule);
-      window.removeEventListener("focus", schedule);
-      document.removeEventListener("visibilitychange", schedule);
-    };
-  }, [data, sessionId, lastAssistantMessageId, historyWindow]);
   const scrollScope = JSON.stringify([sessionId, historyWindow?.version.generation ?? ""]);
-  const pendingScrollRef = useRef<{ scope: string; position: ScrollPosition } | null>(null);
-  const scrollNavigationRef = useRef<{ entryId: string; destination?: number } | null>(null);
-  const historyRequestRef = useRef(0);
-  const stablePositionRef = useRef<ScrollPosition | null>(null);
-  const previousScrollTopRef = useRef(0);
   const toolCalls = useContext(ToolCallsContext);
   const prevTurnsRef = useRef<Map<string, ConversationTurn>>(new Map());
-  const { turns, leading } = useMemo(() => {
-    const rawTurns: ConversationTurn[] = [];
-    const nextLeading: IndexedMessage[] = [];
-    const generation = historyWindow?.version.generation ?? "";
-    const messagesByID = new Map(messages.map((message, index) => [entryIds[index], message]));
-    const covered = new Set<string>();
-    for (const run of historyWindow?.pages.flatMap((page) => page.runs) ?? []) {
-      const header = messagesByID.get(run.header.id);
-      if (!header) continue;
-      covered.add(run.header.id);
-      if (run.result) covered.add(run.result.id);
-      const detail = data.runDetails(sessionId, run.id);
-      const tail = (detail?.pages.flatMap((page) => page.items) ?? []).flatMap((item) => {
-        covered.add(item.node.id);
-        const message = data.messageFor(sessionId, generation, item);
-        return message && item.node.id !== run.header.id ? [{ message, entryId: item.node.id }] : [];
-      });
-      const final = run.result && messagesByID.get(run.result.id);
-      rawTurns.push({ id: run.id, run, detail, anchor: { message: header, entryId: run.header.id }, tail,
-        result: final && run.result ? { message: final, entryId: run.result.id } : undefined });
-    }
-    // Only unsettled live messages need provisional groups. Durable boundaries
-    // and final answers always come from the complete core read projection.
-    for (let index = 0; index < messages.length; index++) {
-      const entryId = entryIds[index], message = messages[index]!;
-      if (entryId && covered.has(entryId)) continue;
-      const item = { message, entryId, pending: true };
-      if (message.role === "user") rawTurns.push({ id: entryId || String(message.id ?? `live-${index}`), anchor: item, tail: [] });
-      else if (rawTurns.length) {
-        const turn = rawTurns.at(-1)!;
-        if (!turn.run || data.runFollowsLive(sessionId, turn.run.id)) turn.tail.push(item);
-      }
-      else nextLeading.push(item);
-    }
-    const nextCache = new Map<string, ConversationTurn>();
-    const nextTurns = rawTurns.map((candidate) => {
-      const previous = prevTurnsRef.current.get(candidate.id);
-      const stable = previous && sameTurn(previous, candidate) ? previous : candidate;
-      nextCache.set(stable.id, stable);
-      return stable;
-    });
-    prevTurnsRef.current = nextCache;
-    return { turns: nextTurns, leading: nextLeading };
+  const { turns, leading, activeTurnIndex, followsLive, connected } = useMemo(() => {
+    const projection = projectTimeline(data, sessionId, historyWindow, messages, entryIds, prevTurnsRef.current);
+    prevTurnsRef.current = projection.cache;
+    return projection;
   }, [data, sessionId, historyWindow, messages, entryIds, dataRevision]);
-  const turnsRef = useRef(turns);
-  turnsRef.current = turns;
-  const hasProcessPaginationRef = useRef(false);
-  hasProcessPaginationRef.current = turns.some((turn) => Boolean(
-    turn.detail && (turn.detail.older || turn.detail.newer || turn.detail.latestAvailable || !turn.detail.following),
-  ));
-  const activeTurnIndex = historyWindow && (historyWindow.end < historyWindow.total || historyWindow.preview || historyWindow.latestAvailable) ? -1 : turns.length - 1;
-  const activeRun = turns[activeTurnIndex]?.run;
-  const followsLive = historyWindow?.following !== false
-    && (turns.length === 0 || activeTurnIndex >= 0 && (!activeRun || data.runFollowsLive(sessionId, activeRun.id)));
+  const {
+    turnRefs, messageAnchorsRef, anchors, activeAnchorIndex, anchorGestures, interruptNavigation,
+    gaps, loadingHistory, capture, restoreAfterRender, prepareExpansion, pauseFollowing,
+    pinBottomIfFollowing, showScrollToBottom, jumpToLatest,
+  } = useTimelineViewport({ data, sessionId, scrollScope, historyWindow, turns, connected, stageRef, transcriptRef,
+    mobile, anchorsEnabled, onLoadHistory });
   const prevToolResultsRef = useRef<Map<string, AgentMessage>>(EMPTY_TOOL_RESULTS);
   const toolResults = useMemo(() => {
     const next = new Map<string, AgentMessage>();
@@ -1780,12 +1651,6 @@ function MessageListContent({
     prevToolResultsRef.current = stable;
     return stable;
   }, [messages, turns, followsLive, toolProgress]);
-  const anchors = data.navigation(sessionId)?.items ?? [];
-  const anchorIndices = useMemo(() => new Map(anchors.map((anchor, index) => [anchor.id, index])), [anchors]);
-  const anchorIndexRef = useRef(anchorIndices);
-  anchorIndexRef.current = anchorIndices;
-
-
   const retainedEditingEntry = data.editing.get(scrollScope) ?? null;
   useEffect(() => { setEditingEntryId(retainedEditingEntry); }, [retainedEditingEntry]);
 
@@ -1824,349 +1689,17 @@ function MessageListContent({
     setEditingEntryId(null);
   }, [data, sessionId, scrollScope]);
 
-  const capturePosition = (): ScrollPosition => {
-    const transcript = transcriptRef.current;
-    const bottom = atBottomRef.current && currentWindowRef.current?.following !== false;
-    if (!transcript || bottom) return { entryId: "", offset: 0, bottom: true };
-    return captureTranscriptPosition(transcript, false);
-  };
-
-  const restorePosition = (position: ScrollPosition): boolean => {
-    const transcript = transcriptRef.current;
-    if (!transcript || !restoreTranscriptPosition(transcript, position)) return false;
-    atBottomRef.current = position.bottom && currentWindowRef.current?.following !== false;
-    return true;
-  };
-
-  const restorePendingPosition = () => {
-    if (loadingHistoryRef.current) return;
-    const pending = pendingScrollRef.current;
-    if (!pending) return;
-    if (pending.scope !== scrollScope) { pendingScrollRef.current = null; return; }
-    if (!restorePosition(pending.position)) return;
-    pendingScrollRef.current = null;
-    const position = capturePosition();
-    stablePositionRef.current = position;
-    data.scroll.set(scrollScope, position);
-    data.lastScroll.set(sessionId, position);
-    previousScrollTopRef.current = transcriptRef.current?.scrollTop ?? 0;
-  };
-
-  const restoreNavigation = (): boolean => {
-    const navigation = scrollNavigationRef.current, transcript = transcriptRef.current;
-    if (!navigation || !transcript) return false;
-    const target = [...transcript.querySelectorAll<HTMLElement>("[data-entry-id]")].find((element) => element.dataset.entryId === navigation.entryId);
-    if (!target) return true;
-    const destination = Math.min(transcript.scrollHeight - transcript.clientHeight,
-      Math.max(0, target.getBoundingClientRect().top - transcript.getBoundingClientRect().top + transcript.scrollTop - 20));
-    if (navigation.destination === undefined || Math.abs(navigation.destination - destination) > 0.5) {
-      navigation.destination = destination;
-      transcript.scrollTo({ top: destination, behavior: "smooth" });
-    }
-    if (Math.abs(transcript.scrollTop - destination) < 1) scrollNavigationRef.current = null;
-    return true;
-  };
-
-  const restoreAfterRender = (position: ScrollPosition | null) => {
-    if (!initializedScrollRef.current) return;
-    if (pendingScrollRef.current) { restorePendingPosition(); return; }
-    if (restoreNavigation()) return;
-    if (!position || !restorePosition(position)) return;
-    const current = capturePosition();
-    stablePositionRef.current = current;
-    data.scroll.set(scrollScope, current);
-    data.lastScroll.set(sessionId, current);
-    previousScrollTopRef.current = transcriptRef.current?.scrollTop ?? 0;
-  };
-
-  const loadHistory = async (direction: "older" | "newer" | "latest", aroundId?: string) => {
-    if (loadingHistoryRef.current && direction !== "latest" && !aroundId) return;
-    const request = ++historyRequestRef.current;
-    loadingHistoryRef.current = true;
-    setLoadingHistory(true);
-    scrollNavigationRef.current = null;
-    pendingScrollRef.current = direction === "latest" || aroundId
-      ? { scope: scrollScope, position: aroundId ? { entryId: aroundId, offset: 24, bottom: false } : { entryId: "", offset: 0, bottom: true } }
-      : null;
-    atBottomRef.current = false;
-    try {
-      await onLoadHistory(direction, aroundId);
-      if (request === historyRequestRef.current && aroundId && !data.containsEntry(sessionId, aroundId)) pendingScrollRef.current = null;
-    } catch { if (request === historyRequestRef.current) pendingScrollRef.current = null; }
-    finally {
-      if (request === historyRequestRef.current) { loadingHistoryRef.current = false; setLoadingHistory(false); }
-    }
-  };
-  const loadProcess = useCallback(async (runId: string, direction: "initial" | "older" | "newer") => {
-    if (direction !== "initial" && (pendingScrollRef.current || scrollNavigationRef.current)) return false;
-    const request = historyRequestRef.current;
-    if (direction !== "initial") atBottomRef.current = false;
-    await data.loadRun(sessionId, runId, direction);
-    return request === historyRequestRef.current;
-  }, [data, sessionId]);
-
-  const prepareExpansion = useCallback((runId: string) => {
-    const transcript = transcriptRef.current;
-    const summary = transcript && [...transcript.querySelectorAll<HTMLElement>("[data-run-summary]")].find((element) => element.dataset.runSummary === runId);
-    if (!transcript || !summary) return;
-    atBottomRef.current = false;
-    stablePositionRef.current = { entryId: runId, target: "process", offset: summary.getBoundingClientRect().top - transcript.getBoundingClientRect().top, bottom: false };
-  }, []);
-
-  const pinBottomIfFollowing = useCallback(() => {
-    const transcript = transcriptRef.current;
-    if (!transcript || !atBottomRef.current) return;
-    if (transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 0.5) {
-      transcript.scrollTop = transcript.scrollHeight;
-      previousScrollTopRef.current = transcript.scrollTop;
-    }
-  }, []);
-
-  const loadHistoryRef = useRef(loadHistory);
-  loadHistoryRef.current = loadHistory;
-  const anchorsEnabledRef = useRef(anchorsEnabled);
-  anchorsEnabledRef.current = anchorsEnabled;
-  const anchorSyncFrameRef = useRef<number | null>(null);
-
-  const measureActiveAnchorIndex = () => {
-    const transcript = transcriptRef.current;
-    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return;
-    if (!anchorsEnabledRef.current || anchorIndexRef.current.size === 0) return;
-    const currentTurns = turnsRef.current;
-    const count = currentTurns.length;
-    if (count === 0) return;
-    const focus = transcript.getBoundingClientRect().top + transcript.clientHeight * 0.28;
-    let lo = 0;
-    let hi = count - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      const element = turnRefs.current[mid];
-      if (!element || element.getBoundingClientRect().top < focus) lo = mid + 1;
-      else hi = mid;
-    }
-    let nearest = 0;
-    let distance = Number.POSITIVE_INFINITY;
-    for (const candidate of [lo - 1, lo, lo + 1]) {
-      if (candidate < 0 || candidate >= count) continue;
-      const element = turnRefs.current[candidate];
-      if (!element) continue;
-      const nextDistance = Math.abs(element.getBoundingClientRect().top - focus);
-      if (nextDistance < distance) {
-        distance = nextDistance;
-        nearest = anchorIndexRef.current.get(currentTurns[candidate]?.anchor.entryId ?? "") ?? nearest;
-      }
-    }
-    setActiveAnchorIndex((prev) => (prev === nearest ? prev : nearest));
-  };
-
-  const scheduleMeasureActiveAnchorIndex = () => {
-    if (!anchorsEnabledRef.current || anchorIndexRef.current.size === 0) return;
-    if (anchorSyncFrameRef.current !== null) return;
-    anchorSyncFrameRef.current = window.requestAnimationFrame(() => {
-      anchorSyncFrameRef.current = null;
-      measureActiveAnchorIndex();
-    });
-  };
-
-  useEffect(() => () => {
-    if (anchorSyncFrameRef.current !== null) {
-      window.cancelAnimationFrame(anchorSyncFrameRef.current);
-      anchorSyncFrameRef.current = null;
-    }
-  }, []);
-
-  const syncActiveAnchor = (immediate = false): ScrollPosition | null => {
-    const transcript = transcriptRef.current;
-    // Initial DOM geometry is not a saved browsing position. Restore the
-    // viewport before observations are allowed to overwrite its cache.
-    if (!transcript || !initializedScrollRef.current || pendingScrollRef.current) return null;
-    atBottomRef.current = atBottomRef.current && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96 && currentWindowRef.current?.following !== false;
-    const position = capturePosition();
-    stablePositionRef.current = position;
-    data.scroll.set(scrollScope, position);
-    data.lastScroll.set(sessionId, position);
-    const nextShowScrollToBottom = !atBottomRef.current;
-    setShowScrollToBottom((prev) => (prev === nextShowScrollToBottom ? prev : nextShowScrollToBottom));
-    if (immediate) {
-      if (anchorSyncFrameRef.current !== null) {
-        window.cancelAnimationFrame(anchorSyncFrameRef.current);
-        anchorSyncFrameRef.current = null;
-      }
-      measureActiveAnchorIndex();
-    } else {
-      scheduleMeasureActiveAnchorIndex();
-    }
-    return position;
-  };
-
-  const scrollToAnchor = (index: number) => {
-    const transcript = transcriptRef.current, anchor = anchors[index];
-    if (!transcript || !anchor) return;
-    const target = [...transcript.querySelectorAll<HTMLElement>("[data-entry-id]")].find((element) => element.dataset.entryId === anchor.id);
-    setActiveAnchorIndex(index);
-    if (!target) { void loadHistory("latest", anchor.id); return; }
-    historyRequestRef.current++;
-    pendingScrollRef.current = null;
-    loadingHistoryRef.current = false; setLoadingHistory(false);
-    atBottomRef.current = false;
-    scrollNavigationRef.current = { entryId: anchor.id };
-    // Commit the new reading window before starting the animation. Removing a
-    // live tail can otherwise clamp scrollTop and cancel an in-progress scroll.
-    data.browseHistory(sessionId);
-  };
-
-  const interruptNavigation = () => {
-    if (!scrollNavigationRef.current && !pendingScrollRef.current) return;
-    scrollNavigationRef.current = null;
-    pendingScrollRef.current = null;
-    historyRequestRef.current++;
-    data.cancelHistoryNavigation(sessionId);
-    loadingHistoryRef.current = false;
-    setLoadingHistory(false);
-    const transcript = transcriptRef.current;
-    if (transcript) transcript.scrollTo({ top: transcript.scrollTop, behavior: "instant" });
-  };
-
-  const focused = data.focusedEntry(sessionId);
-  useLayoutEffect(() => {
-    if (!focused || focused.entryId) return;
-    pendingScrollRef.current = null;
-    scrollNavigationRef.current = null;
-    atBottomRef.current = true;
-    if (transcriptRef.current) transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
-    stablePositionRef.current = { entryId: "", offset: 0, bottom: true };
-    setShowScrollToBottom(false);
-  }, [focused?.serial]);
-
-  useLayoutEffect(() => { syncActiveAnchor(true); }, [anchors.length]);
-
-  const anchorGestures = useAnchorGestures({
-    navigatorRef: messageAnchorsRef, mobile, enabled: anchorsEnabled,
-    itemCount: anchors.length, activeIndex: activeAnchorIndex, scope: scrollScope, onSelect: scrollToAnchor,
-  });
-
-  useLayoutEffect(() => {
-    const transcript = transcriptRef.current;
-    if (!transcript) return;
-    const saved = data.scroll.get(scrollScope) ?? data.lastScroll.get(sessionId);
-    if (!saved || !restorePosition(saved)) {
-      transcript.scrollTop = transcript.scrollHeight;
-      atBottomRef.current = currentWindowRef.current?.following !== false;
-      if (saved?.entryId) {
-        pendingScrollRef.current = { scope: scrollScope, position: saved };
-        void data.pageHistory(sessionId, "latest", saved.entryId).catch(() => { pendingScrollRef.current = null; });
-      }
-    }
-    setShowScrollToBottom(false);
-    setActiveAnchorIndex(Math.max(0, anchors.length - 1));
-    initializedScrollRef.current = true;
-    previousScrollTopRef.current = transcript.scrollTop;
-    syncActiveAnchor(true);
-    const frame = requestAnimationFrame(() => {
-      if (saved) restorePosition(saved);
-      else transcript.scrollTop = transcript.scrollHeight;
-      previousScrollTopRef.current = transcript.scrollTop;
-      syncActiveAnchor(true);
-    });
-    return () => { initializedScrollRef.current = false; cancelAnimationFrame(frame); };
-  }, [scrollScope]);
-
-  useLayoutEffect(restorePendingPosition);
-
-  useLayoutEffect(() => {
-    pinBottomIfFollowing();
-  }, [messages.length, pendingMessages.length, hasStreaming, busy, compacting, pinBottomIfFollowing]);
-
-  // The history owner can change while this conversation is already visible.
-  // Measure its composer and restore the viewport before the remounted list paints.
-  useLayoutEffect(() => {
-    const transcript = transcriptRef.current;
-    if (!transcript) return;
-    const composer = stageRef.current?.closest(".pi-conversation")?.querySelector(".pi-composer-wrap");
-    let lastComposerHeight = -1;
-    let lastViewportHeight = transcript.clientHeight;
-    const updateComposerHeight = () => {
-      if (!composer) return;
-      const height = composer.getBoundingClientRect().height;
-      if (Math.abs(height - lastComposerHeight) < 0.5) return;
-      lastComposerHeight = height;
-      stageRef.current?.style.setProperty("--pi-composer-height", `${height}px`);
-    };
-    const onScroll = () => {
-      if (!initializedScrollRef.current) return;
-      const pending = pendingScrollRef.current;
-      if (pending) return;
-      const upwards = transcript.scrollTop < previousScrollTopRef.current;
-      const downwards = transcript.scrollTop > previousScrollTopRef.current;
-      previousScrollTopRef.current = transcript.scrollTop;
-      if (upwards) atBottomRef.current = false;
-      else if (downwards && !scrollNavigationRef.current) atBottomRef.current = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
-      const position = syncActiveAnchor();
-      if (restoreNavigation()) return;
-      if (loadingHistoryRef.current) return;
-      if ((upwards || downwards) && hasProcessPaginationRef.current) {
-        const processButtons = [...transcript.querySelectorAll<HTMLButtonElement>(`[data-run-page="${upwards ? "older" : "newer"}"]:not(:disabled)`)];
-        if (processButtons.length > 0) {
-          const bounds = transcript.getBoundingClientRect();
-          const reading = position && !position.bottom ? position : captureTranscriptPosition(transcript, false);
-          const readingElement = transcriptPositionTarget(transcript, reading);
-          const readingProcess = readingElement?.closest(".pi-turn-process-body");
-          const processPage = processButtons.find((button) => {
-            const box = button.getBoundingClientRect();
-            return button.closest(".pi-turn-process-body") === readingProcess && box.bottom > bounds.top - 100 && box.top < bounds.bottom + 100;
-          });
-          if (processPage) { processPage.click(); return; }
-        }
-      }
-      const window = currentWindowRef.current;
-      if (upwards && transcript.scrollTop < 320 && window?.older) void loadHistoryRef.current("older");
-      else if (downwards && transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 320 && window && !window.following) {
-        if (window.newer || window.end < window.total || window.latestAvailable && !window.preview) void loadHistoryRef.current("newer");
-      }
-    };
-    const onResize = (entries?: ResizeObserverEntry[]) => {
-      if (!entries || (composer && entries.some((entry) => entry.target === composer))) {
-        updateComposerHeight();
-      }
-      restorePendingPosition();
-      if (restoreNavigation()) return;
-      let movedScroll = false;
-      if (atBottomRef.current) {
-        if (transcript.scrollHeight - transcript.clientHeight - transcript.scrollTop > 0.5) {
-          transcript.scrollTop = transcript.scrollHeight;
-          movedScroll = true;
-        }
-      } else if (!pendingScrollRef.current && stablePositionRef.current) {
-        const beforeTop = transcript.scrollTop;
-        restorePosition(stablePositionRef.current);
-        movedScroll = Math.abs(transcript.scrollTop - beforeTop) > 0.5;
-      }
-      const viewportHeight = transcript.clientHeight;
-      const viewportHeightChanged = Math.abs(viewportHeight - lastViewportHeight) >= 0.5;
-      lastViewportHeight = viewportHeight;
-      previousScrollTopRef.current = transcript.scrollTop;
-      if (!loadingHistoryRef.current && !pendingScrollRef.current && (atBottomRef.current || movedScroll || viewportHeightChanged || !stablePositionRef.current)) {
-        syncActiveAnchor();
-      }
-    };
-    transcript.addEventListener("scroll", onScroll, { passive: true });
-    const observer = new ResizeObserver(onResize);
-    observer.observe(transcript);
-    if (transcript.firstElementChild) observer.observe(transcript.firstElementChild);
-    if (composer) observer.observe(composer);
-    onResize();
-    return () => {
-      transcript.removeEventListener("scroll", onScroll);
-      observer.disconnect();
-    };
-  }, [turns.length, scrollScope]);
-
   return (
     <div
       ref={stageRef}
       className="pi-message-stage"
       onPointerDownCapture={(event) => { interruptNavigation(); anchorGestures.onPointerDownCapture(event); }}
       onWheelCapture={interruptNavigation}
+      onClickCapture={(event) => {
+        if ((event.target as Element).closest('.pi-transcript [aria-expanded="false"], .pi-transcript details:not([open]) > summary, .pi-transcript [data-expand-image]')) {
+          pauseFollowing();
+        }
+      }}
       onKeyDownCapture={(event) => {
         if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)
           && !(event.target as Element).closest("input, textarea, [contenteditable]")) interruptNavigation();
@@ -2177,9 +1710,10 @@ function MessageListContent({
     >
       <div className="pi-transcript-scroll pi-overlay-scroll-host">
         <ThinkingTranslationContext.Provider value={thinkingTranslation}>
-        <TranscriptViewport viewportRef={transcriptRef} start={historyWindow?.start} end={historyWindow?.end} loading={loadingHistory}
-          capture={() => initializedScrollRef.current ? capturePosition() : null} restore={restoreAfterRender}>
-            {historyWindow?.older && <button className="pi-history-more" type="button" disabled={loadingHistory} onClick={() => void loadHistory("older")}>查看更早的对话</button>}
+          <TimelineGaps.Provider value={gaps}>
+          <TranscriptViewport viewportRef={transcriptRef} start={historyWindow?.start} end={historyWindow?.end} loading={loadingHistory}
+            capture={capture} restore={restoreAfterRender}>
+            {historyWindow?.older && <GapRow direction="older" interval={historyWindow} />}
             {leading.map(({ message, entryId }, index) => {
               const isEditingMessage = Boolean(onEdit) && editingEntryId === entryId;
               const needsBusyEditGate = message.role === "user" && !messageText(message);
@@ -2220,7 +1754,7 @@ function MessageListContent({
                     turn={turn}
                     toolResults={turn.tail.length > 0 || index === activeTurnIndex ? toolResults : EMPTY_TOOL_RESULTS}
                     hasStreaming={index === activeTurnIndex && hasStreaming}
-                    followsLive={!turn.run || data.runFollowsLive(sessionId, turn.run.id)}
+                    followsLive={turn.followsLive}
                     busy={isActiveTurnBusy({
                       isActiveTurn: index === activeTurnIndex,
                       busy,
@@ -2234,7 +1768,6 @@ function MessageListContent({
                     compacting={index === activeTurnIndex && compacting}
                     active={index === activeTurnIndex}
                     onStreamingUpdate={pinBottomIfFollowing}
-                    onLoadProcess={loadProcess}
                     onExpand={prepareExpansion}
                     onFork={onFork}
                     forkableEntryId={forkableEntryId}
@@ -2281,8 +1814,9 @@ function MessageListContent({
                 onOpenTerminal={onOpenTerminal}
               />
             ))}
-            {(historyWindow?.newer || historyWindow?.latestAvailable && !historyWindow.preview) && <button className="pi-history-more" type="button" disabled={loadingHistory} onClick={() => void loadHistory("newer")}>查看后续对话</button>}
-        </TranscriptViewport>
+            {historyWindow && hasNewer(historyWindow) && <GapRow direction="newer" interval={historyWindow} />}
+          </TranscriptViewport>
+          </TimelineGaps.Provider>
         </ThinkingTranslationContext.Provider>
         <ThinkingTranslationMenu controller={thinkingTranslation} />
         <OverlayScrollbar viewportRef={transcriptRef} />
@@ -2294,18 +1828,7 @@ function MessageListContent({
             aria-label="回到底部"
             title="回到底部"
             data-swipe-ignore
-            onClick={() => {
-              const transcript = transcriptRef.current;
-              if (!transcript) return;
-              if (currentWindowRef.current?.following === false || currentWindowRef.current?.latestAvailable || !followsLive) {
-                void loadHistory("latest");
-                return;
-              }
-              atBottomRef.current = true;
-              transcript.scrollTop = transcript.scrollHeight;
-              setShowScrollToBottom(false);
-              syncActiveAnchor(true);
-            }}
+            onClick={jumpToLatest}
           >
             <ArrowDown size={18} />
           </button>
