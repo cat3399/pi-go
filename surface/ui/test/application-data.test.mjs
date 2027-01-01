@@ -797,6 +797,137 @@ test("cached early and late process pages stay separate until adjacent history f
   assert.equal(store.runDetails("one", "n1").start, 0);
 });
 
+test("jumping back after a live append reads only the delta, then revisits both directions from memory", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 5000; client.setLog(1000);
+  await store.loadSession("one");
+  const release = store.watchRun("one", "n1");
+  const page = direction => store.loadRun("one", "n1", direction);
+  const detail = () => store.runDetails("one", "n1");
+  const reads = () => client.calls.filter(c => c.kind === "history");
+  await page("initial");
+  for (let i = 0; i < 4; i++) await page("older");
+  const start = detail().start;
+  assert.equal(start, 360);
+  assert.ok(detail().end < 1000, "the DOM window no longer contains the latest page");
+  client.setLog(1001); await store.loadSession("one", true);
+  const count = reads().length;
+  await store.pageHistory("one", "latest");
+  assert.deepEqual(reads().slice(count).map(c => c.query.afterId), ["n1000"], "only download new records");
+  assert.equal(detail().end, 1001);
+  for (let i = 0; i < 4; i++) {
+    await store.warmPage("one", detail().older, "n1");
+    await page("older");
+  }
+  assert.equal(detail().start, start);
+  assert.ok(detail().end - start <= 384, "retained history is not mounted in full");
+  for (let i = 0; i < 6 && hasNewer(detail()); i++) await page("newer");
+  assert.equal(detail().end, 1001);
+  assert.equal(store.runFollowsLive("one", "n1"), true);
+  assert.equal(reads().length, count + 1, "revisiting cached positions must not fetch the opposite cursor");
+  release();
+});
+
+test("different cursors on an overlapping page reuse the covered prefix and suffix without duplicates", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 5000; client.setLog(1000);
+  await store.loadSession("one");
+  await store.loadRun("one", "n1");
+  await store.loadRun("one", "n1", "older");
+  const count = client.calls.length;
+  await store.loadRun("one", "n1", "initial", "n922");
+  assert.equal(store.runDetails("one", "n1").end, 922);
+  await store.loadRun("one", "n1", "older");
+  await store.loadRun("one", "n1", "newer");
+  const detail = store.runDetails("one", "n1");
+  assert.equal(client.calls.length, count);
+  assert.deepEqual([detail.start, detail.end, detail.total], [744, 1000, 1000]);
+  assert.deepEqual(detail.pages.flatMap(page => page.items.map(item => item.node.id)),
+    Array.from({ length: 256 }, (_, i) => `n${745 + i}`));
+});
+
+test("overview pages are reusable across a live append and a return trip", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.setLog(12000); await store.loadSession("one");
+  const page = direction => store.pageHistory("one", direction);
+  for (let i = 0; i < 5; i++) await page("older");
+  const first = store.session("one").window.start;
+  client.setLog(12004); await store.loadSession("one", true);
+  const count = client.calls.length;
+  await page("latest");
+  for (let i = 0; i < 6 && store.session("one").window.start > first; i++) await page("older");
+  assert.equal(store.session("one").window.start, first);
+  for (let i = 0; i < 7 && hasNewer(store.session("one").window); i++) await page("newer");
+  assert.equal(store.session("one").window.end, 3001);
+  assert.equal(client.calls.length, count);
+});
+
+test("a distant retained anchor reuses the overview and cuts at the target instead of its page end", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.setLog(12000); await store.loadSession("one");
+  for (let i = 0; i < 5; i++) await store.pageHistory("one", "older");
+  await store.pageHistory("one", "latest");
+  const count = client.calls.length;
+  await store.pageHistory("one", "latest", "n9001");
+  assert.equal(store.session("one").window.end, 2251);
+  assert.equal(store.focusedEntry("one").runId, "n9001");
+  await store.pageHistory("one", "newer");
+  assert.equal(store.session("one").window.end, 2360);
+  assert.equal(client.calls.length, count);
+});
+
+test("single-entry live receipts form a contiguous in-memory batch when the reader jumps back", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 5000; client.setLog(1000); await store.loadSession("one");
+  const release = store.watchRun("one", "n1");
+  await store.loadRun("one", "n1");
+  for (let i = 1; i <= 24; i++) {
+    client.setLog(1000 + i);
+    await store.loadSession("one", true);
+  }
+  for (let i = 0; i < 4; i++) await store.loadRun("one", "n1", "older");
+  const count = client.calls.length;
+  await store.pageHistory("one", "latest");
+  const detail = store.runDetails("one", "n1");
+  assert.deepEqual(detail.pages.flatMap(p => p.items.map(item => item.node.id)),
+    Array.from({ length: 24 }, (_, i) => `n${1001 + i}`));
+  await store.loadRun("one", "n1", "older");
+  assert.equal(store.runDetails("one", "n1").start, 872);
+  assert.equal(client.calls.length, count);
+  release();
+});
+
+test("thousands of entries survive a session resource event, image pressure and a shifted live cursor", async () => {
+  const client = fakeClient(), store = new ApplicationDataStore(client);
+  client.runSize = 6000; client.setLog(5000);
+  await store.start();
+  const owner = Symbol(); store.select(owner, "one");
+  await store.loadSession("one");
+  const release = store.watchRun("one", "n1");
+  try {
+    const reads = () => client.calls.filter(c => c.kind === "history").length;
+    const back = async () => {
+      for (let i = 0; i < 24; i++) await store.loadRun("one", "n1", "older");
+    };
+    await store.loadRun("one", "n1"); await back();
+    const first = store.runDetails("one", "n1").start;
+    assert.equal(first, 1800);
+    assert.ok(store.cache.size < 100, "page retention must not duplicate 3,200 individual messages");
+    const bytes = store.cache.retainedBytes;
+    for (let i = 0; i < 32; i++) store.media.put(JSON.stringify(["image", "one", i]), "a".repeat(512 * 1024));
+    assert.ok(store.media.retainedBytes <= store.media.budget);
+    assert.equal(store.cache.retainedBytes, bytes);
+    const count = reads();
+    client.setLog(5001);
+    client.emit({ type: "session_resource", generation: "SourceA", logVersion: 5001, viewVersion: 5001 });
+    await until(() => store.session("one").window.anchorId === "n5001");
+    await store.pageHistory("one", "latest");
+    await back();
+    assert.equal(reads(), count + 1);
+    assert.equal(store.runDetails("one", "n1").start, first);
+  } finally { release(); store.select(owner, null); store.stop(); }
+});
+
 test("a completed process read after a cached-node jump only warms the cache", async () => {
   const client = fakeClient(), store = new ApplicationDataStore(client);
   client.runSize = 1200; client.setLog(2400);

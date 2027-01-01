@@ -9,7 +9,7 @@ import type { ToolEntry } from "../tool-presets";
 import { ResourceCache, retainedBytes } from "./resource-cache.ts";
 import { latestAssistantUsageInfo, type LatestAssistantUsageInfo } from "./message.ts";
 import { ReadMarkers } from "./read-markers.ts";
-
+import { presentationBudget, TimelineArchive } from "./timeline-archive.ts";
 import {
   appendHistoryPages, appendRunPages, hasNewer, makeRunWindow, makeWindow, mergeRunWindow,
   pageBytes, pageLimit, syncOverview, syncRun, trimInterval, type HistoryWindow, type RunDetailWindow,
@@ -187,6 +187,8 @@ type EventUpdateKind = "noop" | "streaming" | "throttled" | "full";
 // from Application, AgentSession and SessionManager.
 export class ApplicationDataStore {
   readonly cache: ResourceCache;
+  readonly media = new ResourceCache(24 * 1024 * 1024);
+  private readonly archive: TimelineArchive;
   readonly drafts = new Map<string, EditDraft>();
   readonly disclosures = new Map<string, boolean>();
   readonly editing = new Map<string, string>();
@@ -244,8 +246,12 @@ export class ApplicationDataStore {
     this.readMarkers.refresh(); this.rebuildSnapshot(); this.emit();
   };
 
-  constructor(client: ApplicationClient, budget?: number) {
-    this.client = client; this.cache = new ResourceCache(budget);
+  constructor(client: ApplicationClient, budget = presentationBudget("web")) {
+    this.client = client;
+    // Keep a count guard for tiny resources, but scale it with the host's
+    // budget. Indexed pages, not each constituent message, occupy LRU slots.
+    this.cache = new ResourceCache(budget, Math.max(2048, Math.floor(budget / (32 * 1024))));
+    this.archive = new TimelineArchive(this.cache);
     this.cache.pin(projectDirectoryKey);
   }
   get version(): number { return this.revision; }
@@ -984,35 +990,34 @@ export class ApplicationDataStore {
     this.invalidateConfiguration(id);
   }
 
-  // Cursor reads are immutable. Warm the ordinary resource cache (and share
-  // its in-flight promise) without selecting a window, emitting, or navigating.
+  hasCachedPage(id: string, direction: "older" | "newer", runId?: string): boolean {
+    const window = runId ? this.runDetails(id, runId) : this.session(id)?.window;
+    return !!window && this.archive.covers(window, direction);
+  }
+
+  // Prefetch consults the same range index as navigation. Otherwise merely
+  // approaching a previously read edge would re-download a shifted cursor.
   async warmPage(id: string, cursor: string, runId?: string): Promise<void> {
-    const query = { limit: pageLimit, maxBytes: pageBytes, cursor };
-    if (runId) await this.read(id, "history", { ...query, runId });
-    else await this.read(id, "runs", query);
+    const window = runId ? this.runDetails(id, runId) : this.session(id)?.window;
+    if (!window || cursor !== window.older && cursor !== window.newer) return;
+    if (this.archive.covers(window, cursor === window.older ? "older" : "newer")) return;
+    if (runId) await this.history(id, { cursor, runId });
+    else await this.runs(id, { cursor });
   }
 
   private async history(id: string, query: ReadResourceRequest): Promise<HistoryPage> {
-    const page = (await this.read(id, "history", { limit: pageLimit, maxBytes: pageBytes, ...query })).data;
-    const items = page.items.map((item) => {
-      const key = entityKey(id, page.version.generation, item.node.id);
-      const cached = this.cache.peek<AgentMessage>(key);
-      if (cached) return { ...item, message: cached };
-      if (item.message) this.cache.put(key, item.message);
-      return item;
-    });
-    return { ...page, items };
+    const request = { limit: pageLimit, maxBytes: pageBytes, ...query };
+    const page = (await this.read(id, "history", request)).data;
+    this.archive.remember(resourceKey(id, "history", request), page, query.direction ? undefined : query.afterId);
+    return page;
   }
 
   private async runs(id: string, query: ReadResourceRequest): Promise<RunsPage> {
-    const page = (await this.read(id, "runs", { limit: pageLimit, maxBytes: pageBytes, ...query })).data;
-    return { ...page, items: page.items.map((item) => {
-      if (item.projection === "answer") return item;
-      const key = entityKey(id, page.version.generation, item.node.id), cached = this.cache.peek<AgentMessage>(key);
-      if (cached) return { ...item, message: cached };
-      if (item.message) this.cache.put(key, item.message);
-      return item;
-    }) };
+    const request = { limit: pageLimit, maxBytes: pageBytes, ...query };
+    const page = (await this.read(id, "runs", request)).data;
+    if (!query.metadataOnly) this.archive.remember(resourceKey(id, "runs", request), page,
+      query.direction ? undefined : query.afterId);
+    return page;
   }
 
   async pageHistory(id: string, direction: "older" | "newer" | "latest", aroundId?: string): Promise<void> {
@@ -1027,17 +1032,25 @@ export class ApplicationDataStore {
     if (direction === "latest" || aroundId) {
       const head = value.live.active && value.live.history ? value.live.history : { ...value.metadata.version, leafId: value.metadata.leafId };
       const cached = previous.following ? previous : this.cache.peek<HistoryWindow>(tailKey(id));
-      if (!aroundId && cached && sameVersion(cached.version, head) && cached.anchorId === (head.leafId ?? "")) latest = cached;
-      try { page = latest?.pages.at(-1) ?? await this.runs(id, { at: head, leafId: head.leafId ?? "", ...(aroundId ? { aroundId } : {}) }); }
+      const current = cached && sameVersion(cached.version, head) && cached.anchorId === (head.leafId ?? "") ? cached : undefined;
+      if (!aroundId) latest = current;
+      const retained = aroundId && current ? this.archive.around(current, aroundId) : latest?.pages.at(-1);
+      try { page = retained ?? await this.runs(id, { at: head, leafId: head.leafId ?? "", ...(aroundId ? { aroundId } : {}) }); }
       catch (error) {
         if (!aroundId || !/outside the selected path|entry not found/.test(errorText(error))) throw error;
         page = await this.runs(id, { at: head, leafId: aroundId, aroundId });
         preview = true;
       }
     } else {
-      const cursor = direction === "older" ? previous.older : previous.newer;
-      if (cursor) page = await this.runs(id, { cursor });
-      else if (direction === "newer" && hasNewer(previous)) {
+      const retained = this.archive.adjacent(previous, direction);
+      const cursor = previous[direction];
+      if (retained) page = retained;
+      else if (cursor) page = await this.runs(id, { cursor });
+      else if (direction === "older" && previous.start > 0) {
+        const aroundId = previous.pages[0]?.runs[0]?.header.parentId;
+        if (!aroundId) return;
+        page = await this.runs(id, { at: previous.version, leafId: previous.anchorId, aroundId });
+      } else if (direction === "newer" && hasNewer(previous)) {
         const head = previous.preview ? { ...previous.version, leafId: previous.anchorId }
           : value.live.active && value.live.history ? value.live.history : { ...value.metadata.version, leafId: value.metadata.leafId };
         const afterId = previous.pages.at(-1)?.runs.at(-1)?.lastEntryId;
@@ -1051,9 +1064,14 @@ export class ApplicationDataStore {
     let pages: RunsPage[];
     if (direction === "latest" || aroundId) pages = latest?.pages ?? [page];
     else if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages];
-    else if (direction === "newer" && page.start <= previous.end && page.start >= previous.start) pages = appendRunPages(previous.pages, page);
+    else if (direction === "newer" && page.start === previous.end) pages = [...previous.pages, page];
+    else if (direction === "newer" && page.start < previous.end && page.start >= previous.start) pages = appendRunPages(previous.pages, page);
     else return;
-    if (direction !== "latest") pages = trimInterval(pages, direction, this.protectedEntries(id, previous.version.generation, undefined, true))!;
+    if (direction !== "latest") {
+      const visible = this.protectedEntries(id, previous.version.generation, undefined, true);
+      const measured = this.visibleEntries.has(JSON.stringify([id, previous.version.generation]));
+      pages = trimInterval(pages, direction, visible, measured ? "viewport" : "protect")!;
+    }
     const window: HistoryWindow = latest ? { ...latest } : makeWindow(pages, false);
     window.preview = preview || direction !== "latest" && previous.preview;
     if (direction !== "latest" && previous.version.log >= window.version.log) {
@@ -1124,20 +1142,38 @@ export class ApplicationDataStore {
     const query: ReadResourceRequest = { runId, at: window.version, leafId: window.anchorId };
     const work = (async () => {
       let page: HistoryPage;
-      if (aroundId) page = await this.history(id, { ...query, aroundId });
-      else if (initial && previous) {
+      let seed: HistoryPage | undefined;
+      if (aroundId) {
+        const cached = previous?.run.lastEntryId === run.lastEntryId ? this.archive.around(previous, aroundId) : undefined;
+        page = cached ?? await this.history(id, { ...query, aroundId });
+      } else if (initial && previous) {
         page = await this.history(id, { ...query, afterId: previous.pages.at(-1)?.items.at(-1)?.node.id });
       } else if ((direction === "older" || direction === "newer") && previous) {
-        const cursor = direction === "older" ? previous.older : previous.newer;
-        if (cursor) page = await this.history(id, { runId, cursor });
-        else if (direction === "newer" && hasNewer(previous)) {
+        const retained = this.archive.adjacent(previous, direction);
+        const cursor = previous[direction];
+        if (retained) page = retained;
+        else if (cursor) page = await this.history(id, { runId, cursor });
+        else if (direction === "older" && previous.start > 0) {
+          const aroundId = previous.pages[0]?.items[0]?.node.parentId;
+          if (!aroundId) return;
+          page = await this.history(id, { ...query, aroundId });
+        } else if (direction === "newer" && hasNewer(previous)) {
           page = await this.history(id, { ...query, direction: "newer", afterId: previous.pages.at(-1)?.items.at(-1)?.node.id });
           if (!page.connected) { this.invalidateSession(id); return; }
         } else return;
       } else {
         const active = run.id === window.pages.at(-1)?.runs.at(-1)?.id && window.following
           && Boolean(view.live.state?.isStreaming || view.live.state?.isPromptRunning);
-        page = await this.history(id, { ...query, direction: direction === "latest" || active ? "older" : "newer" });
+        const latest = direction === "latest" || active;
+        const cached = latest ? this.archive.tail(id, window, run) : undefined;
+        if (cached?.run?.lastEntryId === run.lastEntryId) {
+          page = { ...cached, run, version: window.version, anchorId: window.anchorId };
+        } else if (cached?.run) {
+          page = await this.history(id, { ...query, afterId: cached.run.lastEntryId });
+          if (page.connected && page.start === cached.end) seed = cached;
+        } else {
+          page = await this.history(id, { ...query, direction: latest ? "older" : "newer" });
+        }
       }
       const current = this.session(id)?.window;
       const currentRun = current?.pages.flatMap((page) => page.runs).find((run) => run.id === runId);
@@ -1147,19 +1183,20 @@ export class ApplicationDataStore {
       const coldExpansion = initial && !previous && this.visibleRuns.has(key) && !this.cache.peek(key)
         && currentRun.lastEntryId === run.lastEntryId;
       if (navigation !== (this.navigationRequests.get(id) ?? 0) && !coldExpansion) return;
-      let pages = [page];
+      let pages = seed ? appendHistoryPages([seed], page) : [page];
       const extending = !aroundId && previous && (direction === "older" || direction === "newer");
       if (extending) {
         if (this.cache.peek<RunDetailWindow>(key)?.pages !== previous.pages) return;
         if (direction === "older" && page.end === previous.start) pages = [page, ...previous.pages];
-        else if (direction === "newer" && page.start === previous.end) pages = appendHistoryPages(previous.pages, page);
+        else if (direction === "newer" && page.start === previous.end) pages = [...previous.pages, page];
         else return;
         const visible = this.protectedEntries(id, window.version.generation, runId, true);
         const reading = this.scroll.get(scope)?.entryId;
         // If the reader moved to the opposite edge in flight, only warm the
         // cache. Otherwise make room for a short page without losing the reader.
         const moved = reading && !initialReading?.has(reading) && visible.has(reading);
-        const retained = trimInterval(pages, direction, visible, moved ? "defer" : "protect");
+        const policy = moved ? "defer" : this.visibleEntries.has(scope) ? "viewport" : "protect";
+        const retained = trimInterval(pages, direction, visible, policy);
         // Initial runway may grow backwards but can never displace the live
         // edge or the previous tail that a user just started reading.
         if (!retained || prime && retained.at(-1) !== previous.pages.at(-1)) return;
@@ -1199,7 +1236,8 @@ export class ApplicationDataStore {
 
   messageFor(id: string, generation: string, item: HistoryItem): AgentMessage | undefined {
     if (item.projection === "answer") return item.message;
-    return this.cache.peek<AgentMessage>(entityKey(id, generation, item.node.id)) ?? item.message;
+    return this.cache.peek<AgentMessage>(entityKey(id, generation, item.node.id)) ?? item.message
+      ?? (item.node.role ? this.archive.message(id, generation, item.node.id) : undefined);
   }
 
   latestUsage(id: string): LatestAssistantUsageInfo | null {
@@ -1294,6 +1332,7 @@ export class ApplicationDataStore {
     this.patchSummary(id, null);
     this.streamingMessages.delete(id);
     this.cache.forget((key) => JSON.parse(key)[1] === id);
+    this.media.forget((key) => JSON.parse(key)[1] === id);
     this.cache.put(JSON.stringify(["missing", id]), true);
     this.dirtySessions.delete(id);
     this.summaryReads.delete(id);
@@ -1351,7 +1390,9 @@ export class ApplicationDataStore {
         this.summaryReads.add(id);
         if (!head || version.generation !== head.generation || version.log > head.log || event.uncertain) this.cache.invalidate((key) => {
           const parts = JSON.parse(key);
-          return parts[0] === "session" && parts[1] === id && (parts[2] === "nodes" || parts[2] === "runs") && !String(parts[3]).includes('"cursor"');
+          // Appending does not invalidate an overview read at a fixed snapshot.
+          if (parts[0] !== "session" || parts[1] !== id || String(parts[3]).includes('"cursor"')) return false;
+          return parts[2] === "nodes" || parts[2] === "runs" && (event.uncertain === true || !String(parts[3]).includes('"at"'));
         });
         this.cache.invalidate(JSON.stringify(["configuration", "stats", id]));
         this.cache.invalidate(applicationKey("overview"));
@@ -1637,8 +1678,8 @@ export class ApplicationDataStore {
 }
 
 const stores = new WeakMap<ApplicationClient, ApplicationDataStore>();
-export function applicationDataFor(client: ApplicationClient): ApplicationDataStore {
+export function applicationDataFor(client: ApplicationClient, host: "mobile" | "desktop" | "web" = "web"): ApplicationDataStore {
   let store = stores.get(client);
-  if (!store) { store = new ApplicationDataStore(client); stores.set(client, store); }
+  if (!store) { store = new ApplicationDataStore(client, presentationBudget(host)); stores.set(client, store); }
   return store;
 }

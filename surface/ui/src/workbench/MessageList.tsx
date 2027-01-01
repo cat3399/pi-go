@@ -1486,7 +1486,7 @@ const Turn = memo(function Turn(props: {
             <ChevronRight className="pi-disclosure" size={14} />
           </button>
           {expanded && <div className="pi-turn-process-body" data-run-start={detail?.start} data-run-end={detail?.end}>
-            {detail?.older && <GapRow runId={turn.id} direction="older" interval={detail} />}
+            {detail && detail.start > 0 && <GapRow runId={turn.id} direction="older" interval={detail} />}
             <RunningTurnContext.Provider value={running}>
               {processMessages.map(({ message, entryId }, index) => <Message {...(message.role === "user" ? userMessageProps : nonUserMessageProps)}
                 key={entryId || String(message.id ?? `process-${index}`)} message={message} entryId={entryId}
@@ -1713,7 +1713,7 @@ function MessageListContent({
           <TimelineGaps.Provider value={gaps}>
           <TranscriptViewport viewportRef={transcriptRef} start={historyWindow?.start} end={historyWindow?.end} loading={loadingHistory}
             capture={capture} restore={restoreAfterRender}>
-            {historyWindow?.older && <GapRow direction="older" interval={historyWindow} />}
+            {historyWindow && historyWindow.start > 0 && <GapRow direction="older" interval={historyWindow} />}
             {leading.map(({ message, entryId }, index) => {
               const isEditingMessage = Boolean(onEdit) && editingEntryId === entryId;
               const needsBusyEditGate = message.role === "user" && !messageText(message);

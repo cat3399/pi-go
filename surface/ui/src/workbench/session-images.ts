@@ -14,7 +14,7 @@ function inlineSource(block: MessageContentBlock): string | null {
 
 type ImageLoader = (id: string, query: ReadResourceRequest, known: string) => Promise<ResourceResponse<SessionResources["image"]>>;
 
-// Media uses the same byte budget as the shared presentation cache. A live
+// Media has its own byte budget, separate from retained text pages. A live
 // image becomes an entry image only through the core's exact append receipt.
 export class SessionImageCache {
   private sessionId = "";
@@ -72,12 +72,14 @@ export class SessionImageCache {
     const ref = block.imageRef, key = this.referenceKey(block), id = this.sessionId;
     if (!ref || !key || !this.loader) throw new Error("图片引用不可用");
     const generation = ref.generation ?? this.generation;
-    const result = await this.cache.read(JSON.stringify(["image-resource", id, generation, ref.entryId, ref.blockIndex]), (known) => this.loader!(id, {
-      entryId: ref.entryId, blockIndex: ref.blockIndex, generation,
-    }, known));
-    if (!result.data) throw new Error("图片数据不可用");
-    const url = `data:${result.data.mimeType};base64,${result.data.data}`;
-    this.cache.put(key, url);
-    return url;
+    // Cache the display source itself, not both the base64 response and URL.
+    const result = await this.cache.read<string>(key, async known => {
+      const { token, unchanged, data } = await this.loader!(id, {
+        entryId: ref.entryId, blockIndex: ref.blockIndex, generation,
+      }, known);
+      if (!data && !unchanged) throw new Error("图片数据不可用");
+      return { token, unchanged, data: data && `data:${data.mimeType};base64,${data.data}` };
+    });
+    return result.data;
   }
 }

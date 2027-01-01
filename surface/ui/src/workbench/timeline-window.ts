@@ -4,6 +4,8 @@ import { retainedBytes } from "./resource-cache.ts";
 // Wire limits are not viewport sizes. A page can be a single, collapsed tool.
 export const pageLimit = 128;
 export const pageBytes = 512 * 1024;
+// These are fallbacks for unmeasured render windows, not retention limits.
+// The archive keeps evictable source pages independently of mounted rows.
 const workingItems = 384;
 const workingBytes = 1536 * 1024;
 export type PageDirection = "older" | "newer";
@@ -71,17 +73,20 @@ function cost(page: HistoryPage): number {
 // An automatic producer must not expand a protected interval indefinitely.
 // It may detach the reading interval and only warm the resource cache.
 export function trimInterval<P extends HistoryPage>(pages: P[], direction: PageDirection,
-  visible: ReadonlySet<string>, policy: "protect" | "defer" = "protect"): P[] | null {
+  visible: ReadonlySet<string>, policy: "protect" | "defer" | "viewport" = "protect"): P[] | null {
   if (pages.length <= 2) return pages;
+  // Once layout is known, keep the measured reading band plus the requested
+  // edge, rather than accumulating hundreds of offscreen Markdown/tool nodes.
+  const measured = policy === "viewport" && visible.size > 0;
   let start = 0, end = pages.length;
-  let bytes = pages.reduce((sum, page) => sum + cost(page), 0);
-  while (end - start > 2 && (pages[end - 1]!.end - pages[start]!.start > workingItems || bytes > workingBytes)) {
+  let bytes = measured ? 0 : pages.reduce((sum, page) => sum + cost(page), 0);
+  while (end - start > 2 && (measured || pages[end - 1]!.end - pages[start]!.start > workingItems || bytes > workingBytes)) {
     const page = pages[direction === "older" ? end - 1 : start]!;
     if (visible.size && page.items.some(item => visible.has(item.node.id))) {
       if (policy === "defer") return null;
       break;
     }
-    bytes -= cost(page);
+    if (!measured) bytes -= cost(page);
     if (direction === "older") end--; else start++;
   }
   return start === 0 && end === pages.length ? pages : pages.slice(start, end);

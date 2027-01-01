@@ -152,10 +152,10 @@ function defaultModel(models: ModelsView | null): SelectedModel | null {
 
 const emptyEnvironments: EnvironmentInfo[] = [];
 
-export function useApplicationController(client: ApplicationClient): ApplicationController {
-  const data = useMemo(() => applicationDataFor(client), [client]);
+export function useApplicationController(client: ApplicationClient, host: "web" | "desktop" | "mobile"): ApplicationController {
+  const data = useMemo(() => applicationDataFor(client, host), [client, host]);
   const scopeOwner = useMemo(() => Symbol("workbench"), [client]);
-  const imageCache = useMemo(() => new SessionImageCache((id, query, known) => client.readResource(id, "image", query, known), data.cache), [client, data]);
+  const imageCache = useMemo(() => new SessionImageCache((id, query, known) => client.readResource(id, "image", query, known), data.media), [client, data]);
   const [historyWindow, setHistoryWindow] = useState<HistoryWindow | null>(null);
   const [toolProgress, setToolProgress] = useState<LiveSnapshot["toolsRunning"]>(emptyTools);
   const [status, setStatus] = useState<ControllerStatus>("connecting");
